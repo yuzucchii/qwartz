@@ -21,6 +21,14 @@ struct GenerateModelTests {
         #expect(ImageSize.snap(130, multiple: 48, min: 100, max: 1000) == 144)
     }
 
+    @Test func everyModelStartsAt1024() {
+        let form = GenerateModel()
+        for model in [TestSupport.model(), TestSupport.model(key: "qwen", family: "qwen21", sizeMultiple: 32)] {
+            let size = form.size(for: model)
+            #expect(size.width == 1024 && size.height == 1024, "\(model.key)")
+        }
+    }
+
     @Test func customSizesAreValidated() {
         let qwen = TestSupport.model(key: "qwen", family: "qwen21", sizeMultiple: 32)
         #expect(ImageSize.problem(width: 1000, height: 1024, model: qwen)?.contains("multiple of 32") == true)
@@ -51,10 +59,10 @@ struct GenerateModelTests {
         form.batchCount = 3
         form.negativePrompt = "blurry"
         let jobs = form.makeJobs(model: TestSupport.model(), lowRam: true, outputFolder: folder)
-        #expect(jobs.map(\.params.seed) == [42, 43, 44])
-        #expect(Set(jobs.map(\.params.outputPath)).count == 3)
-        #expect(jobs.allSatisfy { $0.params.outputPath.hasPrefix(folder.path) && $0.lowRam })
-        let first = try #require(jobs.first?.params)
+        #expect(jobs.map(\.seed) == [42, 43, 44])
+        #expect(Set(jobs.map(\.outputPath)).count == 3)
+        #expect(jobs.allSatisfy { $0.outputPath.hasPrefix(folder.path) && $0.lowRam })
+        let first = try #require(jobs.first?.generateParams)
         #expect(first.negativePrompt == nil && first.guidance == nil, "Z-Image runs without CFG")
         #expect(first.steps == 9 && first.width == 1024 && first.previewEvery == 0)
     }
@@ -67,7 +75,7 @@ struct GenerateModelTests {
         form.initImage = URL(filePath: "/tmp/in.png")
         form.imageStrength = 0.3
         let base = TestSupport.model(key: "qwen-base", family: "qwen21", guidance: true, sizeMultiple: 32)
-        let params = try #require(form.makeJobs(model: base, lowRam: false, outputFolder: folder).first?.params)
+        let params = try #require(form.makeJobs(model: base, lowRam: false, outputFolder: folder).first?.generateParams)
         #expect(params.negativePrompt == "blurry" && params.guidance == 4.0)
         #expect(params.initImage == "/tmp/in.png" && params.imageStrength == 0.3)
     }

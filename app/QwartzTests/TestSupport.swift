@@ -1,4 +1,9 @@
+import CoreGraphics
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+import Testing
 
 @testable import Qwartz
 
@@ -23,6 +28,8 @@ enum TestSupport {
             engine: .fake,
             extraArguments: ["--fake-step-delay", String(stepDelay)],
             logFile: logFile,
+            // Never the user's real custom models folder.
+            modelsDirectory: FileManager.default.temporaryDirectory.appending(path: "QwartzTests-no-models"),
             readyTimeout: .seconds(30)
         )
     }
@@ -34,6 +41,34 @@ enum TestSupport {
             prompt: "a lighthouse at dusk", negativePrompt: nil, seed: 42, steps: steps, guidance: nil,
             width: width, height: height, initImage: nil, imageStrength: nil,
             outputPath: folder.appending(path: name).path)
+    }
+
+    /// A stand-in for a saved mflux model in a custom models folder: tiny shards, no real weights.
+    @discardableResult
+    static func makeModelFolder(in root: URL, name: String) throws -> URL {
+        let folder = root.appending(path: name, directoryHint: .isDirectory)
+        for component in ["transformer", "vae", "text_encoder"] {
+            let directory = folder.appending(path: component, directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data(repeating: 0x78, count: 100).write(to: directory.appending(path: "0.safetensors"))
+            try Data(#"{"metadata":{"quantization_level":"4"},"weight_map":{}}"#.utf8)
+                .write(to: directory.appending(path: "model.safetensors.index.json"))
+        }
+        return folder
+    }
+
+    /// A solid-colour PNG, for reference images.
+    static func writePNG(width: Int, height: Int, to url: URL) throws {
+        let context = try #require(
+            CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(CGColor(red: 0.8, green: 0.2, blue: 0.2, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let image = try #require(context.makeImage())
+        let destination = try #require(CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }
     }
 
     /// Polls until `condition` holds. Returns false if it never did within `timeout`.
@@ -49,12 +84,13 @@ enum TestSupport {
 
     static func model(
         key: String = "z-image-turbo", family: String = "z_image", guidance: Bool = false,
-        modes: [String] = ["img2img", "txt2img"], sizeMultiple: Int = 16, rgba: Bool = false, cached: Bool = true
+        modes: [String] = ["img2img", "txt2img"], sizeMultiple: Int = 16, rgba: Bool = false, cached: Bool = true,
+        maxReferences: Int = 0
     ) -> ModelInfo {
         ModelInfo(
             key: key, family: family, label: key, defaultSteps: 9, minSteps: 1, guidance: guidance,
             guidanceRange: guidance ? [1, 20] : nil, modes: modes, sizeMultiple: sizeMultiple, minSize: 128,
-            maxSize: 2048, maxReferences: 0, rgba: rgba,
+            maxSize: 2048, maxReferences: maxReferences, rgba: rgba,
             checkpoints: [CheckpointInfo(repo: "org/\(key)", revision: nil, bits: 4, bytes: 5_000_000_000, cached: cached)])
     }
 }

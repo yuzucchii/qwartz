@@ -88,3 +88,21 @@ def test_closing_stdin_exits_cleanly():
     child.wait_for("ready", "1")
     child.proc.stdin.close()
     assert child.finish() == 0
+
+
+def test_models_dir_flag_reaches_the_server(tmp_path):
+    from conftest import make_model_folder
+
+    make_model_folder(tmp_path, "my_qwen-image-2.1-turbo")
+    worker = Child("--models-dir", str(tmp_path))
+    try:
+        worker.send({"v": 1, "id": "1", "cmd": "hello"})
+        assert worker.wait_for("ready", "1")["models_dir"] == str(tmp_path)
+        worker.send({"v": 1, "id": "2", "cmd": "models"})
+        keys = [m["key"] for m in worker.wait_for("models", "2")["models"]]
+        assert "custom:my_qwen-image-2.1-turbo" in keys
+        worker.send({"v": 1, "id": "3", "cmd": "shutdown"})
+        assert worker.finish() == 0
+    finally:
+        if worker.proc.poll() is None:
+            worker.proc.kill()

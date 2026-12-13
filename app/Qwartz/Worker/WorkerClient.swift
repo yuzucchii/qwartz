@@ -13,6 +13,8 @@ struct WorkerConfiguration: Sendable, Equatable {
     var engine: Engine = .mflux
     var extraArguments: [String] = []
     var logFile: URL?
+    /// The custom models folder, passed as `--models-dir` (PROTOCOL.md, ready).
+    var modelsDirectory: URL?
     /// Python imports mlx and mflux before it answers `hello`; a cold start takes a few seconds.
     var readyTimeout: Duration = .seconds(90)
 
@@ -162,6 +164,7 @@ actor WorkerClient {
         let process = Process()
         process.executableURL = configuration.python
         process.arguments = ["-m", "qwartz", "--engine", configuration.engine.rawValue] + configuration.extraArguments
+            + (configuration.modelsDirectory.map { ["--models-dir", $0.path(percentEncoded: false)] } ?? [])
         process.currentDirectoryURL = configuration.workerDirectory
         process.environment = Self.workerEnvironment(from: ProcessInfo.processInfo.environment)
         let stdin = Pipe(), stdout = Pipe(), stderr = Pipe()

@@ -1,5 +1,28 @@
+import AppKit
 import Foundation
 import Observation
+
+/// The sidebar's sections. Kept in the app model so actions ("Use as Reference") can switch screens.
+enum AppSection: String, CaseIterable, Identifiable {
+    case generate, edit, history
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .generate: "Generate"
+        case .edit: "Edit"
+        case .history: "History"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .generate: "sparkles"
+        case .edit: "paintbrush"
+        case .history: "clock"
+        }
+    }
+}
 
 /// The app's state: the worker, the models it offers, what's loaded, and system resources.
 @MainActor
@@ -15,10 +38,14 @@ final class AppModel {
     let settings: AppSettings
     let queue: JobQueue
     let generate = GenerateModel()
+    let edit = EditModel()
 
     private(set) var workerState: WorkerState = .stopped
     private(set) var ready: ReadyInfo?
     private(set) var models: [ModelInfo] = []
+    /// Folders in the custom models folder that can't run, with the reason.
+    private(set) var unusableModels: [UnusableModel] = []
+    var section: AppSection = .generate
     private(set) var loaded: LoadedModel?
     private(set) var workerStats: WorkerStats?
     private(set) var system: SystemSnapshot?
@@ -100,7 +127,33 @@ final class AppModel {
 
     func refreshModels() async throws {
         guard let client else { throw WorkerError.notRunning }
-        if case .models(let list) = try await client.request(.models) { models = list }
+        if case .models(let list, let unusable) = try await client.request(.models) {
+            models = list
+            unusableModels = unusable
+        }
+    }
+
+    /// "Use as Reference": the image becomes the one being edited, and the Edit screen opens.
+    func useAsReference(_ url: URL) {
+        edit.useAsFirst(url)
+        section = .edit
+    }
+
+    /// "Use as Init Image": Generate starts from this image.
+    func useAsInitImage(_ url: URL) {
+        generate.initImage = url
+        section = .generate
+    }
+
+    /// Shows the custom models folder in Finder, creating the (empty) folder first if it's missing.
+    func openModelsFolder() {
+        let folder = settings.customModelsFolder
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(folder)
+        } catch {
+            queue.report(error)
+        }
     }
 
     func simulateCrash() async {
@@ -171,6 +224,11 @@ final class AppModel {
             }
         }
         if !cached { try? await refreshModels() }
+    }
+
+    /// Whether queuing a job for `model` would download its weights first.
+    func needsDownload(_ model: ModelInfo) -> Bool {
+        !(model.defaultCheckpoint?.cached ?? true) && loaded?.key != model.key
     }
 
     func unload() async {

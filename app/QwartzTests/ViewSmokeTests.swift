@@ -1,0 +1,47 @@
+import AppKit
+import SwiftUI
+import Testing
+
+@testable import Qwartz
+
+/// Renders each screen in a hosting view so view code actually runs (no worker, no clicks). This catches
+/// crashes and runaway layouts in bodies; it doesn't check how anything looks.
+@MainActor
+struct ViewSmokeTests {
+    private func render(_ app: AppModel) {
+        let host = NSHostingView(rootView: ContentView().environment(app))
+        host.frame = NSRect(x: 0, y: 0, width: 1200, height: 800)
+        host.layoutSubtreeIfNeeded()
+        host.display()
+    }
+
+    private func makeApp() throws -> AppModel {
+        let defaults = try #require(UserDefaults(suiteName: "QwartzTests-\(UUID().uuidString)"))
+        let settings = AppSettings(
+            defaults: defaults,
+            environment: ["QWARTZ_NO_AUTOSTART": "1", "QWARTZ_MODELS_DIR": "/nonexistent/models"])
+        return AppModel(settings: settings)
+    }
+
+    @Test func everySectionRenders() throws {
+        let app = try makeApp()
+        for section in AppSection.allCases {
+            app.section = section
+            render(app)
+        }
+    }
+
+    @Test func editRendersWithAReferenceAndAMask() throws {
+        let app = try makeApp()
+        let folder = try TestSupport.temporaryDirectory()
+        let image = folder.appending(path: "photo.png")
+        try TestSupport.writePNG(width: 300, height: 200, to: image)
+        app.useAsReference(image)
+        app.edit.beginStroke(at: CGPoint(x: 0.2, y: 0.2))
+        app.edit.extendStroke(to: CGPoint(x: 0.8, y: 0.8))
+        app.edit.tool = .eraser
+        app.edit.beginStroke(at: CGPoint(x: 0.5, y: 0.5))
+        render(app)
+        #expect(app.section == .edit)
+    }
+}

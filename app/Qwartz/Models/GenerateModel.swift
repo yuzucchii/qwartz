@@ -39,15 +39,13 @@ final class GenerateModel {
 
     func steps(for model: ModelInfo) -> Int { stepsOverride ?? model.defaultSteps }
 
-    /// RECON §10: on 16 GB, Qwen-2.1 is tight, so it starts at 768 px; everything else at 1024.
-    func defaultResolution(for model: ModelInfo) -> Int {
-        AppSettings.physicalMemoryGB <= 16.5 && model.family == "qwen21" ? 768 : 1024
-    }
+    /// Every model starts at 1024 px, Qwen-2.1 on 16 GB included: going into swap is accepted (RECON §8).
+    static let defaultResolution = 1024
 
     func size(for model: ModelInfo) -> (width: Int, height: Int) {
         if useCustomSize { return (customWidth, customHeight) }
         return ImageSize.fitted(
-            aspect: aspect, side: resolution ?? defaultResolution(for: model),
+            aspect: aspect, side: resolution ?? Self.defaultResolution,
             multiple: model.sizeMultiple, min: model.minSize, max: model.maxSize)
     }
 
@@ -95,7 +93,7 @@ final class GenerateModel {
                 outputPath: output.path,
                 previewEvery: showPreviews ? Self.previewInterval : 0
             )
-            return JobQueue.Job(model: model, lowRam: lowRam, params: params)
+            return JobQueue.Job(model: model, lowRam: lowRam, work: .generate(params))
         }
     }
 }
@@ -121,8 +119,13 @@ enum ImageSize {
     /// The size closest to `side × side` pixels in the given aspect, on the model's size grid.
     static func fitted(aspect: AspectRatio, side: Int, multiple: Int, min: Int, max: Int) -> (width: Int, height: Int) {
         let (a, b) = aspect.ratio
-        let width = Double(side) * (a / b).squareRoot()
-        let height = Double(side) * (b / a).squareRoot()
+        return fitted(ratio: a / b, side: side, multiple: multiple, min: min, max: max)
+    }
+
+    /// The same for any width-to-height ratio (Edit uses the first reference's shape).
+    static func fitted(ratio: Double, side: Int, multiple: Int, min: Int, max: Int) -> (width: Int, height: Int) {
+        let width = Double(side) * ratio.squareRoot()
+        let height = Double(side) / ratio.squareRoot()
         return (snap(width, multiple: multiple, min: min, max: max), snap(height, multiple: multiple, min: min, max: max))
     }
 

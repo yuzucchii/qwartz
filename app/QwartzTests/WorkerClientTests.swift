@@ -38,7 +38,7 @@ struct WorkerClientTests {
         let folder = try TestSupport.temporaryDirectory()
         let client = try await started()
         defer { Task { await client.stop() } }
-        guard case .models(let models) = try await client.request(.models) else { Issue.record("no models"); return }
+        guard case .models(let models, _) = try await client.request(.models) else { Issue.record("no models"); return }
         #expect(models.contains { $0.key == "z-image-turbo" })
         #expect(models.contains { $0.key == "qwen-image-2.1-turbo" && $0.rgba && $0.sizeMultiple == 32 })
 

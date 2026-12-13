@@ -7,8 +7,9 @@ import Testing
 @MainActor
 @Suite(.timeLimit(.minutes(2)))
 struct AppFlowTests {
-    private func makeApp() throws -> (AppModel, URL) {
+    private func makeApp(models: URL? = nil) throws -> (AppModel, URL) {
         let output = try TestSupport.temporaryDirectory()
+        let modelsFolder = try models ?? TestSupport.temporaryDirectory()
         let defaults = try #require(UserDefaults(suiteName: "QwartzTests-\(UUID().uuidString)"))
         let settings = AppSettings(
             defaults: defaults,
@@ -17,6 +18,7 @@ struct AppFlowTests {
                 "QWARTZ_ENGINE": "fake",
                 "QWARTZ_NO_AUTOSTART": "1",
                 "QWARTZ_LOG_FILE": output.appending(path: "worker.log").path,
+                "QWARTZ_MODELS_DIR": modelsFolder.path,
             ])
         settings.outputFolderPath = output.path
         settings.lowRam = true
@@ -32,6 +34,54 @@ struct AppFlowTests {
         app.generate.customWidth = 256
         app.generate.customHeight = 256
         return app.generate.makeJobs(model: model, lowRam: app.settings.lowRam, outputFolder: app.settings.outputFolder)
+    }
+
+    @Test func customModelsFolderIsListed() async throws {
+        let models = try TestSupport.temporaryDirectory()
+        try TestSupport.makeModelFolder(in: models, name: "qwen-image-2.1-mine")
+        try TestSupport.makeModelFolder(in: models, name: "mystery")
+        let (app, _) = try makeApp(models: models)
+        #expect(app.settings.customModelsFolder.path == models.path)
+        await app.startWorker()
+        #expect(app.model("custom:qwen-image-2.1-mine")?.isCustom == true)
+        #expect(app.model("custom:qwen-image-2.1-mine")?.base == "qwen-image-2.1")
+        #expect(app.unusableModels.map(\.name) == ["mystery"])
+        #expect(app.ready?.modelsDir == models.path)
+        await app.stopWorker()
+    }
+
+    @Test func anEditJobRunsThroughTheQueue() async throws {
+        let (app, output) = try makeApp()
+        await app.startWorker()
+        let model = try #require(app.model("qwen-image-2.1-turbo"))
+        let reference = output.appending(path: "reference.png")
+        try TestSupport.writePNG(width: 300, height: 200, to: reference)
+        let params = EditParams(
+            prompt: "make it green", negativePrompt: nil, seed: 7, steps: 2, guidance: nil, references: [reference.path],
+            maskPath: nil, autoMask: nil, strength: 0.6, outputResolution: 256, width: nil, height: nil,
+            outputPath: output.appending(path: "edit/out.png").path)
+        app.queue.enqueue([JobQueue.Job(model: model, lowRam: true, work: .edit(params))])
+        #expect(await TestSupport.eventually { app.queue.results.count == 1 && !app.queue.isWorking })
+        let result = try #require(app.queue.results.first)
+        #expect(FileManager.default.fileExists(atPath: result.url.path))
+        #expect(result.job.isEdit && result.job.prompt == "make it green" && result.job.seed == 7)
+        #expect(result.width.map { $0 % 32 == 0 } == true)
+        #expect(app.loaded?.key == "qwen-image-2.1-turbo")
+        await app.stopWorker()
+    }
+
+    @Test func useAsReferenceSwitchesToEdit() throws {
+        let (app, output) = try makeApp()
+        let older = output.appending(path: "older.png")
+        let result = output.appending(path: "result.png")
+        try TestSupport.writePNG(width: 64, height: 64, to: older)
+        try TestSupport.writePNG(width: 64, height: 64, to: result)
+        app.edit.add([older])
+        app.edit.beginStroke(at: CGPoint(x: 0.5, y: 0.5))
+        app.useAsReference(result)
+        #expect(app.section == .edit)
+        #expect(app.edit.references == [result, older])
+        #expect(!app.edit.hasMask)
     }
 
     @Test func aBatchLoadsTheModelOnceAndWritesEveryImage() async throws {

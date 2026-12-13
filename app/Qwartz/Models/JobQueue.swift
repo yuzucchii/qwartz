@@ -3,15 +3,60 @@ import Foundation
 import Observation
 
 /// The app owns the job queue (PROTOCOL.md): jobs run one at a time, each after making sure its model
-/// is loaded. Generate adds jobs now; Edit (Milestone 4) will add its own kind.
+/// is loaded. Generate and Edit both add jobs here.
 @MainActor
 @Observable
 final class JobQueue {
     struct Job: Identifiable, Sendable, Equatable {
+        enum Work: Sendable, Equatable {
+            case generate(GenerateParams)
+            case edit(EditParams)
+        }
+
         let id = UUID()
         var model: ModelInfo
         var lowRam: Bool
-        var params: GenerateParams
+        var work: Work
+
+        var generateParams: GenerateParams? {
+            if case .generate(let params) = work { return params }
+            return nil
+        }
+
+        var editParams: EditParams? {
+            if case .edit(let params) = work { return params }
+            return nil
+        }
+
+        var isEdit: Bool { editParams != nil }
+
+        var prompt: String {
+            switch work {
+            case .generate(let p): p.prompt
+            case .edit(let p): p.prompt
+            }
+        }
+
+        var seed: Int {
+            switch work {
+            case .generate(let p): p.seed
+            case .edit(let p): p.seed
+            }
+        }
+
+        var outputPath: String {
+            switch work {
+            case .generate(let p): p.outputPath
+            case .edit(let p): p.outputPath
+            }
+        }
+
+        fileprivate var command: WorkerCommand {
+            switch work {
+            case .generate(let p): .generate(p)
+            case .edit(let p): .edit(p)
+            }
+        }
     }
 
     enum Phase: Equatable {
@@ -35,6 +80,8 @@ final class JobQueue {
         var job: Job
         var url: URL
         var metadataURL: URL?
+        var width: Int?
+        var height: Int?
         var seconds: Double
         var peakMemoryGB: Double?
         var image: NSImage?
@@ -48,6 +95,8 @@ final class JobQueue {
     /// This session's images, newest first. History (Milestone 5) will cover earlier sessions.
     private(set) var results: [Result] = []
     var selectedResultID: Result.ID?
+    /// Called for every finished image (History records it).
+    @ObservationIgnored var onFinished: ((Result) -> Void)?
     /// The last failure, shown until dismissed or the next success.
     var message: String?
 
@@ -125,8 +174,8 @@ final class JobQueue {
             try checkCancelled()
             running?.phase = .preparing
             try FileManager.default.createDirectory(
-                at: URL(filePath: job.params.outputPath).deletingLastPathComponent(), withIntermediateDirectories: true)
-            let request = try await client.send(.generate(job.params))
+                at: URL(filePath: job.outputPath).deletingLastPathComponent(), withIntermediateDirectories: true)
+            let request = try await client.send(job.command)
             running?.workerRequest = request.id
             if cancelRequested { await client.cancelActiveWork() }
             for try await event in request.events {
@@ -169,6 +218,8 @@ final class JobQueue {
             job: job,
             url: url,
             metadataURL: done.metadataPath.map { URL(filePath: $0) },
+            width: done.width,
+            height: done.height,
             seconds: done.seconds,
             peakMemoryGB: done.peakMemoryGb,
             image: NSImage(contentsOf: url)
@@ -176,5 +227,6 @@ final class JobQueue {
         results.insert(result, at: 0)
         selectedResultID = result.id
         message = nil
+        onFinished?(result)
     }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import SwiftUI
 
 /// An image fitted to the space, with a checkerboard behind transparent areas.
@@ -60,16 +61,20 @@ struct ResultImage: View {
         Button("Reveal in Finder", systemImage: "folder") {
             NSWorkspace.shared.activateFileViewerSelecting([result.url])
         }
+        Button("Use as Reference", systemImage: "paintbrush") {
+            app.useAsReference(result.url)
+        }
+        .help("Edit this image")
         if app.model(app.generate.modelKey)?.supportsImageToImage == true {
             Button("Use as Init Image", systemImage: "photo.on.rectangle") {
-                app.generate.initImage = result.url
+                app.useAsInitImage(result.url)
             }
         }
     }
 
     private var caption: String {
-        let params = result.job.params
-        var parts = [result.job.model.label, "seed \(params.seed)", "\(params.width) × \(params.height)"]
+        var parts = [result.job.model.label, "seed \(result.job.seed)"]
+        if let width = result.width, let height = result.height { parts.append("\(width) × \(height)") }
         parts.append("\(result.seconds.formatted(.number.precision(.fractionLength(1)))) s")
         if let peak = result.peakMemoryGB {
             parts.append("peak \(MemoryText.worker(gb: peak))")
@@ -81,5 +86,38 @@ struct ResultImage: View {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.writeObjects([result.url as NSURL, image])
+    }
+}
+
+/// A small, downsampled image loaded off the main thread (reference strip, History grid).
+struct Thumbnail: View {
+    let url: URL
+    var side: CGFloat = 64
+    @State private var image: CGImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(decorative: image, scale: 1).resizable().scaledToFill()
+            } else {
+                Color.secondary.opacity(0.15)
+            }
+        }
+        .frame(width: side, height: side)
+        .clipShape(.rect(cornerRadius: 4))
+        .task(id: url) {
+            let url = url, pixels = Int(side * 2)
+            image = await Task.detached(priority: .utility) { Thumbnail.load(url, maxPixels: pixels) }.value
+        }
+    }
+
+    nonisolated static func load(_ url: URL, maxPixels: Int) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 }

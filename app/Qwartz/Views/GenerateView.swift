@@ -17,18 +17,7 @@ struct GenerateView: View {
             }
             Divider()
             VStack(alignment: .leading, spacing: 8) {
-                TextEditor(text: $form.prompt)
-                    .font(.body)
-                    .frame(minHeight: 54, maxHeight: 110)
-                    .scrollContentBackground(.hidden)
-                    .padding(6)
-                    .background(.background.secondary, in: .rect(cornerRadius: 6))
-                    .overlay(alignment: .topLeading) {
-                        if form.prompt.isEmpty {
-                            Text("Describe the image…").foregroundStyle(.tertiary).padding(.horizontal, 11).padding(.vertical, 6)
-                                .allowsHitTesting(false)
-                        }
-                    }
+                PromptEditor(text: $form.prompt, placeholder: "Describe the image…")
                 HStack {
                     if let problem = form.problem(for: model), !form.prompt.isEmpty || model == nil {
                         Text(problem).font(.caption).foregroundStyle(.red)
@@ -62,16 +51,7 @@ struct GenerateView: View {
                     .help("Show or hide the generation settings")
             }
         }
-        .alert(
-            "Download \(downloadToConfirm?.label ?? "the model")?",
-            isPresented: Binding(get: { downloadToConfirm != nil }, set: { if !$0 { downloadToConfirm = nil } }),
-            presenting: downloadToConfirm
-        ) { model in
-            Button("Download and Generate") { enqueue(model) }
-            Button("Cancel", role: .cancel) {}
-        } message: { model in
-            Text(downloadMessage(model))
-        }
+        .confirmDownload($downloadToConfirm, action: "Download and Generate") { enqueue($0) }
     }
 
     private func summary(_ model: ModelInfo) -> String {
@@ -85,8 +65,7 @@ struct GenerateView: View {
 
     private func generate(_ model: ModelInfo?) {
         guard let model, app.generate.problem(for: model) == nil else { return }
-        let needsDownload = !(model.defaultCheckpoint?.cached ?? true) && app.loaded?.key != model.key
-        if needsDownload {
+        if app.needsDownload(model) {
             downloadToConfirm = model
         } else {
             enqueue(model)
@@ -98,7 +77,47 @@ struct GenerateView: View {
         app.queue.enqueue(jobs)
     }
 
-    private func downloadMessage(_ model: ModelInfo) -> String {
+}
+
+/// The multi-line prompt field with a placeholder, shared by Generate and Edit.
+struct PromptEditor: View {
+    @Binding var text: String
+    var placeholder: String
+
+    var body: some View {
+        TextEditor(text: $text)
+            .font(.body)
+            .frame(minHeight: 54, maxHeight: 110)
+            .scrollContentBackground(.hidden)
+            .padding(6)
+            .background(.background.secondary, in: .rect(cornerRadius: 6))
+            .overlay(alignment: .topLeading) {
+                if text.isEmpty {
+                    Text(placeholder).foregroundStyle(.tertiary).padding(.horizontal, 11).padding(.vertical, 6)
+                        .allowsHitTesting(false)
+                }
+            }
+    }
+}
+
+extension View {
+    /// Asks before a job downloads its model's weights (shared by Generate and Edit).
+    func confirmDownload(_ model: Binding<ModelInfo?>, action: String, perform: @escaping (ModelInfo) -> Void) -> some View {
+        alert(
+            "Download \(model.wrappedValue?.label ?? "the model")?",
+            isPresented: Binding(get: { model.wrappedValue != nil }, set: { if !$0 { model.wrappedValue = nil } }),
+            presenting: model.wrappedValue
+        ) { chosen in
+            Button(action) { perform(chosen) }
+            Button("Cancel", role: .cancel) {}
+        } message: { chosen in
+            Text(DownloadText.message(for: chosen))
+        }
+    }
+}
+
+enum DownloadText {
+    static func message(for model: ModelInfo) -> String {
         let bytes = model.defaultCheckpoint?.bytes ?? 0
         var text = "\(model.label) isn't on this Mac yet. The download is \(bytes.formatted(.byteCount(style: .file)))"
         if let free = try? URL.homeDirectory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
@@ -148,7 +167,7 @@ struct ProgressPanel: View {
                 } else {
                     ProgressView().progressViewStyle(.linear)
                 }
-                Text(running.job.params.prompt).lineLimit(1).font(.caption).foregroundStyle(.secondary)
+                Text(running.job.prompt).lineLimit(1).font(.caption).foregroundStyle(.secondary)
             }
             .padding(12)
             .frame(maxWidth: 520)
@@ -212,7 +231,7 @@ struct ResultStrip: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .help("Seed \(result.job.params.seed) · \(result.seconds.formatted(.number.precision(.fractionLength(1)))) s")
+                    .help("Seed \(result.job.seed) · \(result.seconds.formatted(.number.precision(.fractionLength(1)))) s")
                 }
             }
             .padding(.horizontal, 12)

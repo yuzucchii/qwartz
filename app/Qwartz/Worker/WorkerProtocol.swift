@@ -23,7 +23,7 @@ struct LoadParams: Encodable, Sendable, Equatable {
     var smallTextEncoder: Bool = false
 }
 
-struct GenerateParams: Encodable, Sendable, Equatable {
+struct GenerateParams: Codable, Sendable, Equatable {
     var prompt: String
     var negativePrompt: String?
     var seed: Int
@@ -33,6 +33,28 @@ struct GenerateParams: Encodable, Sendable, Equatable {
     var height: Int
     var initImage: String?
     var imageStrength: Double?
+    var outputPath: String
+    var previewEvery: Int = 0
+}
+
+/// PROTOCOL.md, edit. `strength` is the amount of change (1 starts from noise), the opposite of
+/// `GenerateParams.imageStrength`. The first reference is the image being edited.
+struct EditParams: Codable, Sendable, Equatable {
+    var prompt: String
+    var negativePrompt: String?
+    var seed: Int
+    var steps: Int?
+    var guidance: Double?
+    var references: [String]
+    var maskPath: String?
+    var autoMask: String?
+    var strength: Double = 1
+    var outputResolution: Int = 1024
+    var width: Int?
+    var height: Int?
+    var useKvCache = true
+    var useStepCache = false
+    var enhancePrompt = false
     var outputPath: String
     var previewEvery: Int = 0
 }
@@ -50,6 +72,7 @@ enum WorkerCommand: Sendable, Equatable {
     case load(LoadParams)
     case unload
     case generate(GenerateParams)
+    case edit(EditParams)
     case shutdown
 
     var name: String {
@@ -62,6 +85,7 @@ enum WorkerCommand: Sendable, Equatable {
         case .load: "load"
         case .unload: "unload"
         case .generate: "generate"
+        case .edit: "edit"
         case .shutdown: "shutdown"
         }
     }
@@ -69,7 +93,7 @@ enum WorkerCommand: Sendable, Equatable {
     /// Work commands run one at a time in the worker (PROTOCOL.md, Concurrency).
     var isWork: Bool {
         switch self {
-        case .download, .load, .unload, .generate: true
+        case .download, .load, .unload, .generate, .edit: true
         case .hello, .models, .stats, .cancel, .shutdown: false
         }
     }
@@ -87,6 +111,7 @@ enum WorkerCommand: Sendable, Equatable {
         case .download(let p): p
         case .load(let p): p
         case .generate(let p): p
+        case .edit(let p): p
         }
     }
 
@@ -132,10 +157,12 @@ struct ReadyInfo: Decodable, Sendable, Equatable {
     var chip: String?
     var ramGb: Double?
     var gpuWorkingSetGb: Double?
+    /// The custom models folder the worker scans, or nil.
+    var modelsDir: String?
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol"
-        case pid, families, engine, mflux, mlx, python, chip, ramGb, gpuWorkingSetGb
+        case pid, families, engine, mflux, mlx, python, chip, ramGb, gpuWorkingSetGb, modelsDir
     }
 }
 
@@ -162,11 +189,26 @@ struct ModelInfo: Decodable, Sendable, Hashable, Identifiable {
     var maxReferences: Int
     var rgba: Bool
     var checkpoints: [CheckpointInfo]
+    /// From the custom models folder (PROTOCOL.md, models). Missing in older workers, hence optional.
+    var custom: Bool?
+    /// For a custom model, the built-in model whose rules it follows.
+    var base: String?
 
     var id: String { key }
     var defaultCheckpoint: CheckpointInfo? { checkpoints.first }
     var supportsImageToImage: Bool { modes.contains("img2img") }
     var supportsEdit: Bool { modes.contains("edit") }
+    var supportsMask: Bool { modes.contains("mask") }
+    var isCustom: Bool { custom == true }
+}
+
+/// A folder in the custom models folder that can't run. `problem` is written for the user.
+struct UnusableModel: Decodable, Sendable, Hashable, Identifiable {
+    var name: String
+    var path: String
+    var problem: String
+
+    var id: String { path }
 }
 
 struct DownloadedInfo: Decodable, Sendable, Equatable {
@@ -216,7 +258,7 @@ struct WorkerFailure: Decodable, Sendable, Equatable {
 
 enum WorkerEvent: Sendable, Equatable {
     case ready(ReadyInfo)
-    case models([ModelInfo])
+    case models([ModelInfo], unusable: [UnusableModel])
     case downloadProgress(bytes: Int64, total: Int64)
     case downloaded(DownloadedInfo)
     case loaded(LoadedInfo)
@@ -250,7 +292,10 @@ struct EventLine: Sendable, Equatable {
         var event: String
     }
 
-    private struct ModelsPayload: Decodable { var models: [ModelInfo] }
+    private struct ModelsPayload: Decodable {
+        var models: [ModelInfo]
+        var unusable: [UnusableModel]?
+    }
     private struct DownloadProgressPayload: Decodable { var bytes: Int64; var total: Int64 }
     private struct CancelledPayload: Decodable { var atStep: Int? }
 
@@ -262,7 +307,9 @@ struct EventLine: Sendable, Equatable {
         let event: WorkerEvent
         switch header.event {
         case "ready": event = .ready(try payload(ReadyInfo.self))
-        case "models": event = .models(try payload(ModelsPayload.self).models)
+        case "models":
+            let p = try payload(ModelsPayload.self)
+            event = .models(p.models, unusable: p.unusable ?? [])
         case "download_progress":
             let p = try payload(DownloadProgressPayload.self)
             event = .downloadProgress(bytes: p.bytes, total: p.total)

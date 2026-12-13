@@ -1,46 +1,22 @@
 import SwiftUI
 
 struct ContentView: View {
-    enum Section: String, CaseIterable, Identifiable {
-        case generate, edit, history
-        var id: String { rawValue }
-
-        var title: String {
-            switch self {
-            case .generate: "Generate"
-            case .edit: "Edit"
-            case .history: "History"
-            }
-        }
-
-        var icon: String {
-            switch self {
-            case .generate: "sparkles"
-            case .edit: "paintbrush"
-            case .history: "clock"
-            }
-        }
-    }
-
     @Environment(AppModel.self) private var app
-    @State private var section: Section? = .generate
 
     var body: some View {
         NavigationSplitView {
-            List(Section.allCases, selection: $section) { section in
+            List(AppSection.allCases, selection: sectionBinding) { section in
                 Label(section.title, systemImage: section.icon).tag(section)
             }
             .navigationSplitViewColumnWidth(min: 150, ideal: 170, max: 220)
         } detail: {
             VStack(spacing: 0) {
                 WorkerBanner()
-                switch section ?? .generate {
+                switch app.section {
                 case .generate:
                     GenerateView()
                 case .edit:
-                    ContentUnavailableView(
-                        "Edit", systemImage: "paintbrush",
-                        description: Text("Reference editing with masks arrives in Milestone 4."))
+                    EditView()
                 case .history:
                     ContentUnavailableView(
                         "History", systemImage: "clock",
@@ -50,6 +26,13 @@ struct ContentView: View {
                 StatusBar()
             }
         }
+    }
+}
+
+extension ContentView {
+    /// The sidebar list's selection is optional; the app model's section isn't.
+    private var sectionBinding: Binding<AppSection?> {
+        Binding(get: { app.section }, set: { if let section = $0 { app.section = section } })
     }
 }
 

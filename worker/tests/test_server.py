@@ -8,6 +8,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from conftest import make_model_folder
+
 
 def gen_args(out: Path, name: str = "a.png", **overrides) -> dict:
     return {"prompt": "a lighthouse at dusk", "seed": 42, "width": 256, "height": 192, "output_path": str(out / name), **overrides}
@@ -27,6 +29,46 @@ class TestHandshake:
         assert models["z-image-turbo"]["checkpoints"][0]["cached"] is False
         assert models["qwen-image-2.1-turbo"]["max_references"] == 10
         assert models["qwen-image-2.1-turbo"]["size_multiple"] == 32
+
+
+class TestCustomModels:
+    def test_ready_reports_models_dir(self, custom_worker, models_dir, worker):
+        assert custom_worker.wait_for("ready", custom_worker.send("hello"))["models_dir"] == str(models_dir)
+        assert worker.wait_for("ready", worker.send("hello"))["models_dir"] is None
+
+    def test_models_lists_custom_and_unusable(self, custom_worker, models_dir):
+        make_model_folder(models_dir, "my_qwen-image-2.1-turbo")
+        make_model_folder(models_dir, "mystery")
+        event = custom_worker.wait_for("models", custom_worker.send("models"))
+        models = {m["key"]: m for m in event["models"]}
+        custom = models["custom:my_qwen-image-2.1-turbo"]
+        assert (custom["custom"], custom["base"], custom["max_references"]) == (True, "qwen-image-2.1-turbo", 10)
+        assert custom["checkpoints"][0]["cached"] is True
+        assert models["z-image-turbo"]["custom"] is False
+        assert [u["name"] for u in event["unusable"]] == ["mystery"]
+
+    def test_models_rescans_each_time(self, custom_worker, models_dir):
+        assert custom_worker.wait_for("models", custom_worker.send("models"))["unusable"] == []
+        make_model_folder(models_dir, "my_qwen-image-2.1-turbo")
+        keys = [m["key"] for m in custom_worker.wait_for("models", custom_worker.send("models"))["models"]]
+        assert "custom:my_qwen-image-2.1-turbo" in keys
+
+    def test_load_custom_then_generate(self, custom_worker, models_dir, out):
+        folder = make_model_folder(models_dir, "my_qwen-image-2.1-turbo")
+        loaded = custom_worker.load("custom:my_qwen-image-2.1-turbo")
+        assert (loaded["model"], loaded["checkpoint"], loaded["bits"]) == ("custom:my_qwen-image-2.1-turbo", str(folder.resolve()), 4)
+        events = custom_worker.until_terminal(custom_worker.send("generate", **gen_args(out, width=256, height=192, steps=2)))
+        assert events[-1]["event"] == "done"
+
+    def test_custom_key_rejects_other_checkpoint(self, custom_worker, models_dir):
+        make_model_folder(models_dir, "my_qwen-image-2.1-turbo")
+        request_id = custom_worker.send("load", model="custom:my_qwen-image-2.1-turbo", checkpoint="someone/else")
+        assert custom_worker.wait_for("error", request_id)["code"] == "bad_request"
+
+    def test_unknown_custom_key(self, custom_worker):
+        request_id = custom_worker.send("load", model="custom:nothing")
+        error = custom_worker.wait_for("error", request_id)
+        assert error["code"] == "bad_request" and "custom:nothing" in error["message"]
 
 
 class TestBadInput:

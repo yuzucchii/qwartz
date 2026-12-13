@@ -11,6 +11,7 @@ import logging
 import os
 import queue
 import threading
+from pathlib import Path
 from typing import BinaryIO
 
 from qwartz import registry
@@ -59,8 +60,9 @@ class Emitter:
 
 
 class Server:
-    def __init__(self, engine: Engine, input_stream: BinaryIO, emit: Emitter):
+    def __init__(self, engine: Engine, input_stream: BinaryIO, emit: Emitter, models_dir: Path | None = None):
         self.engine = engine
+        self.models_dir = models_dir  # the custom models folder, scanned on every `models` (None: no scanning)
         self._input = input_stream
         self._emit = emit
         self._work: queue.Queue = queue.Queue()
@@ -146,11 +148,14 @@ class Server:
                     pid=os.getpid(),
                     families=sorted({spec.family for spec in registry.MODELS.values()}),
                     **self.engine.info(),
+                    models_dir=str(self.models_dir) if self.models_dir is not None else None,
                 )
             )
         elif request.cmd == "models":
-            models = [spec.to_json(lambda c, s=spec: self.engine.is_cached(s, c)) for spec in registry.MODELS.values()]
-            self._emit(encode_event("models", request.id, models=models))
+            custom, unusable = registry.scan_custom(self.models_dir)
+            specs = [*registry.MODELS.values(), *custom]
+            models = [spec.to_json(lambda c, s=spec: self.engine.is_cached(s, c)) for spec in specs]
+            self._emit(encode_event("models", request.id, models=models, unusable=[u.to_json() for u in unusable]))
         elif request.cmd == "stats":
             self._emit(self._stats_event(request.id))
         elif request.cmd == "cancel":
@@ -207,14 +212,14 @@ class Server:
 
     def _download(self, params: object, ctx: JobContext) -> bytes:
         assert isinstance(params, DownloadParams)
-        spec = registry.get_model(params.model, ctx.request_id)
+        spec = registry.get_model(params.model, ctx.request_id, self.models_dir)
         checkpoint = spec.checkpoint_for(params.checkpoint)
         path, size = self.engine.download(spec, checkpoint, ctx)
         return encode_event("downloaded", ctx.request_id, model=spec.key, checkpoint=checkpoint.repo, path=path, bytes=size)
 
     def _load(self, params: object, ctx: JobContext) -> bytes:
         assert isinstance(params, LoadParams)
-        spec = registry.get_model(params.model, ctx.request_id)
+        spec = registry.get_model(params.model, ctx.request_id, self.models_dir)
         checkpoint = spec.checkpoint_for(params.checkpoint)
         if self._loaded is not None:
             self.engine.unload()

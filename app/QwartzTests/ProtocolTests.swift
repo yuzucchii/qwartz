@@ -28,6 +28,43 @@ struct ProtocolTests {
         #expect(json["steps"] == nil && json["negative_prompt"] == nil, "nil is left out, which the worker reads as null")
     }
 
+    @Test func editIsOneLineWithProtocolNames() throws {
+        let params = EditParams(
+            prompt: "make the jacket green", negativePrompt: nil, seed: 7, steps: nil, guidance: nil,
+            references: ["/a.png", "/b.png"], maskPath: "/m.png", autoMask: nil, strength: 0.8, outputResolution: 1024,
+            width: nil, height: nil, outputPath: "/o.png")
+        let line = try WorkerCommand.edit(params).encodedLine(id: "6")
+        let json = try object(line)
+        #expect(json["cmd"] as? String == "edit")
+        #expect(json["references"] as? [String] == ["/a.png", "/b.png"])
+        #expect(json["mask_path"] as? String == "/m.png")
+        #expect(json["strength"] as? Double == 0.8)
+        #expect(json["output_resolution"] as? Int == 1024)
+        #expect(json["use_kv_cache"] as? Bool == true)
+        #expect(json["use_step_cache"] as? Bool == false)
+        #expect(json["auto_mask"] == nil && json["width"] == nil && json["height"] == nil)
+        #expect(WorkerCommand.edit(params).isWork)
+    }
+
+    @Test func decodesCustomAndUnusableModels() throws {
+        let line = #"{"v":1,"id":"2","event":"models","models":[{"key":"custom:mine","family":"qwen21","label":"Mine","default_steps":8,"min_steps":2,"guidance":false,"guidance_range":null,"modes":["edit","img2img","mask","txt2img"],"size_multiple":32,"min_size":128,"max_size":2048,"max_references":10,"rgba":true,"checkpoints":[{"repo":"/m/mine","revision":null,"bits":4,"bytes":300,"cached":true}],"custom":true,"base":"qwen-image-2.1-turbo"}],"unusable":[{"name":"mystery","path":"/m/mystery","problem":"Can't tell which model this is based on."}]}"#
+        guard case .models(let list, let unusable) = try EventLine.decode(Data(line.utf8)).event, let mine = list.first else {
+            Issue.record("not models"); return
+        }
+        #expect(mine.isCustom && mine.base == "qwen-image-2.1-turbo" && mine.supportsMask && mine.supportsEdit)
+        #expect(unusable == [UnusableModel(name: "mystery", path: "/m/mystery", problem: "Can't tell which model this is based on.")])
+
+        let old = #"{"v":1,"id":"2","event":"models","models":[{"key":"z-image-turbo","family":"z_image","label":"Z-Image Turbo","default_steps":9,"min_steps":1,"guidance":false,"guidance_range":null,"modes":["img2img","txt2img"],"size_multiple":16,"min_size":128,"max_size":2048,"max_references":0,"rgba":false,"checkpoints":[]}]}"#
+        guard case .models(let oldList, let none) = try EventLine.decode(Data(old.utf8)).event, let zimage = oldList.first else {
+            Issue.record("not models"); return
+        }
+        #expect(!zimage.isCustom && zimage.base == nil && !zimage.supportsMask && none.isEmpty)
+
+        let ready = #"{"v":1,"id":"1","event":"ready","protocol":1,"pid":1,"families":[],"engine":"fake","models_dir":"/Users/me/.config/qwartz/models"}"#
+        guard case .ready(let info) = try EventLine.decode(Data(ready.utf8)).event else { Issue.record("not ready"); return }
+        #expect(info.modelsDir == "/Users/me/.config/qwartz/models")
+    }
+
     @Test func loadUsesProtocolNames() throws {
         let params = LoadParams(model: "qwen-image-2.1-turbo", lowRam: true, computePrecision: "float16")
         let json = try object(WorkerCommand.load(params).encodedLine(id: "1"))
@@ -58,7 +95,7 @@ struct ProtocolTests {
         let models = try decode(
             #"{"v":1,"id":"2","event":"models","models":[{"key":"z-image-turbo","family":"z_image","label":"Z-Image Turbo","default_steps":9,"min_steps":1,"guidance":false,"guidance_range":null,"modes":["img2img","txt2img"],"size_multiple":16,"min_size":128,"max_size":2048,"max_references":0,"rgba":false,"checkpoints":[{"repo":"mflux-community/z-image-turbo-mflux-q4","revision":"f427e257","bits":4,"bytes":5902988435,"cached":false}]}]}"#
         )
-        guard case .models(let list) = models.event, let first = list.first else { Issue.record("not models"); return }
+        guard case .models(let list, _) = models.event, let first = list.first else { Issue.record("not models"); return }
         #expect(first.key == "z-image-turbo" && first.sizeMultiple == 16 && first.defaultCheckpoint?.bytes == 5_902_988_435)
         #expect(first.supportsImageToImage && !first.supportsEdit && first.guidanceRange == nil)
 

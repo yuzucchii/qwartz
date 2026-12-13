@@ -10,6 +10,7 @@ import argparse
 import logging
 import os
 import sys
+from pathlib import Path
 from typing import BinaryIO
 
 
@@ -32,6 +33,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--engine", choices=("mflux", "fake"), default="mflux")
     parser.add_argument("--fake-step-delay", type=float, default=0.05, help="seconds per simulated step (fake engine)")
     parser.add_argument("--fake-noisy", action="store_true", help=argparse.SUPPRESS)  # tests: write junk to fd 1
+    parser.add_argument(
+        "--models-dir",
+        type=Path,
+        default=None,
+        help="custom models folder (default: $XDG_CONFIG_HOME/qwartz/models, else ~/.config/qwartz/models)",
+    )
     parser.add_argument("--log-level", default=os.environ.get("QWARTZ_LOG_LEVEL", "INFO"))
     return parser
 
@@ -58,7 +65,10 @@ def main(argv: list[str] | None = None) -> int:
 
     engine = create_engine(args)
     logging.getLogger("qwartz").info("worker %d started with the %s engine", os.getpid(), engine.name)
-    code = Server(engine, sys.stdin.buffer, Emitter(protocol_out)).run()
+    from qwartz.registry import default_models_dir
+
+    models_dir = args.models_dir or default_models_dir()
+    code = Server(engine, sys.stdin.buffer, Emitter(protocol_out), models_dir=models_dir).run()
     # The reader thread may still be blocked in stdin.readline() (after `shutdown` the app keeps the pipe
     # open). Normal interpreter shutdown then aborts with "could not acquire lock for <stdin> at
     # interpreter shutdown" (SIGABRT). Every event is already flushed, so flush the logs and leave now.

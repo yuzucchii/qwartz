@@ -35,6 +35,17 @@ struct SettingsView: View {
                 }
                 Button("Restart Worker to Apply") { Task { await app.restartWorker() } }
             }
+            Section("Custom Models") {
+                LabeledContent("Folder") {
+                    VStack(alignment: .trailing, spacing: 4) {
+                        Text(settings.customModelsFolder.path(percentEncoded: false)).lineLimit(1).truncationMode(.head)
+                            .help(settings.customModelsFolder.path(percentEncoded: false))
+                        Button("Open in Finder") { app.openModelsFolder() }
+                    }
+                }
+                Text("Put a saved mflux model folder here, or a symlink to one. Qwartz finds the model it's based on from its name, its mflux_model.json, or a qwartz.toml with base = \"qwen-image-2.1\". It never changes anything in this folder.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section("Output") {
                 LabeledContent("Folder") {
                     VStack(alignment: .trailing, spacing: 4) {

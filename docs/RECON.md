@@ -220,7 +220,7 @@ Conditions: on battery, with a VM, Firefox, Finder and Claude open (about 15 GB 
 
 - Outputs are RGBA as expected (alpha 253–255 for an opaque photo prompt).
 - The worker's footprint peaked at **13.3 GB**. The pressure level was at warning (2) for 37 of the 94 one-second samples and critical (4) for one, and swap peaked at 13.4 GB. Step times stayed steady, so the transformer itself isn't thrashing. It **works on 16 GB, but at the edge**, past the 12.7 GB recommended working set.
-- The cause is that every component stays resident between jobs (about 10 GB). The 5.1 GB text encoder only runs once per prompt. **Next step (M5, RAM tiers):** in low-RAM mode, drop the text encoder after encoding and rebuild it lazily for the next prompt. Read from the page cache or SSD, that should cost a few seconds per prompt and cut the steady state to about 5 GB. mflux's `MemorySaver` deletes it for good (`model.text_encoder = None`), which is why the worker can't use it as is.
+- The cause is that every component stays resident between jobs (about 10 GB). The 5.1 GB text encoder only runs once per prompt. **User's decision (2026-12-13): this is acceptable, not an issue.** Going past the working set and into swap is fine, and slower generations are an accepted cost. So unloading the text encoder between prompts is **not planned**, and Qwen-2.1 defaults to 1024 px like every other model. It stays an idea for an opt-in setting: drop the encoder after encoding and rebuild it lazily for the next prompt. That would cost a few seconds per prompt and cut the steady state to about 5 GB. mflux's `MemorySaver` deletes it for good (`model.text_encoder = None`), which is why the worker can't use it as is.
 - At worker shutdown, Python's `resource_tracker` warns about one leaked semaphore. That's tqdm's multiprocessing lock, skipped by `os._exit`, and the tracker reclaims it. Harmless.
 
 ### Hugging Face cache layout (huggingface_hub 1.33)
@@ -324,9 +324,37 @@ The Debug app with the real engine on this Mac (other apps open, 6.2 GB already 
 ### macOS facts that shaped `WorkerClient`
 
 - **`FileHandle.bytes` starves when two pipes are read at once.** With both stdout and stderr read through `FileHandle.AsyncBytes` (the brief's `bytes.lines`), events stopped arriving and the hosted tests hung for minutes. `WorkerClient` uses one `Thread` per pipe doing blocking `read(2)` into an `AsyncStream<Data>`, and that has been reliable. `AsyncLineSequence` would also split on U+2028, U+2029 and U+0085, which JSON allows unescaped inside strings (the worker writes `ensure_ascii=False`). So lines are split on the `\n` byte instead.
-- **Privacy prompts block the worker.** The repo is on `~/Desktop` (a protected folder), and the Debug build is ad hoc signed, so its privacy identity is its cdhash. After every code change, the first worker launch asks "Qwartz would like to access files in your Desktop folder". Python blocks on that request until it is answered. tccd logs `Failed to match existing code requirement … kTCCServiceSystemPolicyDesktopFolder` followed by `AUTHREQ_PROMPTING`. The worker then starts the second Allow is clicked (seen at 05:37:25 → 05:39:26). Rebuilding without changing the code keeps the cdhash and doesn't prompt. Ways out: keep the repo outside Desktop, Documents and Downloads (for example `~/Developer`), or sign Debug builds with a stable certificate (none is installed now). Release builds bundle the worker (M6), so they don't read the Desktop.
+- **Privacy prompts block the worker (resolved 2026-12-13: the repo moved to `~/qwartz.nosync`, outside the protected folders, and no prompt has appeared since).** The repo was on `~/Desktop` (a protected folder), and the Debug build is ad hoc signed, so its privacy identity is its cdhash. After every code change, the first worker launch asks "Qwartz would like to access files in your Desktop folder". Python blocks on that request until it is answered. tccd logs `Failed to match existing code requirement … kTCCServiceSystemPolicyDesktopFolder` followed by `AUTHREQ_PROMPTING`. The worker then starts the second Allow is clicked (seen at 05:37:25 → 05:39:26). Rebuilding without changing the code keeps the cdhash and doesn't prompt. Ways out: keep the repo outside Desktop, Documents and Downloads (for example `~/Developer`), or sign Debug builds with a stable certificate (none is installed now). Release builds bundle the worker (M6), so they don't read the Desktop.
 - Xcode gives the app `DYLD_*`, `__XPC_*` and `XCTest*` variables, both when run and when testing. They aren't the cause of the stall above, but the worker doesn't need them, so `WorkerClient.workerEnvironment` drops them along with `PYTHONPATH` and `PYTHONHOME`.
 - The worker used to send a job's terminal event before marking itself free, so a job sent right after `done` could get `busy`. The worker now releases first (PROTOCOL.md, Concurrency).
+
+## 15. Edit screen and custom models (M4, 2026-12-13)
+
+### Custom models folder
+
+- The folder is `$XDG_CONFIG_HOME/qwartz/models` when that variable is an absolute path, else `~/.config/qwartz/models`. A GUI app only sees `XDG_CONFIG_HOME` if it was set with `launchctl setenv`; setting it in a shell profile is not enough. So the app resolves the folder itself and passes `--models-dir` to the worker. `QWARTZ_MODELS_DIR` overrides it, and the tests use it so they never read the real folder. On this Mac `XDG_CONFIG_HOME` is unset, so the folder is `~/.config/qwartz/models`.
+- Each folder or symlink in it is one model. Its base is found from `qwartz.toml` (`base`, `label`), then `mflux_model.json` (`base_model` or `model_name`), then the folder's name matched against mflux's aliases. Name matching tries the link's name, then the target folder's name. The rules live in `registry.scan_custom`, and PROTOCOL.md lists the messages shown for folders that can't be used.
+- **The user's example**, `~/models/Qwen-Image-2.1-Heretic-mlx-4bit`, was made with mflux 0.20.0. It has no `mflux_model.json`, and the index metadata says `quantization_level: '4'`. It takes 9.6 GB on disk. mflux's `ModelChecker` passes it as `qwen-image-2.1`, so the name identifies it as the 40-step base model with guidance.
+
+### Configs written by transformers 5.x
+
+- The Heretic `text_encoder/config.json` was written by transformers 5.17, which folds `rope_scaling` and `rope_theta` into one `rope_parameters` dict. The Turbo checkpoint's config (transformers 5.3) has the old keys. mflux 0.24 reads only the old ones: `config["rope_scaling"]["mrope_section"]` and `config["rope_theta"]` (`common_models/qwen3_vl/qwen3_vl_language_model.py:33,47`). The load fails with `KeyError: 'rope_scaling'`, in mflux's own CLI as well. The vision config's keys are filtered by the vision model's signature, so its new rope keys don't matter. Nothing else differs between the two folders' configs, apart from diffusers version strings.
+- **Fix:** `qwartz/compat.py`. For a local folder whose configs only have `rope_parameters`, the worker builds a mirror in `~/Library/Caches/qwartz/compat/<name>-<sha1 of path>/`. Every file in the mirror is a symlink to the original, except the translated configs, which gain `rope_scaling` and `rope_theta` and keep the new keys. mflux loads the mirror, and the model folder is never written. The mirror is rebuilt at each load, so it follows the folder, and hidden entries (`.cache`) are skipped.
+
+### Measured: Heretic q4 through the worker (low-RAM policy, 512², 12 steps, seed 7)
+
+| | text-to-image | edit, 1 reference + painted mask |
+|---|---|---|
+| total | 22.9 s (cold, including the lazy load) | 63.1 s |
+| `mx.get_peak_memory()` | 14.15 GB | 15.01 GB |
+| MLX active between jobs | 9.43 GB | 10.26 GB |
+
+These peaks match the 768² Turbo run in §8 (14.16 and 15.01 GB). Peak memory is set by the components (text encoder plus transformer), not by the image size. The masked edit changed only the masked area: the lighthouse became the oak tree the prompt asked for, and the coast stayed as it was.
+
+### Masks
+
+- mflux converts `mask_image` to L and resizes it to the output's width and height. A mask painted on the first reference would therefore be stretched whenever the output's shape differed from it. With a painted mask, the app sends an explicit width and height: the first reference's shape at the chosen resolution, snapped to the model's multiple (`ImageSize.fitted(ratio:…)`). Without one, mflux's rule stands and the **last** reference sets the shape (§5).
+- The app writes the mask as an 8-bit grey PNG, `<output stem>.mask.png`, next to the output (white means repaint). Strokes are stored in 0…1 image coordinates from the top left, so window size doesn't matter. Reuse Settings on an edit can't rebuild strokes from the PNG, so the mask starts empty.
 
 ## Appendix A: reproducing the API facts
 

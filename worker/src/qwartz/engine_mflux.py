@@ -18,7 +18,7 @@ from typing import Any
 
 import mlx.core as mx
 
-from qwartz import downloads
+from qwartz import compat, downloads
 from qwartz.engine import Engine, JobContext, JobResult
 from qwartz.protocol import EditParams, ErrorCode, GenerateParams, LoadParams, ProtocolError
 from qwartz.registry import Checkpoint, ModelSpec
@@ -142,7 +142,8 @@ class MfluxEngine(Engine):
             path = Path(checkpoint.repo)
             if not path.is_dir():
                 raise ProtocolError(ErrorCode.MODEL_MISSING, f"Checkpoint folder not found: {path}")
-            return path, 0
+            # Folders converted with newer tools may need their configs translated (RECON §15).
+            return compat.prepare(path), 0
         family = self._family(spec)
         definition = family.weight_definition
         if small_text_encoder and family.small_text_encoder_definition is not None:

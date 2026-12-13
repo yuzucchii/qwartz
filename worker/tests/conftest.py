@@ -38,11 +38,11 @@ class EventSink:
 
 
 class Worker:
-    def __init__(self, engine: FakeEngine):
+    def __init__(self, engine: FakeEngine, models_dir: Path | None = None):
         read_fd, write_fd = os.pipe()
         self._stdin = os.fdopen(write_fd, "wb")
         self.sink = EventSink()
-        self.server = Server(engine, os.fdopen(read_fd, "rb"), Emitter(self.sink))
+        self.server = Server(engine, os.fdopen(read_fd, "rb"), Emitter(self.sink), models_dir=models_dir)
         self.exit_code: int | None = None
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -136,3 +136,38 @@ def reference(tmp_path: Path) -> str:
     path = tmp_path / "reference.png"
     Image.new("RGB", (300, 200), (200, 40, 40)).save(path)
     return str(path)
+
+
+def make_model_folder(
+    root: Path,
+    name: str,
+    components: tuple[str, ...] = ("transformer", "vae", "text_encoder"),
+    bits: int | None = 4,
+    files: dict[str, str] | None = None,
+) -> Path:
+    """A stand-in for a saved mflux model: tiny .safetensors shards and index files, no real weights."""
+    folder = root / name
+    folder.mkdir(parents=True)
+    for component in components:
+        (folder / component).mkdir()
+        (folder / component / "0.safetensors").write_bytes(b"x" * 100)
+        metadata = {"quantization_level": str(bits)} if bits is not None else {}
+        index = {"metadata": metadata, "weight_map": {}}
+        (folder / component / "model.safetensors.index.json").write_text(json.dumps(index))
+    for relative, text in (files or {}).items():
+        (folder / relative).write_text(text)
+    return folder
+
+
+@pytest.fixture
+def models_dir(tmp_path: Path) -> Path:
+    directory = tmp_path / "models"
+    directory.mkdir()
+    return directory
+
+
+@pytest.fixture
+def custom_worker(models_dir: Path):
+    w = Worker(FakeEngine(step_delay=0.005), models_dir=models_dir)
+    yield w
+    w.close()

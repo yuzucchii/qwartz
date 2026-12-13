@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -173,3 +174,40 @@ def test_qwen_edit_forwards_every_option(engine, tmp_path):
     assert kwargs["image_paths"] == ["/a.png", "/b.png"]
     assert kwargs["auto_mask"] == "the shirt" and kwargs["strength"] == 0.8
     assert kwargs["output_resolution"] == 768 and kwargs["num_inference_steps"] == 8
+
+
+def test_a_local_folder_with_new_config_keys_loads_through_the_compat_mirror(engine, tmp_path, monkeypatch):
+    import json
+    from dataclasses import replace
+
+    from qwartz import compat
+    from qwartz.protocol import LoadParams
+
+    folder = tmp_path / "Heretic"
+    (folder / "text_encoder").mkdir(parents=True)
+    (folder / "text_encoder" / "config.json").write_text(
+        json.dumps({"text_config": {"rope_parameters": {"mrope_section": [24, 20, 20], "rope_theta": 5000000}}})
+    )
+    monkeypatch.setattr(compat, "COMPAT_DIR", tmp_path / "compat")
+    built: list[dict] = []
+
+    class Recorder:
+        def __init__(self, **kwargs):
+            built.append(kwargs)
+            self.callbacks = SimpleNamespace(register=lambda obj: None)
+
+    real = engine._family(registry.MODELS["qwen-image-2.1"])
+    monkeypatch.setattr(engine, "_family", lambda spec: replace(real, model_class=Recorder))
+    monkeypatch.setattr(engine, "_apply_memory_policy", lambda model, low_ram: None)
+    spec = registry.MODELS["qwen-image-2.1"]
+    checkpoint = replace(spec.checkpoints[0], repo=str(folder), revision=None, custom=True)
+    params = LoadParams(model=spec.key, checkpoint=None, quantize=None, low_ram=True, compute_precision=None,
+                        small_text_encoder=False, loras=())  # fmt: skip
+    try:
+        engine.load(spec, checkpoint, params, JobContext("r1", lambda line: None, threading.Event()))
+    finally:
+        engine._model = engine._spec = None
+    model_path = Path(built[0]["model_path"])
+    assert model_path.parent == tmp_path / "compat"
+    text = json.loads((model_path / "text_encoder" / "config.json").read_text())["text_config"]
+    assert text["rope_scaling"]["mrope_section"] == [24, 20, 20] and text["rope_theta"] == 5000000

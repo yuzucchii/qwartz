@@ -39,10 +39,11 @@ Every message has `"v": 1`.
 ```json
 → {"v":1,"id":"1","cmd":"hello"}
 ← {"v":1,"id":"1","event":"ready","protocol":1,"pid":4242,"families":["qwen21","z_image"],
-   "engine":"mflux","mflux":"0.24.0","mlx":"0.32.5","python":"3.13.18","chip":"Apple M5","ram_gb":16,"gpu_working_set_gb":12.7}
+   "engine":"mflux","mflux":"0.24.0","mlx":"0.32.5","python":"3.13.18","chip":"Apple M5","ram_gb":16,"gpu_working_set_gb":12.7,
+   "models_dir":"/Users/me/.config/qwartz/models"}
 ```
 
-`engine` is `"mflux"` or `"fake"`. With the fake engine, `mflux` and `mlx` are null.
+`engine` is `"mflux"` or `"fake"`. With the fake engine, `mflux` and `mlx` are null. `models_dir` is the custom models folder the worker scans (see `models`), or null when it scans none. The worker gets it from `--models-dir PATH`; run by hand without that flag, it uses `$XDG_CONFIG_HOME/qwartz/models`, else `~/.config/qwartz/models`.
 
 ### models
 
@@ -52,13 +53,22 @@ Every message has `"v": 1`.
     {"key":"z-image-turbo","family":"z_image","label":"Z-Image Turbo","default_steps":9,"min_steps":1,
      "guidance":false,"guidance_range":null,"modes":["img2img","txt2img"],"size_multiple":16,
      "min_size":128,"max_size":2048,"max_references":0,"rgba":false,
-     "checkpoints":[{"repo":"mflux-community/z-image-turbo-mflux-q4","revision":"f427e257…","bits":4,"bytes":5902988435,"cached":false}]},
-    …]}
+     "checkpoints":[{"repo":"mflux-community/z-image-turbo-mflux-q4","revision":"f427e257…","bits":4,"bytes":5902988435,"cached":false}],
+     "custom":false,"base":null},
+    {"key":"custom:Qwen-Image-2.1-Heretic-mlx-4bit","family":"qwen21","label":"Qwen-Image-2.1-Heretic-mlx-4bit","default_steps":40,…,
+     "checkpoints":[{"repo":"/Users/me/models/Qwen-Image-2.1-Heretic-mlx-4bit","revision":null,"bits":4,"bytes":10282147581,"cached":true}],
+     "custom":true,"base":"qwen-image-2.1"},
+    …],
+   "unusable":[{"name":"my-flux-finetune","path":"/Users/me/.config/qwartz/models/my-flux-finetune",
+                "problem":"Based on FLUX, which Qwartz doesn't support yet."}]}
 ```
 
 - `modes` is a subset of `txt2img`, `img2img` (generate with `init_image`), `edit` and `mask` (edit with `mask_path` or `auto_mask`).
 - `guidance: false` means the model runs without CFG. The app must then send `guidance: null` and no negative prompt.
 - The first checkpoint is the default. `cached` says whether its weights are complete on disk.
+- **Custom models** come from the folder in `ready.models_dir`, scanned again on every `models` request. Each folder in it, or symlink to a folder, is one candidate; hidden entries and files are ignored. A usable one is listed with key `custom:<folder name>`, `custom: true`, `base` (the built-in model it was made from) and that model's rules (sizes, steps, guidance, modes). Its one checkpoint is its own folder (resolved through symlinks), with `bits` from the saved quantization and `bytes` the size of its `.safetensors` files. Built-in models have `custom: false` and `base: null`.
+- How the base is found, first match wins: `qwartz.toml` in the folder (`base = "<registry key>"`, optional `label = "…"`); `mflux_model.json` (`base_model`, else `model_name` when it is a registry key); then the folder name, searched for mflux's names for each model (`qwen-image-2.1-turbo`, `qwen-image-2.1`, `z-image-turbo` and their aliases; turbo names win).
+- A candidate that can't run is listed in `unusable` with a `problem` written for the user: base unknown, a family Qwartz doesn't run yet, missing weights (`transformer`, `vae` or `text_encoder` without `.safetensors`), a bad `qwartz.toml`, or a symlink to a missing folder. `unusable` is `[]` when there is nothing to report, including when the folder doesn't exist.
 
 ### download
 
@@ -85,8 +95,8 @@ Every message has `"v": 1`.
 
 | field | type | meaning |
 |---|---|---|
-| `model` | string, required | a registry key from `models` |
-| `checkpoint` | string or null | as for `download` |
+| `model` | string, required | a key from `models`, built-in or `custom:<name>` (the folder is scanned again first) |
+| `checkpoint` | string or null | as for `download`. A custom model only takes null or its own folder |
 | `quantize` | 3, 4, 5, 6, 8 or null | quantize at load. Null for pre-quantized checkpoints, which carry their own bits |
 | `low_ram` | bool, default false | small MLX cache limit and tiled VAE decode |
 | `compute_precision` | `"float16"`, `"bfloat16"` or null | null keeps mflux's default. M1-family Macs use `"float16"` |

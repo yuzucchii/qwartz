@@ -11,14 +11,7 @@ struct GenerateInspector: View {
         let model = app.model(form.modelKey)
         Form {
             Section("Model") {
-                Picker("Model", selection: $form.modelKey) {
-                    ForEach(app.models) { model in
-                        Text(modelLabel(model)).tag(model.key)
-                    }
-                    if app.models.isEmpty {
-                        Text("Waiting for the worker…").tag(form.modelKey)
-                    }
-                }
+                ModelPicker(selection: $form.modelKey)
                 Toggle("Low-RAM mode", isOn: $settings.lowRam)
                     .help("Smaller MLX cache and tiled VAE decoding. Recommended on 16 GB Macs. Applies at the next load.")
                 if let model, let note = memoryNote(model) {
@@ -103,11 +96,6 @@ struct GenerateInspector: View {
         .formStyle(.grouped)
     }
 
-    private func modelLabel(_ model: ModelInfo) -> String {
-        guard let checkpoint = model.defaultCheckpoint, !checkpoint.cached else { return model.label }
-        return "\(model.label) (\(checkpoint.bytes.formatted(.byteCount(style: .file))) download)"
-    }
-
     /// What we measured on a 16 GB M5 (RECON §8).
     private func memoryNote(_ model: ModelInfo) -> String? {
         guard AppSettings.physicalMemoryGB <= 16.5 else { return nil }
@@ -124,7 +112,7 @@ struct GenerateInspector: View {
 
     private func resolutionBinding(_ model: ModelInfo) -> Binding<Int> {
         Binding(
-            get: { app.generate.resolution ?? app.generate.defaultResolution(for: model) },
+            get: { app.generate.resolution ?? GenerateModel.defaultResolution },
             set: { app.generate.resolution = $0 })
     }
 }

@@ -65,6 +65,18 @@ final class AppSettings {
 
     var outputFolder: URL { URL(filePath: outputFolderPath, directoryHint: .isDirectory) }
 
+    /// Where custom models go: `QWARTZ_MODELS_DIR` (tests), else `$XDG_CONFIG_HOME/qwartz/models`, else
+    /// `~/.config/qwartz/models`. An app opened from Finder only sees `XDG_CONFIG_HOME` if it was set with
+    /// `launchctl setenv`, not in a shell profile.
+    var customModelsFolder: URL {
+        if let override = environment["QWARTZ_MODELS_DIR"], !override.isEmpty {
+            return URL(filePath: override, directoryHint: .isDirectory)
+        }
+        let config = environment["XDG_CONFIG_HOME"].flatMap { $0.hasPrefix("/") ? URL(filePath: $0, directoryHint: .isDirectory) : nil }
+            ?? URL.homeDirectory.appending(path: ".config", directoryHint: .isDirectory)
+        return config.appending(path: "qwartz/models", directoryHint: .isDirectory)
+    }
+
     /// The engine actually used: `QWARTZ_ENGINE` (scheme or shell) wins over Settings.
     var effectiveEngine: WorkerConfiguration.Engine {
         environment["QWARTZ_ENGINE"].flatMap(WorkerConfiguration.Engine.init(rawValue:)) ?? engine
@@ -91,6 +103,7 @@ final class AppSettings {
 
     func workerConfiguration() -> WorkerConfiguration? {
         guard let workerDirectory else { return nil }
-        return WorkerConfiguration(workerDirectory: workerDirectory, engine: effectiveEngine, logFile: logFile)
+        return WorkerConfiguration(
+            workerDirectory: workerDirectory, engine: effectiveEngine, logFile: logFile, modelsDirectory: customModelsFolder)
     }
 }
