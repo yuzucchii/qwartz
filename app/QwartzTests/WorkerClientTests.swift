@@ -13,6 +13,48 @@ struct WorkerClientTests {
         return client
     }
 
+    /// A worker folder whose `qwartz` package is `Fixtures/stub_worker.py`, run by the venv's interpreter
+    /// (standard library only). Returns the started client and the folder, its working directory.
+    private func startedStub(token: String? = nil) async throws -> (WorkerClient, URL) {
+        let (configuration, folder) = try stubConfiguration(token: token)
+        let client = WorkerClient(configuration: configuration)
+        try await client.start()
+        return (client, folder)
+    }
+
+    private func stubConfiguration(token: String? = nil, arguments: [String] = []) throws -> (WorkerConfiguration, URL) {
+        let folder = try TestSupport.temporaryDirectory()
+        let package = folder.appending(path: "qwartz", directoryHint: .isDirectory)
+        let bin = folder.appending(path: ".venv/bin", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        try Data().write(to: package.appending(path: "__init__.py"))
+        try FileManager.default.copyItem(
+            at: TestSupport.repoRoot.appending(path: "app/QwartzTests/Fixtures/stub_worker.py"),
+            to: package.appending(path: "__main__.py"))
+        try FileManager.default.createSymbolicLink(
+            at: bin.appending(path: "python"), withDestinationURL: TestSupport.workerDirectory.appending(path: ".venv/bin/python"))
+        let configuration = WorkerConfiguration(
+            workerDirectory: folder, engine: .fake, extraArguments: arguments, readyTimeout: .seconds(30), token: token)
+        return (configuration, folder)
+    }
+
+    /// `stub-env.json`, written by the stub at startup.
+    private struct StubEnvironment: Decodable {
+        var pid: Int32
+        var keys: [String]
+        var hfToken: String?
+
+        enum CodingKeys: String, CodingKey {
+            case pid, keys
+            case hfToken = "hf_token"
+        }
+
+        init(in folder: URL) throws {
+            self = try JSONDecoder().decode(Self.self, from: Data(contentsOf: folder.appending(path: "stub-env.json")))
+        }
+    }
+
     private func load(_ client: WorkerClient, _ model: String = "z-image-turbo") async throws {
         let reply = try await client.request(.load(LoadParams(model: model, lowRam: true)))
         guard case .loaded(let info) = reply else {
@@ -191,6 +233,112 @@ struct WorkerClientTests {
             "PYTHONPATH": "/elsewhere", "PYTHONHOME": "/elsewhere",
         ])
         #expect(environment == ["HOME": "/Users/me", "PATH": "/usr/bin", "QWARTZ_LOG_LEVEL": "DEBUG", "PYTHONUNBUFFERED": "1"])
+    }
+
+    @Test func workerEnvironmentStripsTokens() {
+        let inherited = [
+            "HOME": "/Users/me", "HF_TOKEN": "from-the-shell", "HUGGING_FACE_HUB_TOKEN": "from-the-shell",
+            "HUGGING_FACE_API": "from-a-dotenv", "HF_HUB_OFFLINE": "1",
+        ]
+        let clean = WorkerClient.workerEnvironment(from: inherited)
+        #expect(clean["HF_TOKEN"] == nil)
+        #expect(clean["HUGGING_FACE_HUB_TOKEN"] == nil)
+        #expect(clean["HUGGING_FACE_API"] == nil)
+        #expect(clean["HOME"] == "/Users/me" && clean["HF_HUB_OFFLINE"] == "1")
+
+        let withToken = WorkerClient.workerEnvironment(from: inherited, token: "t")
+        #expect(withToken["HF_TOKEN"] == "t")
+        #expect(withToken["HUGGING_FACE_HUB_TOKEN"] == nil && withToken["HUGGING_FACE_API"] == nil)
+    }
+
+    @Test func theWorkerSeesOnlyTheConfiguredToken() async throws {
+        for token in ["stub-settings-token", nil] {
+            let (client, folder) = try await startedStub(token: token)
+            await client.stop()
+            let report = try StubEnvironment(in: folder)
+            #expect(report.hfToken == token)
+            #expect(!report.keys.contains("HUGGING_FACE_HUB_TOKEN") && !report.keys.contains("HUGGING_FACE_API"))
+            #expect(!report.keys.contains { $0.hasPrefix("DYLD_") || $0.hasPrefix("XCTest") })
+        }
+    }
+
+    @Test func anUnreadableReplyFailsItsRequest() async throws {
+        let (client, _) = try await startedStub()
+        defer { Task { await client.stop() } }
+        do {
+            _ = try await client.request(.models)
+            Issue.record("an unreadable models reply should fail the request")
+        } catch WorkerError.unexpectedReply(let what) {
+            #expect(what.hasPrefix("unreadable reply: "))
+            #expect(what.contains(#""bad""#))
+        }
+
+        // A work command whose terminal event can't be read must not leave the client busy.
+        do {
+            _ = try await client.request(.load(LoadParams(model: "z-image-turbo", lowRam: true)))
+            Issue.record("an unreadable loaded reply should fail the request")
+        } catch WorkerError.unexpectedReply(let what) {
+            #expect(what.hasPrefix("unreadable reply: "))
+        }
+        #expect(await client.state == .idle)
+        guard case .unloaded = try await client.request(.unload) else {
+            Issue.record("the next work command should run")
+            return
+        }
+    }
+
+    @Test func anUnreadableReadyStopsTheWorker() async throws {
+        let (configuration, folder) = try stubConfiguration(arguments: ["--stub-bad-ready"])
+        let client = WorkerClient(configuration: configuration)
+        let started = ContinuousClock.now
+        do {
+            try await client.start()
+            Issue.record("start should fail on a ready it can't read")
+        } catch WorkerError.unexpectedReply(let what) {
+            #expect(what.hasPrefix("unreadable reply: "))
+        }
+        #expect(ContinuousClock.now - started < .seconds(10), "fails at once, not after the ready timeout")
+        #expect(await client.state == .stopped)
+        #expect(await client.pid == nil)
+        #expect(kill(try StubEnvironment(in: folder).pid, 0) != 0, "the stub process is gone")
+    }
+
+    @Test func nonWorkRequestsTimeOut() async throws {
+        let (client, _) = try await startedStub()
+        defer { Task { await client.stop() } }
+        let started = ContinuousClock.now
+        do {
+            _ = try await client.request(.stats, timeout: .milliseconds(300))
+            Issue.record("the stub never answers stats")
+        } catch WorkerError.unexpectedReply(let what) {
+            #expect(what == "no reply to stats within 300 ms")
+        }
+        #expect(ContinuousClock.now - started < .seconds(2))
+        guard case .unloaded = try await client.request(.unload) else {
+            Issue.record("the client should still work after a timeout")
+            return
+        }
+    }
+
+    @Test func aTimedOutWorkCommandStaysActiveUntilTheWorkerEndsIt() async throws {
+        let folder = try TestSupport.temporaryDirectory()
+        let (client, _) = try await startedStub()
+        defer { Task { await client.stop() } }
+        await #expect(throws: WorkerError.unexpectedReply("no reply to generate within 200 ms")) {
+            try await client.request(.generate(TestSupport.generate(into: folder)), timeout: .milliseconds(200))
+        }
+        // The worker is still running it, so the client doesn't claim to be free.
+        await #expect(throws: WorkerError.busy) { try await client.send(.unload) }
+        // Its late `done` ends it.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while await client.state != .idle, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(await client.state == .idle)
+        guard case .unloaded = try await client.request(.unload) else {
+            Issue.record("the next work command should run")
+            return
+        }
     }
 
     @Test func aMissingEnvironmentIsReportedBeforeLaunch() async throws {

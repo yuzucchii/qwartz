@@ -17,6 +17,9 @@ struct WorkerConfiguration: Sendable, Equatable {
     var modelsDirectory: URL?
     /// Python imports mlx and mflux before it answers `hello`; a cold start takes a few seconds.
     var readyTimeout: Duration = .seconds(90)
+    /// The Hugging Face token from Settings, given to the worker as `HF_TOKEN` and nowhere else. Nil leaves
+    /// huggingface_hub to its own token file (`hf auth login`).
+    var token: String?
 
     /// The venv's interpreter, launched directly: GUI apps don't get the shell's PATH, so never `uv`.
     var python: URL { workerDirectory.appending(path: ".venv/bin/python") }
@@ -166,7 +169,7 @@ actor WorkerClient {
         process.arguments = ["-m", "qwartz", "--engine", configuration.engine.rawValue] + configuration.extraArguments
             + (configuration.modelsDirectory.map { ["--models-dir", $0.path(percentEncoded: false)] } ?? [])
         process.currentDirectoryURL = configuration.workerDirectory
-        process.environment = Self.workerEnvironment(from: ProcessInfo.processInfo.environment)
+        process.environment = Self.workerEnvironment(from: ProcessInfo.processInfo.environment, token: configuration.token)
         let stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
         process.standardInput = stdin
         process.standardOutput = stdout
@@ -197,15 +200,26 @@ actor WorkerClient {
         readLog(from: stderr.fileHandleForReading)
 
         let hello = try send(.hello)
-        let reply: WorkerEvent
+        let info: ReadyInfo
         do {
-            reply = try await Self.result(of: hello, within: configuration.readyTimeout)
-        } catch WorkerError.startTimedOut {
+            let reply = try await Self.result(of: hello, within: configuration.readyTimeout)
+            guard case .ready(let readyInfo) = reply else { throw WorkerError.unexpectedReply("\(reply)") }
+            info = readyInfo
+        } catch is TimedOut {
+            abandon(hello.id, with: WorkerError.startTimedOut)
             log.append("[qwartz] no ready after \(configuration.readyTimeout); stopping the worker")
             await stop(grace: .seconds(2))
             throw WorkerError.startTimedOut
+        } catch WorkerError.exited(let exit) {
+            throw WorkerError.exited(exit)  // already gone, and reported as crashed
+        } catch {
+            // The caller gave up: leave it as before (`stop` can't wait for the exit in a cancelled task).
+            guard !Task.isCancelled else { throw error }
+            // An unreadable or wrong answer: a worker that can't say `ready` can't be used.
+            log.append("[qwartz] no usable ready (\(error.localizedDescription)); stopping the worker")
+            await stop(grace: .seconds(2))
+            throw error
         }
-        guard case .ready(let info) = reply else { throw WorkerError.unexpectedReply("\(reply)") }
         ready = info
         setState(.idle)
         return info
@@ -233,12 +247,18 @@ actor WorkerClient {
         if let pid { kill(pid, signal) }
     }
 
-    /// The app's environment minus what must not reach Python: Python overrides, and the dyld and XCTest
-    /// variables Xcode sets for the app (run and test), which would otherwise apply to the worker too.
-    static func workerEnvironment(from environment: [String: String]) -> [String: String] {
+    /// The app's environment minus what must not reach Python: Python overrides, the dyld and XCTest
+    /// variables Xcode sets for the app (run and test), which would otherwise apply to the worker too, and
+    /// any inherited Hugging Face token. `token` (from Settings) comes back as `HF_TOKEN`, the only token
+    /// a child sees; without it huggingface_hub uses its own token file (spec H).
+    static func workerEnvironment(from environment: [String: String], token: String? = nil) -> [String: String] {
         let droppedPrefixes = ["DYLD_", "__XPC_", "XCTest", "XCInject", "PYTHON"]
-        var result = environment.filter { key, _ in !droppedPrefixes.contains { key.hasPrefix($0) } }
+        let droppedKeys: Set = ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HUGGING_FACE_API"]
+        var result = environment.filter { key, _ in
+            !droppedKeys.contains(key) && !droppedPrefixes.contains { key.hasPrefix($0) }
+        }
         result["PYTHONUNBUFFERED"] = "1"
+        if let token, !token.isEmpty { result["HF_TOKEN"] = token }
         return result
     }
 
@@ -274,9 +294,29 @@ actor WorkerClient {
         return WorkerJob(id: id, events: events)
     }
 
-    /// Sends a command and waits for its terminal event.
+    /// How long a non-work command (`models`, `stats`, …) may go unanswered. The worker answers them at once,
+    /// even while work runs (PROTOCOL.md, Concurrency), so silence means it is stuck.
+    static let requestTimeout: Duration = .seconds(30)
+
+    /// Sends a command and waits for its terminal event: `requestTimeout` for a non-work command, without
+    /// limit for work (a download or a generation takes as long as it takes).
     func request(_ command: WorkerCommand) async throws -> WorkerEvent {
-        try await send(command).result()
+        try await request(command, timeout: command.isWork ? nil : Self.requestTimeout)
+    }
+
+    /// Sends a command and waits at most `timeout` (nil: no limit) for its terminal event. On timeout it
+    /// throws `unexpectedReply` and stops waiting. A work command that timed out stays the active work until
+    /// the worker ends it or exits, because the worker is still running it.
+    func request(_ command: WorkerCommand, timeout: Duration?) async throws -> WorkerEvent {
+        let job = try send(command)
+        guard let timeout else { return try await job.result() }
+        do {
+            return try await Self.result(of: job, within: timeout)
+        } catch is TimedOut {
+            let error = WorkerError.unexpectedReply("no reply to \(command.name) within \(Self.describe(timeout))")
+            abandon(job.id, with: error)
+            throw error
+        }
     }
 
     /// Cancels the running work command, if any. Its stream then ends with `cancelled`.
@@ -354,10 +394,12 @@ actor WorkerClient {
         do {
             decoded = try EventLine.decode(line)
         } catch {
-            log.append("[qwartz] ignored an unreadable worker line: \(String(decoding: line.prefix(300), as: UTF8.self))")
+            unreadable(line, error: error)
             return
         }
         guard let id = decoded.id, let continuation = pending[id] else {
+            // The end of a work command whose caller stopped waiting (a timeout): the worker is free again.
+            if let id = decoded.id, id == activeWork, decoded.event.isTerminal { complete(id) }
             notifier.yield(.event(decoded.event))
             return
         }
@@ -371,6 +413,25 @@ actor WorkerClient {
             complete(id)
             continuation.finish()
         }
+    }
+
+    /// A line that doesn't decode. If it carries the id of a request in flight, that request fails now:
+    /// waiting would hang it forever, and a hung work command would keep every later one `busy`.
+    private func unreadable(_ line: Data, error: any Error) {
+        log.append("[qwartz] unreadable worker line: \(String(decoding: line.prefix(300), as: UTF8.self)) (\(error))")
+        guard let id = EventLine.requestID(in: line), let continuation = pending[id] else { return }
+        let wasActiveWork = id == activeWork
+        complete(id)
+        // Nobody reads this job's events any more, so let the worker stop it too. Cancelling work that has
+        // already ended does nothing (PROTOCOL.md, cancel).
+        if wasActiveWork { _ = try? send(.cancel(target: id)) }
+        continuation.finish(throwing: WorkerError.unexpectedReply("unreadable reply: \(String(decoding: line.prefix(200), as: UTF8.self))"))
+    }
+
+    /// Stops waiting for a request: its stream ends with `error`. A work command stays active (see
+    /// `request(_:timeout:)`).
+    private func abandon(_ id: String, with error: WorkerError) {
+        pending.removeValue(forKey: id)?.finish(throwing: error)
     }
 
     /// Bookkeeping for a finished request. Runs before its stream ends, so a caller that sends the next
@@ -438,17 +499,28 @@ actor WorkerClient {
         notifier.yield(.state(new))
     }
 
+    /// Thrown by `result(of:within:)`; callers turn it into the `WorkerError` that fits.
+    private struct TimedOut: Error {}
+
     private static func result(of job: WorkerJob, within limit: Duration) async throws -> WorkerEvent {
         try await withThrowingTaskGroup(of: WorkerEvent.self) { group in
             group.addTask { try await job.result() }
             group.addTask {
                 try await Task.sleep(for: limit)
-                throw WorkerError.startTimedOut
+                throw TimedOut()
             }
             defer { group.cancelAll() }
-            guard let first = try await group.next() else { throw WorkerError.startTimedOut }
+            guard let first = try await group.next() else { throw TimedOut() }
             return first
         }
+    }
+
+    /// "30 s", "300 ms", "1.5 s".
+    private static func describe(_ duration: Duration) -> String {
+        let milliseconds = Int((Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15).rounded())
+        if milliseconds < 1000 { return "\(milliseconds) ms" }
+        if milliseconds % 1000 == 0 { return "\(milliseconds / 1000) s" }
+        return "\(Double(milliseconds) / 1000) s"
     }
 }
 

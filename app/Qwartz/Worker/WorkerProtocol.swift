@@ -326,6 +326,16 @@ struct EventLine: Sendable, Equatable {
         }
         return EventLine(id: header.id, event: event)
     }
+
+    private struct IDOnly: Decodable {
+        var id: String?
+    }
+
+    /// The request id of a line that `decode` can't read, if the line is a JSON object with a string `id`.
+    /// The client uses it to fail that request instead of waiting forever.
+    static func requestID(in line: Data) -> String? {
+        (try? JSONDecoder().decode(IDOnly.self, from: line))?.id
+    }
 }
 
 /// Splits a byte stream into lines on `\n` only (see PROTOCOL.md, Transport).
