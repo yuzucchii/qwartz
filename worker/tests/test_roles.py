@@ -198,6 +198,33 @@ class TestErrorExtras:
         assert (error["prompt_tokens"], error["limit"]) == (5, 4)
         monkeypatch.undo()
 
+    @pytest.mark.parametrize("key", ["v", "id", "event", "code", "message", "request_id"])
+    def test_protocol_error_refuses_an_extra_that_would_replace_a_field_of_its_own(self, key):
+        with pytest.raises(ValueError, match=key):
+            ProtocolError(ErrorCode.CONTEXT_FULL, "m", "1", extra={key: "x", "limit": 4})
+
+    @pytest.mark.parametrize("key", ["v", "id", "event", "code", "message", "request_id"])
+    def test_error_event_refuses_an_extra_that_would_replace_a_field_of_its_own(self, key):
+        with pytest.raises(ValueError, match=key):
+            protocol.error_event(ErrorCode.CONTEXT_FULL, "m", "1", **{key: "x"})
+
+    @pytest.mark.parametrize("key", ["v", "id", "event"])
+    def test_encode_event_refuses_a_field_that_would_replace_the_envelope(self, key):
+        with pytest.raises(ValueError, match=key):
+            protocol.encode_event("loaded", "1", **{key: "x"})
+
+    def test_a_bad_extra_is_an_internal_error_and_the_worker_keeps_serving(self, worker, monkeypatch):
+        def refuse() -> None:
+            raise ProtocolError(ErrorCode.CONTEXT_FULL, "Too long.", extra={"code": "oops", "limit": 4})
+
+        monkeypatch.setattr(worker.server.engine, "unload", refuse)
+        request_id = worker.send("unload")
+        error = worker.wait_for("error", request_id)
+        assert error["code"] == "internal" and error["id"] == request_id
+        assert "code" in error["message"]
+        monkeypatch.undo()
+        assert worker.wait_for("unloaded", worker.send("unload"))
+
 
 class TestEntryPoint:
     def test_main_rejects_mflux_engine_for_chat_role(self):

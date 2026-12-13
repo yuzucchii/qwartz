@@ -54,9 +54,23 @@ class ErrorCode(StrEnum):
     INTERNAL = "internal"
 
 
+# Fields every event has (PROTOCOL.md: Transport). An event's own fields can't replace them.
+ENVELOPE_FIELDS = frozenset({"v", "id", "event"})
+# Fields an error event's extras can't use: the envelope, the error's own fields and error_event's request_id.
+ERROR_RESERVED_FIELDS = ENVELOPE_FIELDS | {"code", "message", "request_id"}
+
+
+def _refuse_reserved(fields: dict[str, Any], reserved: frozenset[str], what: str) -> None:
+    """A programming error, refused loudly rather than overwriting the envelope or raising a TypeError later."""
+    clash = sorted(reserved & fields.keys())
+    if clash:
+        raise ValueError(f"{what} can't set {', '.join(clash)}: the event has fields of that name.")
+
+
 class ProtocolError(Exception):
     """A request the worker refuses. `extra` holds fields of the code's own that go into the error event next to
-    `code` and `message` (`context_full`: `prompt_tokens` and `limit`)."""
+    `code` and `message` (`context_full`: `prompt_tokens` and `limit`). An extra named like a field the event
+    already has is a ValueError here, at the raise site, where the server's handlers report it as `internal`."""
 
     def __init__(
         self,
@@ -66,10 +80,12 @@ class ProtocolError(Exception):
         extra: dict[str, Any] | None = None,
     ):
         super().__init__(message)
+        extra = dict(extra or {})
+        _refuse_reserved(extra, ERROR_RESERVED_FIELDS, "ProtocolError extra")
         self.code = code
         self.message = message
         self.request_id = request_id
-        self.extra = dict(extra or {})
+        self.extra = extra
 
 
 @dataclass(frozen=True)
@@ -120,15 +136,20 @@ def decode_request(line: str | bytes, role: str = "image") -> Request:
     return Request(id=request_id, cmd=cmd, args=args)
 
 
-def encode_event(event: str, request_id: str | None, **fields: Any) -> bytes:
-    """One protocol line. json.dumps escapes newlines inside strings, so a message is always one line."""
+def encode_event(event: str, request_id: str | None, /, **fields: Any) -> bytes:
+    """One protocol line. json.dumps escapes newlines inside strings, so a message is always one line. A field
+    named v, id or event is a ValueError: it would replace the envelope."""
+    _refuse_reserved(fields, ENVELOPE_FIELDS, f"A {event!r} event")
     message = {"v": PROTOCOL_VERSION, "id": request_id, "event": event, **fields}
     text = json.dumps(message, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     return (text + "\n").encode("utf-8")
 
 
-def error_event(code: ErrorCode, message: str, request_id: str | None, **extra: Any) -> bytes:
-    """An `error` event. `extra` adds the code's own fields after `code` and `message` (PROTOCOL.md: Errors)."""
+def error_event(code: ErrorCode, message: str, request_id: str | None, /, **extra: Any) -> bytes:
+    """An `error` event. `extra` adds the code's own fields after `code` and `message` (PROTOCOL.md: Errors). The
+    parameters are positional-only so that an extra named code, message or request_id reaches the check below
+    (a ValueError) instead of colliding with them (a TypeError)."""
+    _refuse_reserved(extra, ERROR_RESERVED_FIELDS, "An error event's extra")
     return encode_event("error", request_id, code=str(code), message=message, **extra)
 
 
