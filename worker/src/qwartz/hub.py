@@ -209,25 +209,26 @@ class HttpBackend:
 def translate(e: Exception, repo: str | None = None, revision: str | None = None) -> Exception:
     """A huggingface_hub or httpx failure as a HubError (PROTOCOL codes). Anything unexpected comes back as is,
     and main() reports it as `internal`."""
-    what = repo or "that"
     if isinstance(e, HubError):
         return e
-    if isinstance(e, GatedRepoError):  # a subclass of RepositoryNotFoundError: first
-        return access_denied(what)
-    if isinstance(e, RevisionNotFoundError):
-        return revision_not_found(what, revision)
-    if isinstance(e, RepositoryNotFoundError):  # a private repo without access looks the same (HTTP 401)
-        return repo_not_found(what)
+    if repo is not None:  # these name the repo; without one (search, whoami) they fall to the status below
+        if isinstance(e, GatedRepoError):  # a subclass of RepositoryNotFoundError: first
+            return access_denied(repo)
+        if isinstance(e, RevisionNotFoundError):
+            return revision_not_found(repo, revision)
+        if isinstance(e, RepositoryNotFoundError):  # a private repo without access looks the same (HTTP 401)
+            return repo_not_found(repo)
     if isinstance(e, HfHubHTTPError):
         status = e.response.status_code if e.response is not None else None
         if status in (401, 403):
+            refused = f"refused access to {repo}" if repo else "rejected the token"
             return HubError(
                 GATED,
-                f"Hugging Face refused access to {what} (HTTP {status}). Check the token in Settings, "
+                f"Hugging Face {refused} (HTTP {status}). Check the token in Settings, "
                 "or sign in again with hf auth login.",
             )
         if status == 404:
-            return repo_not_found(what) if repo else HubError(NOT_FOUND, "Hugging Face couldn't find that.")
+            return repo_not_found(repo) if repo else HubError(NOT_FOUND, "Hugging Face couldn't find that.")
         if status is not None and (status == 429 or status >= 500):
             return HubError(NETWORK, f"Hugging Face answered with an error (HTTP {status}). Try again in a minute.")
         return HubError(INTERNAL, f"Hugging Face answered with an error (HTTP {status}).")
@@ -714,11 +715,13 @@ TOKEN_WORD = re.compile(r"hf_[A-Za-z0-9]{30,}")
 TOKEN_VARIABLES = frozenset({"HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HUGGING_FACE_API"})
 ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=.*", re.DOTALL)
 DOWNLOAD_PROGRAMS = frozenset({"hf", "huggingface-cli"})
-# `hf download` options that take a value (huggingface_hub cli/download.py, cli/_cli_utils.py), and the old
-# huggingface-cli's --local-dir-use-symlinks.
+# `hf download` options that take a value (huggingface_hub cli/download.py, cli/_cli_utils.py: --type is
+# --repo-type's alias), and the old huggingface-cli's --local-dir-use-symlinks.
+REPO_TYPE_OPTIONS = frozenset({"--repo-type", "--type"})
+HONOURED_OPTIONS = frozenset({"--revision", "--include", "--exclude"})
 VALUE_OPTIONS = frozenset({
-    "--repo-type", "--revision", "--include", "--exclude", "--cache-dir", "--local-dir", "--token", "--max-workers",
-    "--format", "--local-dir-use-symlinks",
+    *REPO_TYPE_OPTIONS, *HONOURED_OPTIONS, "--cache-dir", "--local-dir", "--token", "--max-workers", "--format",
+    "--local-dir-use-symlinks",
 })  # fmt: skip
 LINK_HOSTS = frozenset({"huggingface.co", "www.huggingface.co", "hf.co"})
 # First path segments of huggingface.co pages that aren't models.
@@ -801,7 +804,8 @@ def _repo_from_link(url: str) -> str:
 
 def _parse_download(args: list[str], ignored: list[str]) -> Pasted:
     """The words after `hf download`: the repo, file names (which become include patterns), --revision,
-    --include and --exclude (repeatable, `=` or a space); every other option goes to `ignored`."""
+    --include and --exclude (repeatable, `=` or a space); every other option goes to `ignored`. A value or a file
+    name that starts with a dash is refused: hf takes it, but passed on to `inspect` it would read as an option."""
     repo: str | None = None
     revision: str | None = None
     include: list[str] = []
@@ -816,6 +820,8 @@ def _parse_download(args: list[str], ignored: list[str]) -> Pasted:
                 ignored.append(_redact(word))
             elif repo is None:
                 repo = word
+            elif word.startswith("-"):  # after `--`, or `-`
+                raise HubError(BAD_REQUEST, "A file name can't start with a dash.")
             else:
                 include.append(word)
             continue
@@ -829,17 +835,19 @@ def _parse_download(args: list[str], ignored: list[str]) -> Pasted:
                 value = args[i]
                 spelled = f"{option} {value}"
                 i += 1
-            elif option in ("--revision", "--include", "--exclude", "--repo-type"):
+            elif option in HONOURED_OPTIONS or option in REPO_TYPE_OPTIONS:
                 raise HubError(BAD_REQUEST, f"{option} needs a value.")
         if option == "--token":
             ignored.append("--token=***" if equals else "--token ***" if spelled != word else "--token")
-        elif option == "--repo-type":
-            _check_repo_type(value)
-        elif option in ("--revision", "--include", "--exclude"):
+        elif option in REPO_TYPE_OPTIONS:
+            _check_repo_type(option, value)
+        elif option in HONOURED_OPTIONS:
             if not value:
                 raise HubError(BAD_REQUEST, f"{option} needs a value.")
             if TOKEN_WORD.search(value):
                 ignored.append(_redact(spelled))
+            elif value.startswith("-"):
+                raise HubError(BAD_REQUEST, f"The {option} value can't start with a dash.")
             elif option == "--revision":
                 revision = value
             else:
@@ -853,14 +861,14 @@ def _parse_download(args: list[str], ignored: list[str]) -> Pasted:
     return Pasted(repo, revision, tuple(include), tuple(exclude), tuple(ignored))
 
 
-def _check_repo_type(value: str) -> None:
+def _check_repo_type(option: str, value: str) -> None:
     kind = value.strip().lower()
     if kind in ("dataset", "datasets"):
         raise HubError(BAD_REQUEST, NOT_A_DATASET)
     if kind in ("space", "spaces"):
         raise HubError(BAD_REQUEST, NOT_A_SPACE)
     if kind not in ("model", "models"):
-        raise HubError(BAD_REQUEST, "--repo-type must be model: Qwartz installs models.")
+        raise HubError(BAD_REQUEST, f"{option} must be model: Qwartz installs models.")
 
 
 def _redact(text: str) -> str:

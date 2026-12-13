@@ -706,8 +706,8 @@ python -m qwartz.hub parse < TEXT
   - a repo id `org/name`;
   - a link, `https://huggingface.co/org/name/…` or `hf.co/…`, where the path after `org/name` is ignored;
   - an `hf download …` or `huggingface-cli download …` line.
-- From a line, `--revision`, `--include` and `--exclude` (repeatable, with `=` or a space) are honoured. File names after the repo become `include` patterns.
-- Qwartz installs models only. `--repo-type model` is accepted. `--repo-type dataset` or `space` (with `=` or a space), and a link under `/datasets/` or `/spaces/`, get `bad_request`: "Qwartz installs models; this is a dataset." ("… a Space.").
+- From a line, `--revision`, `--include` and `--exclude` (repeatable, with `=` or a space) are honoured. File names after the repo become `include` patterns. A value of these, or a file name, that starts with `-` gets `bad_request` (`hf` takes `--revision=-x` and `--include --quiet` as values, but passed on to `inspect` they would read as options).
+- Qwartz installs models only. `--repo-type model` (or its alias `--type model`) is accepted. `--repo-type dataset` or `space` (with `=` or a space, and the same with `--type`), and a link under `/datasets/` or `/spaces/`, get `bad_request`: "Qwartz installs models; this is a dataset." ("… a Space.").
 - Every other flag goes to `ignored`, with its value when it takes one. `--local-dir` is one: Qwartz installs into the models folder.
 - **Tokens are never echoed.** In `ignored`, these show as `***`: the value of `--token` (`--token ***`, `--token=***`), the value of an `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN` or `HUGGING_FACE_API` assignment (`HF_TOKEN=***`), and any word that looks like a token (`hf_` followed by 30 or more letters and digits).
 - Anything else gets `bad_request`: "Paste a repo id like org/name, a Hugging Face link, or an hf download line."

@@ -218,7 +218,8 @@ def test_inspect_default_chat_model(capsys, models_dir):
     assert (z["classification"]["kind"], z["classification"]["builtin"], z["fit"]) == ("image", "z-image-turbo", "fits")
     assert z["total_bytes"] == MODELS["z-image-turbo"].checkpoints[0].size_bytes
     # The revision defaults to main, which resolves to the commit; the full commit works too.
-    _, events, _ = run(capsys, *fake("inspect", "--repo", DIGIFLOW, "--revision", DIGIFLOW_SHA, *RAM16))
+    argv = ("inspect", "--repo", DIGIFLOW, "--revision", DIGIFLOW_SHA, "--models-dir", str(models_dir), *RAM16)
+    _, events, _ = run(capsys, *fake(*argv))
     assert events[0]["sha"] == DIGIFLOW_SHA
 
 
@@ -455,6 +456,7 @@ PARSED = [
     ("hf download a/b config.json 'model*.safetensors'", ("a/b", None, ["config.json", "model*.safetensors"], [], [])),
     ("huggingface-cli download a/b", ("a/b", None, [], [], [])),
     ("~/.local/bin/hf download a/b --repo-type model", ("a/b", None, [], [], [])),
+    ("hf download a/b --type model --type=models", ("a/b", None, [], [], [])),  # hf's alias of --repo-type
     (
         "hf download a/b \\\n  --max-workers 4 -q --format json",
         ("a/b", None, [], [], ["--max-workers 4", "-q", "--format json"]),
@@ -487,6 +489,15 @@ def test_parse_pasted_variants(text, expected):
         ("https://huggingface.co/datasets/a/b", "Qwartz installs models; this is a dataset."),
         ("https://huggingface.co/spaces/a/b", "Qwartz installs models; this is a Space."),
         ("hf download a/b --repo-type space", "Qwartz installs models; this is a Space."),
+        ("hf download HuggingFaceM4/FineVision --type dataset", "Qwartz installs models; this is a dataset."),
+        ("hf download a/b --type=space", "Qwartz installs models; this is a Space."),
+        ("hf download a/b --type kernel", "--type must be model: Qwartz installs models."),
+        ("hf download a/b --type", "--type needs a value."),
+        # hf takes these as values; passed on to inspect as `--revision -x`, argparse would read an option.
+        ("hf download a/b --revision=-x", "The --revision value can't start with a dash."),
+        ("hf download a/b --include --quiet", "The --include value can't start with a dash."),
+        ("hf download a/b --exclude=-v", "The --exclude value can't start with a dash."),
+        ("hf download a/b -- -x.json", "A file name can't start with a dash."),
         ("hello world", hub.PASTE_HELP),
         ("", hub.PASTE_HELP),
         ("pip install mlx-lm", hub.PASTE_HELP),
@@ -524,21 +535,44 @@ def test_parse_reads_stdin(capsys, monkeypatch):
 # tokens ---------------------------------------------------------------------------------------------------------
 
 
-def test_no_token_in_any_output(capsys, caplog, monkeypatch, models_dir):
+def test_no_token_in_any_output(capsys, caplog, monkeypatch, models_dir, hub_transport):
     secret = "hf_test_secret"
     monkeypatch.setenv("HF_TOKEN", secret)
     make_chat_folder(models_dir, "my-llama")
+    sha = "c" * 40
+    sent: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        """The real backend, with every failure echoing the Authorization header the Hub was sent."""
+        sent.append(request.headers.get("authorization"))
+        echo = f"Invalid credentials: {request.headers.get('authorization')}"
+        failure = {"headers": {"X-Error-Message": echo}, "json": {"error": echo}}
+        path = request.url.path
+        if path == "/api/whoami-v2":
+            return httpx.Response(500, **failure)
+        if path == "/api/models":
+            return httpx.Response(400, **failure)
+        if path == "/api/models/a/b":
+            return httpx.Response(200, json={"id": "a/b", "sha": sha})
+        if path == f"/api/models/a/b/tree/{sha}":
+            return httpx.Response(200, json=[{"type": "file", "path": "config.json", "size": 10}])
+        if path == f"/a/b/resolve/{sha}/config.json":
+            return httpx.Response(401, headers={"X-Error-Code": "GatedRepo", "X-Error-Message": echo})
+        return httpx.Response(403, **failure)
+
+    hub_transport(handler)
     runs = [
-        fake("whoami"),
-        fake("search", "--query", "qwen"),
-        fake("inspect", "--repo", DIGIFLOW, "--models-dir", str(models_dir)),
-        fake("inspect", "--repo", "nobody/nothing-here"),
+        ("whoami",),
+        ("search", "--query", "qwen"),
+        ("inspect", "--repo", "a/b", "--models-dir", str(models_dir)),
+        ("inspect", "--repo", "nobody/nothing-here", "--models-dir", str(models_dir)),
         ("scan", "--models-dir", str(models_dir)),
     ]
     for argv in runs:
-        hub.main(list(argv))
+        assert hub.main(list(argv)) in (0, 1)
         out, err = capsys.readouterr()
         assert out and secret not in out and secret not in err
+    assert sent and set(sent) == {f"Bearer {secret}"}  # the token went to the Hub, and nowhere else
     pasted = f"HF_TOKEN={secret} hf download a/b --token {secret} --token={secret}"
     monkeypatch.setattr(sys, "stdin", io.StringIO(pasted))
     assert hub.main(["parse"]) == 0
@@ -639,6 +673,49 @@ def test_http_backend_whoami_with_a_rejected_token(hub_transport, monkeypatch):
     monkeypatch.setenv("HF_TOKEN", TOKEN)
     hub_transport(lambda request: httpx.Response(401))
     assert hub.HttpBackend().whoami() is None
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_http_backend_rejected_token_on_a_request_without_a_repo(hub_transport, status):
+    """A search (or whoami) names no repo, so the message speaks of the token, not of a repo."""
+    rejected = {"X-Error-Message": "Invalid credentials in Authorization header"}
+    hub_transport(lambda request: httpx.Response(status, headers=rejected))
+    calls = [lambda backend: backend.list_models("qwen", "downloads", 5)]
+    if status == 403:  # a 401 from whoami means no account (above)
+        calls.append(lambda backend: backend.whoami())
+    for call in calls:
+        with pytest.raises(hub.HubError) as caught:
+            call(hub.HttpBackend())
+        assert (caught.value.code, caught.value.message) == (
+            "gated",
+            f"Hugging Face rejected the token (HTTP {status}). Check the token in Settings, "
+            "or sign in again with hf auth login.",
+        )
+
+
+def test_inspect_of_a_gated_repo_whose_config_this_account_cant_read(hub_transport, models_dir):
+    """PROTOCOL, inspect: the details and the file list are public, the files aren't; that's `gated`."""
+    sha = "c" * 40
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/models/a/b":
+            return httpx.Response(200, json={"id": "a/b", "sha": sha, "gated": "manual"})
+        if path == f"/api/models/a/b/tree/{sha}":
+            files = [
+                {"type": "file", "path": "config.json", "size": 10},
+                {"type": "file", "path": "model.safetensors", "size": 100},
+            ]
+            return httpx.Response(200, json=files)
+        if path == f"/a/b/resolve/{sha}/config.json":
+            return httpx.Response(401, headers={"X-Error-Code": "GatedRepo"})
+        return httpx.Response(500)
+
+    hub_transport(handler)
+    with pytest.raises(hub.HubError) as caught:
+        hub.inspect_repo(hub.HttpBackend(), "a/b", None, [], [], models_dir, None, None)
+    assert caught.value.code == "gated"
+    assert caught.value.message.startswith("Access denied. a/b requires approval")
 
 
 # As a program ---------------------------------------------------------------------------------------------------
