@@ -38,6 +38,11 @@ IMAGE_SUFFIXES = frozenset({".png", ".webp", ".tif", ".tiff", ".jpg", ".jpeg"})
 SEED_MAX = 2**32 - 1
 MAX_SIDE = 4096
 
+# The chat worker's `chat` (PROTOCOL.md: Chat worker, chat).
+MESSAGE_ROLES = ("system", "user", "assistant", "tool")
+CHAT_MAX_TOKENS = 32768  # max_tokens: 1 … this
+CHAT_CONTEXT_MIN, CHAT_CONTEXT_MAX = 256, 131072  # context_limit's range
+
 
 class ErrorCode(StrEnum):
     BAD_REQUEST = "bad_request"
@@ -223,6 +228,53 @@ class EditParams:
     preview_every: int
 
 
+@dataclass(frozen=True)
+class ChatLoadParams:
+    model: str  # a chat model key: a built-in, or custom:<folder name>
+
+
+@dataclass(frozen=True)
+class SamplingParams:
+    """A chat request's sampling overrides. None takes the model's default for this `think`."""
+
+    temperature: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
+    min_p: float | None = None
+    presence_penalty: float | None = None
+    repetition_penalty: float | None = None
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    """A past tool call in an assistant message. `arguments` is always a JSON object (PROTOCOL.md: chat)."""
+
+    id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ChatMessage:
+    role: str  # one of MESSAGE_ROLES
+    content: str  # never None; "" when there is none
+    reasoning_content: str | None = None  # assistant only
+    tool_calls: tuple[ToolCall, ...] = ()  # assistant only
+    tool_call_id: str | None = None  # tool messages only, where it is required
+
+
+@dataclass(frozen=True)
+class ChatParams:
+    model: str
+    messages: tuple[ChatMessage, ...]  # the whole transcript, oldest first; never empty
+    tools: tuple[dict[str, Any], ...] | None  # OpenAI-style function objects, unchanged; None when none (or [])
+    think: bool
+    sampling: SamplingParams | None
+    max_tokens: int
+    context_limit: int
+    cache_key: str | None
+
+
 def parse_params(request: Request, role: str = "image") -> object | None:
     """Syntactic checks only. Rules that depend on the loaded model live in registry.check_*. `role` picks the
     command table the request was decoded with (`decode_request`): the same name can mean different work."""
@@ -230,8 +282,8 @@ def parse_params(request: Request, role: str = "image") -> object | None:
     cmd = request.cmd
     if cmd == "cancel":
         return CancelParams(target=f.string("target", required=True, non_empty=True))
-    if role != "image":
-        return None  # the chat role's load and chat parameters come with the chat engine
+    if role == "chat":
+        return _parse_chat_params(f, cmd)
     if cmd == "download":
         return DownloadParams(model=f.string("model", required=True), checkpoint=f.checkpoint("checkpoint"))
     if cmd == "load":
@@ -294,16 +346,38 @@ def parse_params(request: Request, role: str = "image") -> object | None:
     return None  # hello, models, stats, unload, shutdown take no parameters
 
 
-class _Fields:
-    """Typed access to a request's arguments. JSON null counts as absent."""
+def _parse_chat_params(f: _Fields, cmd: str) -> object | None:
+    """The chat role's `load` and `chat` (PROTOCOL.md: Chat worker). Whether the loaded model can take a request
+    (`not_loaded`, `unsupported`, `context_full`) is the server's and the engine's to say."""
+    if cmd == "load":
+        return ChatLoadParams(model=f.string("model", required=True))
+    if cmd == "chat":
+        return ChatParams(
+            model=f.string("model", required=True),
+            messages=f.messages("messages"),
+            tools=f.tools("tools"),
+            think=f.boolean("think", default=False),
+            sampling=f.sampling("sampling"),
+            max_tokens=f.integer("max_tokens", required=True, minimum=1, maximum=CHAT_MAX_TOKENS),
+            context_limit=f.integer("context_limit", required=True, minimum=CHAT_CONTEXT_MIN, maximum=CHAT_CONTEXT_MAX),
+            cache_key=f.string("cache_key", non_empty=True),
+        )
+    return None  # hello, stats, unload, shutdown take no parameters
 
-    def __init__(self, request: Request):
-        self._args = request.args
+
+class _Fields:
+    """Typed access to a request's arguments, or (with `args` and `prefix`) to an object inside them, such as
+    `sampling`. JSON null counts as absent."""
+
+    def __init__(self, request: Request, args: dict[str, Any] | None = None, prefix: str = ""):
+        self._args = request.args if args is None else args
+        self._request = request
         self._id = request.id
         self._cmd = request.cmd
+        self._prefix = prefix
 
     def fail(self, name: str, why: str) -> None:
-        raise ProtocolError(ErrorCode.BAD_REQUEST, f"{self._cmd}: {name!r} {why}.", self._id)
+        raise ProtocolError(ErrorCode.BAD_REQUEST, f"{self._cmd}: {self._prefix + name!r} {why}.", self._id)
 
     def _get(self, name: str, required: bool) -> Any:
         value = self._args.get(name)
@@ -415,6 +489,85 @@ class _Fields:
                 self.fail(name, "has a scale that is not a finite number")
             loras.append(LoraSpec(path=item["path"], scale=float(scale)))
         return tuple(loras)
+
+    def messages(self, name: str) -> tuple[ChatMessage, ...]:
+        value = self._get(name, True)
+        if not isinstance(value, list) or not value:
+            self.fail(name, "must be a non-empty list of messages")
+        return tuple(self._message(f"{name}[{i}]", item) for i, item in enumerate(value))
+
+    def _message(self, where: str, item: Any) -> ChatMessage:
+        """One message. A field of another role (`reasoning_content` or `tool_calls` outside an assistant message,
+        `tool_call_id` outside a tool message) is refused when it holds something; null or empty is not given."""
+        if not isinstance(item, dict):
+            self.fail(where, 'must be an object with "role" and "content"')
+        role = item.get("role")
+        if role not in MESSAGE_ROLES:
+            self.fail(f"{where}.role", f"must be one of {list(MESSAGE_ROLES)}, got {role!r}")
+        content = item.get("content")
+        if not isinstance(content, str):
+            self.fail(f"{where}.content", 'must be a string (send "" when there is none)')
+        reasoning = item.get("reasoning_content")
+        if reasoning is not None and not isinstance(reasoning, str):
+            self.fail(f"{where}.reasoning_content", "must be a string")
+        if reasoning and role != "assistant":
+            self.fail(f"{where}.reasoning_content", "is only for assistant messages")
+        calls = item.get("tool_calls")
+        if calls is not None and not isinstance(calls, list):
+            self.fail(f"{where}.tool_calls", 'must be a list of {"id", "name", "arguments"} objects')
+        if calls and role != "assistant":
+            self.fail(f"{where}.tool_calls", "is only for assistant messages")
+        call_id = item.get("tool_call_id")
+        if role == "tool":
+            if not isinstance(call_id, str) or not call_id:
+                self.fail(f"{where}.tool_call_id", "is required for tool messages: the id of the call it answers")
+        elif call_id is not None and call_id != "":
+            self.fail(f"{where}.tool_call_id", "is only for tool messages")
+        return ChatMessage(
+            role=role,
+            content=content,
+            reasoning_content=reasoning if role == "assistant" else None,
+            tool_calls=tuple(self._tool_call(f"{where}.tool_calls[{j}]", c) for j, c in enumerate(calls or ())),
+            tool_call_id=call_id if role == "tool" else None,
+        )
+
+    def _tool_call(self, where: str, call: Any) -> ToolCall:
+        if not isinstance(call, dict):
+            self.fail(where, 'must be an object with "id", "name" and "arguments"')
+        for key in ("id", "name"):
+            if not isinstance(call.get(key), str) or not call[key]:
+                self.fail(f"{where}.{key}", "must be a non-empty string")
+        if not isinstance(call.get("arguments"), dict):
+            self.fail(f"{where}.arguments", "must be a JSON object")
+        return ToolCall(id=call["id"], name=call["name"], arguments=call["arguments"])
+
+    def tools(self, name: str) -> tuple[dict[str, Any], ...] | None:
+        """OpenAI-style function objects, kept as they are (the template renders their keys). [] counts as null."""
+        value = self._get(name, False)
+        if value is None:
+            return None
+        if not isinstance(value, list) or not all(isinstance(tool, dict) for tool in value):
+            self.fail(name, "must be a list of function objects")
+        return tuple(value) or None
+
+    def sampling(self, name: str) -> SamplingParams | None:
+        value = self._get(name, False)
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            self.fail(name, "must be an object or null")
+        s = _Fields(self._request, value, prefix=f"{self._prefix}{name}.")
+        repetition_penalty = s.number("repetition_penalty")
+        if repetition_penalty is not None and repetition_penalty <= 0:
+            s.fail("repetition_penalty", "must be above 0 (1 is off)")
+        return SamplingParams(
+            temperature=s.number("temperature", minimum=0.0),
+            top_p=s.number("top_p", minimum=0.0, maximum=1.0),
+            top_k=s.integer("top_k", minimum=0),
+            min_p=s.number("min_p", minimum=0.0, maximum=1.0),
+            presence_penalty=s.number("presence_penalty"),
+            repetition_penalty=repetition_penalty,
+        )
 
     def _range(self, name: str, value: float, minimum: float | None, maximum: float | None) -> None:
         if minimum is not None and value < minimum:

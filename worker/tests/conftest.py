@@ -14,10 +14,13 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
+from qwartz.catalog import INSTALL_RECORD
+from qwartz.engine_chat_fake import FakeChatEngine
 from qwartz.engine_fake import FakeEngine
+from qwartz.registry import CHAT_MODELS
 from qwartz.server import Emitter, Server
 
-TERMINAL_EVENTS = ("done", "cancelled", "error")
+TERMINAL_EVENTS = ("done", "cancelled", "error", "chat_done")
 
 
 class EventSink:
@@ -186,6 +189,44 @@ def make_chat_folder(
         (folder / relative).parent.mkdir(parents=True, exist_ok=True)
         (folder / relative).write_text(text)
     return folder
+
+
+# The mlx-lm model type of each built-in chat model (RECON §17).
+BUILTIN_CHAT_TYPES = {"deepseek-v4-qwen3.5-9b": "qwen3_5", "phi-3.5-mini": "phi3"}
+
+
+def make_builtin_chat_folder(root: Path, key: str) -> Path:
+    """A stand-in for a built-in chat model installed by the hub helper: its folder name, model type and a complete
+    install record naming its repo, so `registry.scan_chat` finds it. No real weights."""
+    spec = CHAT_MODELS[key]
+    record = {
+        "status": "complete", "repo": spec.repo, "sha": spec.revision, "kind": "chat", "base": BUILTIN_CHAT_TYPES[key],
+        "include": [], "exclude": [], "files": {}, "pid": 4321, "started": "2026-12-13T10:00:00Z",
+        "finished": "2026-12-13T10:05:00Z",
+    }  # fmt: skip
+    return make_chat_folder(
+        root, spec.folder_name, model_type=BUILTIN_CHAT_TYPES[key], files={INSTALL_RECORD: json.dumps(record)}
+    )
+
+
+def chat_worker_with(models_dir: Path, step_delay: float, **engine_args) -> Worker:
+    """An in-process chat worker with the fake chat engine."""
+    return Worker(FakeChatEngine(step_delay=step_delay, **engine_args), models_dir=models_dir, role="chat")
+
+
+@pytest.fixture
+def chat_worker(models_dir: Path):
+    w = chat_worker_with(models_dir, 0.005)
+    yield w
+    w.close()
+
+
+@pytest.fixture
+def slow_chat_worker(models_dir: Path):
+    """Words slow enough to cancel, or to send a second request into, while a chat runs."""
+    w = chat_worker_with(models_dir, 0.15)
+    yield w
+    w.close()
 
 
 @contextlib.contextmanager

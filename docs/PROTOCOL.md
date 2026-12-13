@@ -290,7 +290,7 @@ The next `chat` in that tool loop sends the whole transcript again, now ending w
 | `sampling` | object or null | `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repetition_penalty`, each a number or null. A null or missing key takes the model's default for this `think` (`sampling_think` or `sampling_plain`) |
 | `max_tokens` | int 1 … 32768, required | cap on generated tokens, reasoning included |
 | `context_limit` | int 256 … 131072, required | cap on prompt tokens. A longer prompt gets `context_full` |
-| `cache_key` | string or null | names this conversation's prompt cache. The app sends `<chat id>:<model key>`. Null means no reuse |
+| `cache_key` | non-empty string or null | names this conversation's prompt cache. The app sends `<chat id>:<model key>`. Null means no reuse |
 
 `sampling` ranges: `temperature` ≥ 0 (0 is greedy); `top_p` 0 … 1 (0 and 1 turn it off); `top_k` an int ≥ 0 (0 is off); `min_p` 0 … 1 (0 is off); `presence_penalty` any number (0 is off; mlx-lm looks at the last 20 tokens); `repetition_penalty` > 0 (1 is off).
 
@@ -304,7 +304,7 @@ Each message:
 | `tool_calls` | list of `{"id","name","arguments"}`, optional | assistant only. `arguments` is always a JSON object, because the template renders past calls in the trained form only then |
 | `tool_call_id` | string | required for `tool` messages: the `id` of the call it answers |
 
-- A bad `role`, a `tool` message without `tool_call_id`, or `arguments` that isn't an object gets `bad_request`.
+- A bad `role`, a `tool` message without `tool_call_id`, or `arguments` that isn't an object gets `bad_request`. So does a field on a message of a role it isn't for (`reasoning_content` or `tool_calls` outside an `assistant` message, `tool_call_id` outside a `tool` message) when it holds something; null, `""` and `[]` count as not given.
 - The worker hands the messages to the chat template as they are, only reshaped into the template's `tool_calls` form; it never drops or folds a message. The app converts the transcript before sending it to a model that can't take part of it. Qwen's template uses only the first two system messages; Phi's has no `tool` role, drops empty system messages and has nowhere for reasoning.
 
 Events, in order:
@@ -356,15 +356,16 @@ The app then leaves out the oldest turns in one chunk, down to about 75% of the 
 ### Fake chat engine (`--engine fake`)
 
 It is deterministic, and the app's tests rely on these rules:
-- **Tokens** are the whitespace-separated words of all messages. More than `context_limit` gets `context_full` with those counts.
+- **Tokens** are the whitespace-separated words of all messages' `content`. More than `context_limit` gets `context_full` with those counts, before any `prompt_progress`.
 - **Prefill:** two `prompt_progress` events, half and then all.
-- **Reasoning:** with `think`, the reasoning "Thinking about it." comes first.
+- **Reasoning:** with `think`, on a model that thinks (`chat_models[].thinking`), the reasoning "Thinking about it." comes first.
 - **Tool calls:** only when `tools` are given and the **last message is a `user` message**:
   - `badcall` in it gives `tool_call_error` with `raw: "<tool_call>oops"` and `reason: "No function provided."`;
   - otherwise `draw` or `image` in it (in any case) gives `tool_call` with `call_id` `"call_<n>"` (counting from 1 in each worker session), `name: "generate_image"` and `arguments: {"prompt": <the message text>}`;
   - either way the turn ends with `finish_reason: "tool_calls"`. A tool result never triggers another call, so agent tests don't run to the 4-call limit.
 - **Answer:** after a `tool` message, "Here is what I made: <the first 60 characters of its content>"; otherwise "You said: <the last user message>".
-- **Streaming:** each word is one `chat_delta`, `--fake-step-delay` seconds apart. Cancel is checked between words.
+- **Streaming:** each word is one `chat_delta` (carrying the whitespace before it, so a channel's texts joined are its text), `--fake-step-delay` seconds apart. Cancel is checked between words.
+- **Length:** each word, and a tool call, is one generated token. `max_tokens` ends the reply with `length`; a tool call it reaches is dropped, with no `tool_call_error`.
 - **Memory:** `load` checks `resident_gb` against a working set of 12.7 GB.
 
 ## Errors

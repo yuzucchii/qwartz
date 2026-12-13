@@ -25,6 +25,7 @@ from qwartz.catalog import (
     download_commit,
     identify_by_name,
     inspect_folder,
+    mlx_lm_model_types,
     normalized_name,
     unsupported_type_reason,
 )
@@ -616,6 +617,51 @@ def get_chat_model(key: str, request_id: str | None = None, models_dir: Path | N
     known = ", ".join(CHAT_MODELS)
     message = f"Unknown chat model {key!r}. Known chat models: {known}, or custom:<folder name>."
     raise ProtocolError(ErrorCode.BAD_REQUEST, message, request_id)
+
+
+def check_chat_load(spec: ChatModelSpec, working_set_gb: float | None, request_id: str | None = None) -> None:
+    """What a chat `load` checks before any weights are read, beyond the completeness `get_chat_model` already
+    required (PROTOCOL, Chat worker, load). Both chat engines go through it, so the fake engine refuses what the real
+    one would: a `model_type` mlx-lm doesn't run (`bad_request`; a folder with a complete install record counts as
+    a chat folder whatever its type), a `model_file` key, which needs the folder's own Python code and so
+    `trust_remote_code` (`unsupported`; mlx_lm/utils.py:458-470), and a model larger than this Mac's GPU working set
+    (`too_big`). `working_set_gb` None skips the last."""
+    if spec.path is None:  # get_chat_model sets it; a spec straight from CHAT_MODELS has none
+        raise ProtocolError(ErrorCode.MODEL_MISSING, f"{spec.label} isn't installed.", request_id)
+    config = _json_file(Path(spec.path) / "config.json")
+    if not isinstance(config, dict):
+        raise ProtocolError(ErrorCode.BAD_REQUEST, f"{spec.label}: config.json can't be read.", request_id)
+    model_type = config.get("model_type")
+    if not isinstance(model_type, str) or model_type not in mlx_lm_model_types():
+        if isinstance(model_type, str):
+            reason = unsupported_type_reason(model_type)
+        else:
+            reason = "config.json has no model_type."
+        raise ProtocolError(ErrorCode.BAD_REQUEST, f"{spec.label} can't be used: {reason}", request_id)
+    if config.get("model_file") is not None:
+        message = f"{spec.label} needs its own Python code to run (model_file in config.json), which Qwartz never runs."
+        raise ProtocolError(ErrorCode.UNSUPPORTED, message, request_id)
+    if working_set_gb is not None and spec.resident_gb > working_set_gb:
+        message = (
+            f"{spec.label} needs about {spec.resident_gb:.1f} GB; "
+            f"this Mac's GPU working set is {working_set_gb:.1f} GB."
+        )
+        raise ProtocolError(ErrorCode.TOO_BIG, message, request_id)
+
+
+def saved_chat_bits(folder: Path) -> int | None:
+    """The quantization bits in a chat folder's config.json: MLX's `quantization`, else `quantization_config` (at
+    the top or in `text_config`, where mlx-lm also looks; utils.py:476-479). None when unquantized or unreadable."""
+    config = _json_file(folder / "config.json")
+    if not isinstance(config, dict):
+        return None
+    text_config = config.get("text_config") if isinstance(config.get("text_config"), dict) else {}
+    candidates = (config.get("quantization"), config.get("quantization_config"), text_config.get("quantization_config"))
+    for settings in candidates:
+        bits = settings.get("bits") if isinstance(settings, dict) else None
+        if isinstance(bits, int) and not isinstance(bits, bool) and 1 <= bits <= 16:
+            return bits
+    return None
 
 
 def _chat_folders(models_dir: Path | None) -> list[_ChatFolder]:

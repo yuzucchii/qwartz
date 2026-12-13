@@ -80,8 +80,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def create_engine(args: argparse.Namespace):
     if args.role == "chat":
-        # The chat engines (fake and mlx-lm) come with the chat commands.
-        raise SystemExit("python -m qwartz: the chat role has no engine in this build yet.")
+        if args.engine == "fake":
+            from qwartz.engine_chat_fake import FakeChatEngine
+
+            return FakeChatEngine(step_delay=args.fake_step_delay)
+        # The mlx-lm engine comes with mlx_lm itself (engine_mlxlm.py).
+        raise SystemExit("python -m qwartz: the mlxlm chat engine isn't in this build yet; use --engine fake.")
     if args.engine == "fake":
         from qwartz.engine_fake import FakeEngine
 

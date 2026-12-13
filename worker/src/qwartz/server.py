@@ -4,7 +4,8 @@ One framework serves both worker roles (docs/PROTOCOL.md): `image` (mflux) and `
 its own command table (`protocol.ROLE_COMMANDS`). The reader answers the role's immediate commands (hello,
 stats, cancel, and models for images) at once, even while a job runs. Work commands go through a queue to the
 main thread; a second one while the first is running gets `busy`, because the app owns the job queue. A command
-from the other role's table gets `unknown_command`.
+from the other role's table gets `unknown_command`. The chat role's work is `load`, `unload` and `chat`; a chat
+ends with `chat_done`, also when it is cancelled, which the server sends from the engine's `ChatResult`.
 """
 
 from __future__ import annotations
@@ -17,12 +18,15 @@ from pathlib import Path
 from typing import BinaryIO, Callable
 
 from qwartz import registry
+from qwartz.chat_engine import ChatContext, ChatEngine, ChatResult
 from qwartz.engine import Cancelled, Engine, JobContext
 from qwartz.protocol import (
     PROTOCOL_VERSION,
     ROLE_COMMANDS,
     SHUTDOWN,
     CancelParams,
+    ChatLoadParams,
+    ChatParams,
     DownloadParams,
     EditParams,
     ErrorCode,
@@ -35,7 +39,7 @@ from qwartz.protocol import (
     error_event,
     parse_params,
 )
-from qwartz.registry import ModelSpec
+from qwartz.registry import ChatModelSpec, ModelSpec
 
 log = logging.getLogger("qwartz.server")
 
@@ -77,7 +81,7 @@ class Emitter:
 class Server:
     def __init__(
         self,
-        engine: Engine,
+        engine: Engine | ChatEngine,
         input_stream: BinaryIO,
         emit: Emitter,
         models_dir: Path | None = None,
@@ -85,19 +89,21 @@ class Server:
     ):
         if role not in ROLE_COMMANDS:
             raise ValueError(f"unknown worker role {role!r}; expected one of {sorted(ROLE_COMMANDS)}")
-        self.engine = engine  # the image role's Engine, or the chat role's engine
+        self.engine = engine  # the image role's Engine, or the chat role's ChatEngine
         self.role = role
         # The models folder: scanned on every image `models` and every chat `load` (None: no scanning).
         self.models_dir = models_dir
         self._work_commands = ROLE_COMMANDS[role][1]
         self._handlers = self._work_handlers()
+        assert set(self._handlers) == self._work_commands, "every work command needs a handler"
         self._input = input_stream
         self._emit = emit
         self._work: queue.Queue = queue.Queue()
         self._lock = threading.Lock()
         self._active_id: str | None = None  # the accepted work item, from acceptance until it finishes
         self._cancel = threading.Event()
-        self._loaded: tuple[ModelSpec, str] | None = None  # (spec, checkpoint repo or path), for `stats`
+        # (spec, checkpoint repo or path; a chat model's folder), for `stats` and the chat role's `chat`.
+        self._loaded: tuple[ModelSpec | ChatModelSpec, str] | None = None
 
     # Lifecycle ----------------------------------------------------------------------------------
 
@@ -227,17 +233,13 @@ class Server:
                 "generate": self._job,
                 "edit": self._job,
             }
-        # The chat role's load and chat come with the chat engine.
-        return {"unload": self._unload}
+        return {"load": self._chat_load, "unload": self._unload, "chat": self._chat}
 
     def _run_work(self, request: Request, params: object) -> None:
-        ctx = JobContext(request.id, self._emit, self._cancel)
+        context = ChatContext if self.role == "chat" else JobContext
+        ctx = context(request.id, self._emit, self._cancel)
         try:
-            handler = self._handlers.get(request.cmd)
-            if handler is None:
-                message = f"The {self.role} worker can't run {request.cmd!r} yet."
-                raise ProtocolError(ErrorCode.INTERNAL, message, request.id)
-            terminal = handler(params, ctx)
+            terminal = self._handlers[request.cmd](params, ctx)
         except Cancelled as c:
             terminal = encode_event("cancelled", request.id, at_step=c.at_step)
         except ProtocolError as e:
@@ -303,6 +305,50 @@ class Server:
             height=result.height,
             peak_memory_gb=result.peak_memory_gb,
         )
+
+    # The chat role's work (PROTOCOL.md: Chat worker) ------------------------------------------------------------
+
+    def _chat_load(self, params: object, ctx: JobContext) -> bytes:
+        """Scan the models folder again, check the folder and the memory before any weights are read, then
+        replace the loaded model. A refused load leaves the loaded model as it was."""
+        assert isinstance(params, ChatLoadParams)
+        spec = registry.get_chat_model(params.model, ctx.request_id, self.models_dir)
+        registry.check_chat_load(spec, self.engine.info().get("gpu_working_set_gb"), ctx.request_id)
+        if self._loaded is not None:
+            self.engine.unload()
+            self._loaded = None
+        details = self.engine.load(spec, ctx)
+        self._loaded = (spec, spec.path)
+        return encode_event(
+            "loaded",
+            ctx.request_id,
+            model=spec.key,
+            checkpoint=spec.path,
+            bits=details.get("bits"),
+            lazy=False,  # mlx-lm reads the weights during load
+            context_limit=spec.context_limit,
+        )
+
+    def _chat(self, params: object, ctx: JobContext) -> bytes:
+        """One chat turn. It always ends with `chat_done`, also when cancelled (`finish_reason: cancelled`), unless
+        it is refused with an `error`."""
+        assert isinstance(params, ChatParams) and isinstance(ctx, ChatContext)
+        if self._loaded is None:
+            raise ProtocolError(ErrorCode.NOT_LOADED, "No chat model is loaded; send load first.", ctx.request_id)
+        spec = self._loaded[0]
+        assert isinstance(spec, ChatModelSpec)
+        if params.model != spec.key:
+            message = f"{params.model!r} isn't loaded ({spec.key!r} is); send load first."
+            raise ProtocolError(ErrorCode.NOT_LOADED, message, ctx.request_id)
+        if params.tools and not spec.tools:
+            message = f"{spec.label} can't call tools; send this chat without tools."
+            raise ProtocolError(ErrorCode.UNSUPPORTED, message, ctx.request_id)
+        try:
+            result = self.engine.chat(spec, params, ctx)
+        except Cancelled:
+            # The engine should return a cancelled ChatResult with its own counts; this is what the context saw.
+            result = ChatResult("cancelled", ctx.prompt_tokens, ctx.deltas, None, None, None)
+        return encode_event("chat_done", ctx.request_id, **result.event_fields())
 
     def _safe_unload(self) -> None:
         try:
