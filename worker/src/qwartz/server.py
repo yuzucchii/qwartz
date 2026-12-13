@@ -1,8 +1,10 @@
 """Request loop: a reader thread for stdin, one work item at a time on the calling (main) thread.
 
-The reader answers hello, models, stats and cancel at once, even while a job runs. Work commands go
-through a queue to the main thread; a second one while the first is running gets `busy`, because the
-app owns the job queue (docs/PROTOCOL.md).
+One framework serves both worker roles (docs/PROTOCOL.md): `image` (mflux) and `chat` (mlx-lm). Each role has
+its own command table (`protocol.ROLE_COMMANDS`). The reader answers the role's immediate commands (hello,
+stats, cancel, and models for images) at once, even while a job runs. Work commands go through a queue to the
+main thread; a second one while the first is running gets `busy`, because the app owns the job queue. A command
+from the other role's table gets `unknown_command`.
 """
 
 from __future__ import annotations
@@ -12,13 +14,14 @@ import os
 import queue
 import threading
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Callable
 
 from qwartz import registry
 from qwartz.engine import Cancelled, Engine, JobContext
 from qwartz.protocol import (
     PROTOCOL_VERSION,
-    WORK_COMMANDS,
+    ROLE_COMMANDS,
+    SHUTDOWN,
     CancelParams,
     DownloadParams,
     EditParams,
@@ -37,6 +40,18 @@ from qwartz.registry import ModelSpec
 log = logging.getLogger("qwartz.server")
 
 _EOF = object()
+
+# The work commands after which the worker sends an unsolicited `stats`, whether they succeeded or not.
+_STATS_AFTER = {
+    "image": frozenset({"load", "unload", "generate", "edit"}),
+    "chat": frozenset({"load", "unload", "chat"}),
+}
+
+WorkHandler = Callable[[object, JobContext], bytes]  # (params, ctx) -> the terminal event
+
+
+def _error(e: ProtocolError, request_id: str | None) -> bytes:
+    return error_event(e.code, e.message, request_id, **e.extra)
 
 
 class Emitter:
@@ -60,16 +75,29 @@ class Emitter:
 
 
 class Server:
-    def __init__(self, engine: Engine, input_stream: BinaryIO, emit: Emitter, models_dir: Path | None = None):
-        self.engine = engine
-        self.models_dir = models_dir  # the custom models folder, scanned on every `models` (None: no scanning)
+    def __init__(
+        self,
+        engine: Engine,
+        input_stream: BinaryIO,
+        emit: Emitter,
+        models_dir: Path | None = None,
+        role: str = "image",
+    ):
+        if role not in ROLE_COMMANDS:
+            raise ValueError(f"unknown worker role {role!r}; expected one of {sorted(ROLE_COMMANDS)}")
+        self.engine = engine  # the image role's Engine, or the chat role's engine
+        self.role = role
+        # The models folder: scanned on every image `models` and every chat `load` (None: no scanning).
+        self.models_dir = models_dir
+        self._work_commands = ROLE_COMMANDS[role][1]
+        self._handlers = self._work_handlers()
         self._input = input_stream
         self._emit = emit
         self._work: queue.Queue = queue.Queue()
         self._lock = threading.Lock()
         self._active_id: str | None = None  # the accepted work item, from acceptance until it finishes
         self._cancel = threading.Event()
-        self._loaded: tuple[ModelSpec, str] | None = None  # (spec, checkpoint repo or path)
+        self._loaded: tuple[ModelSpec, str] | None = None  # (spec, checkpoint repo or path), for `stats`
 
     # Lifecycle ----------------------------------------------------------------------------------
 
@@ -82,7 +110,7 @@ class Server:
                 log.info("stdin closed; shutting down")
                 break
             request, params = item
-            if request.cmd == "shutdown":
+            if request.cmd == SHUTDOWN:
                 self._emit(encode_event("bye", request.id))
                 break
             try:
@@ -106,22 +134,22 @@ class Server:
 
     def _handle_line(self, raw: bytes) -> None:
         try:
-            request = decode_request(raw)
-            params = parse_params(request)
+            request = decode_request(raw, self.role)
+            params = parse_params(request, self.role)
         except ProtocolError as e:
-            self._emit(error_event(e.code, e.message, e.request_id))
+            self._emit(_error(e, e.request_id))
             return
         try:
-            if request.cmd == "shutdown":
+            if request.cmd == SHUTDOWN:
                 with self._lock:
                     self._cancel.set()
                 self._work.put((request, None))
-            elif request.cmd in WORK_COMMANDS:
+            elif request.cmd in self._work_commands:
                 self._accept_work(request, params)
             else:
                 self._answer_now(request, params)
         except ProtocolError as e:
-            self._emit(error_event(e.code, e.message, request.id))
+            self._emit(_error(e, request.id))
         except Exception as e:
             log.exception("failed to handle %s", request.cmd)
             self._emit(error_event(ErrorCode.INTERNAL, f"{type(e).__name__}: {e}", request.id))
@@ -150,18 +178,21 @@ class Server:
 
     def _answer_now(self, request: Request, params: object) -> None:
         if request.cmd == "hello":
+            role_fields: dict = {"role": self.role}
+            if self.role == "image":
+                role_fields["families"] = sorted({spec.family for spec in registry.MODELS.values()})
             self._emit(
                 encode_event(
                     "ready",
                     request.id,
                     protocol=PROTOCOL_VERSION,
                     pid=os.getpid(),
-                    families=sorted({spec.family for spec in registry.MODELS.values()}),
+                    **role_fields,
                     **self.engine.info(),
                     models_dir=str(self.models_dir) if self.models_dir is not None else None,
                 )
             )
-        elif request.cmd == "models":
+        elif request.cmd == "models":  # image role only: decode_request refuses it for chat
             # The custom folder may sit on a slow or sleeping drive: scan it off the reader thread so cancel
             # and stats are still answered right away.
             threading.Thread(target=self._answer_models, args=(request.id,), name="models", daemon=True).start()
@@ -186,23 +217,31 @@ class Server:
 
     # Work commands (main thread) ----------------------------------------------------------------
 
+    def _work_handlers(self) -> dict[str, WorkHandler]:
+        """The role's work commands and what runs each one."""
+        if self.role == "image":
+            return {
+                "download": self._download,
+                "load": self._load,
+                "unload": self._unload,
+                "generate": self._job,
+                "edit": self._job,
+            }
+        # The chat role's load and chat come with the chat engine.
+        return {"unload": self._unload}
+
     def _run_work(self, request: Request, params: object) -> None:
         ctx = JobContext(request.id, self._emit, self._cancel)
         try:
-            if request.cmd == "download":
-                terminal = self._download(params, ctx)
-            elif request.cmd == "load":
-                terminal = self._load(params, ctx)
-            elif request.cmd == "unload":
-                self.engine.unload()
-                self._loaded = None
-                terminal = encode_event("unloaded", request.id)
-            else:  # generate, edit
-                terminal = self._job(params, ctx)
+            handler = self._handlers.get(request.cmd)
+            if handler is None:
+                message = f"The {self.role} worker can't run {request.cmd!r} yet."
+                raise ProtocolError(ErrorCode.INTERNAL, message, request.id)
+            terminal = handler(params, ctx)
         except Cancelled as c:
             terminal = encode_event("cancelled", request.id, at_step=c.at_step)
         except ProtocolError as e:
-            terminal = error_event(e.code, e.message, request.id)
+            terminal = _error(e, request.id)
         except Exception as e:  # the engine failed: report it, keep serving
             code = self.engine.classify_error(e) or ErrorCode.INTERNAL
             log.exception("%s %s failed (%s)", request.cmd, request.id, code)
@@ -211,7 +250,7 @@ class Server:
         # accept work again before that event goes out.
         self._release(request.id)
         self._emit(terminal)
-        if request.cmd in ("load", "unload", "generate", "edit"):
+        if request.cmd in _STATS_AFTER[self.role]:
             self._emit(self._stats_event(None))
 
     def _release(self, request_id: str) -> None:
@@ -225,6 +264,11 @@ class Server:
         checkpoint = spec.checkpoint_for(params.checkpoint)
         path, size = self.engine.download(spec, checkpoint, ctx)
         return encode_event("downloaded", ctx.request_id, model=spec.key, checkpoint=checkpoint.repo, path=path, bytes=size)
+
+    def _unload(self, params: object, ctx: JobContext) -> bytes:
+        self.engine.unload()
+        self._loaded = None
+        return encode_event("unloaded", ctx.request_id)
 
     def _load(self, params: object, ctx: JobContext) -> bytes:
         assert isinstance(params, LoadParams)

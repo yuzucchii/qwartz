@@ -41,11 +41,11 @@ class EventSink:
 
 
 class Worker:
-    def __init__(self, engine: FakeEngine, models_dir: Path | None = None):
+    def __init__(self, engine, models_dir: Path | None = None, role: str = "image"):
         read_fd, write_fd = os.pipe()
         self._stdin = os.fdopen(write_fd, "wb")
         self.sink = EventSink()
-        self.server = Server(engine, os.fdopen(read_fd, "rb"), Emitter(self.sink), models_dir=models_dir)
+        self.server = Server(engine, os.fdopen(read_fd, "rb"), Emitter(self.sink), models_dir=models_dir, role=role)
         self.exit_code: int | None = None
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()

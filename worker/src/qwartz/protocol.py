@@ -16,11 +16,21 @@ from typing import Any
 
 PROTOCOL_VERSION = 1
 
-# Answered on the reader thread, even while a job runs.
-IMMEDIATE_COMMANDS = frozenset({"hello", "models", "stats", "cancel"})
-# Run one at a time on the main thread; a second one while the first runs gets `busy`.
-WORK_COMMANDS = frozenset({"download", "load", "unload", "generate", "edit"})
-COMMANDS = IMMEDIATE_COMMANDS | WORK_COMMANDS | {"shutdown"}
+# Each role's commands, as (immediate, work) (PROTOCOL.md: Concurrency; Chat worker, Concurrency). Immediate
+# commands are answered on the reader thread, even while work runs. Work commands run one at a time on the main
+# thread; a second one while the first runs gets `busy`. Every role also takes `shutdown`. A command that isn't in
+# the worker's own table, such as `chat` sent to the image worker, gets `unknown_command`.
+ROLE_COMMANDS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "image": (
+        frozenset({"hello", "models", "stats", "cancel"}),
+        frozenset({"download", "load", "unload", "generate", "edit"}),
+    ),
+    "chat": (
+        frozenset({"hello", "stats", "cancel"}),
+        frozenset({"load", "unload", "chat"}),
+    ),
+}
+SHUTDOWN = "shutdown"
 
 QUANTIZE_CHOICES = (3, 4, 5, 6, 8)  # mflux.cli.defaults.defaults.QUANTIZE_CHOICES
 COMPUTE_PRECISIONS = ("float16", "bfloat16")
@@ -38,15 +48,28 @@ class ErrorCode(StrEnum):
     DOWNLOAD_FAILED = "download_failed"
     DISK_FULL = "disk_full"
     OOM = "oom"
+    UNSUPPORTED = "unsupported"  # chat: tools for a model without tool calling, or a folder that needs custom code
+    TOO_BIG = "too_big"  # chat: the model can't fit this Mac's GPU working set
+    CONTEXT_FULL = "context_full"  # chat: the prompt is longer than context_limit (extra: prompt_tokens, limit)
     INTERNAL = "internal"
 
 
 class ProtocolError(Exception):
-    def __init__(self, code: ErrorCode, message: str, request_id: str | None = None):
+    """A request the worker refuses. `extra` holds fields of the code's own that go into the error event next to
+    `code` and `message` (`context_full`: `prompt_tokens` and `limit`)."""
+
+    def __init__(
+        self,
+        code: ErrorCode,
+        message: str,
+        request_id: str | None = None,
+        extra: dict[str, Any] | None = None,
+    ):
         super().__init__(message)
         self.code = code
         self.message = message
         self.request_id = request_id
+        self.extra = dict(extra or {})
 
 
 @dataclass(frozen=True)
@@ -56,7 +79,16 @@ class Request:
     args: dict[str, Any]  # every field except v, id and cmd
 
 
-def decode_request(line: str | bytes) -> Request:
+def commands_for(role: str) -> frozenset[str]:
+    """Every command a worker of this role takes: its immediate and work commands, and `shutdown`."""
+    if role not in ROLE_COMMANDS:
+        raise ValueError(f"unknown worker role {role!r}; expected one of {sorted(ROLE_COMMANDS)}")
+    immediate, work = ROLE_COMMANDS[role]
+    return immediate | work | {SHUTDOWN}
+
+
+def decode_request(line: str | bytes, role: str = "image") -> Request:
+    commands = commands_for(role)
     if isinstance(line, bytes):
         try:
             line = line.decode("utf-8")
@@ -82,7 +114,7 @@ def decode_request(line: str | bytes) -> Request:
     cmd = obj.get("cmd")
     if not isinstance(cmd, str):
         raise ProtocolError(ErrorCode.BAD_REQUEST, 'Request needs a string "cmd".', request_id)
-    if cmd not in COMMANDS:
+    if cmd not in commands:
         raise ProtocolError(ErrorCode.UNKNOWN_COMMAND, f"Unknown command {cmd!r}.", request_id)
     args = {k: v for k, v in obj.items() if k not in ("v", "id", "cmd")}
     return Request(id=request_id, cmd=cmd, args=args)
@@ -95,8 +127,9 @@ def encode_event(event: str, request_id: str | None, **fields: Any) -> bytes:
     return (text + "\n").encode("utf-8")
 
 
-def error_event(code: ErrorCode, message: str, request_id: str | None) -> bytes:
-    return encode_event("error", request_id, code=str(code), message=message)
+def error_event(code: ErrorCode, message: str, request_id: str | None, **extra: Any) -> bytes:
+    """An `error` event. `extra` adds the code's own fields after `code` and `message` (PROTOCOL.md: Errors)."""
+    return encode_event("error", request_id, code=str(code), message=message, **extra)
 
 
 # Typed parameters --------------------------------------------------------------------------------
@@ -169,12 +202,15 @@ class EditParams:
     preview_every: int
 
 
-def parse_params(request: Request) -> object | None:
-    """Syntactic checks only. Rules that depend on the loaded model live in registry.check_*."""
+def parse_params(request: Request, role: str = "image") -> object | None:
+    """Syntactic checks only. Rules that depend on the loaded model live in registry.check_*. `role` picks the
+    command table the request was decoded with (`decode_request`): the same name can mean different work."""
     f = _Fields(request)
     cmd = request.cmd
     if cmd == "cancel":
         return CancelParams(target=f.string("target", required=True, non_empty=True))
+    if role != "image":
+        return None  # the chat role's load and chat parameters come with the chat engine
     if cmd == "download":
         return DownloadParams(model=f.string("model", required=True), checkpoint=f.checkpoint("checkpoint"))
     if cmd == "load":
