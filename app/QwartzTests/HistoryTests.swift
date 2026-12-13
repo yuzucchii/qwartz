@@ -335,6 +335,29 @@ struct HistoryTests {
         #expect(app.generate.imageStrength == 0.3)
     }
 
+    /// mflux records the init image as it was typed, usually relative to where the command ran: a relative
+    /// path is looked up next to the sidecar, and dropped if it isn't there. The fake engine writes `init_image`.
+    @Test func initImagePathsAreResolvedOrDropped() async throws {
+        let app = AppModel(settings: AppSettings(defaults: try TestSupport.defaults(), environment: [:]))
+        let folder = try TestSupport.temporaryDirectory()
+        let start = try png(folder, "start.png")
+        for name in ["relative", "missing", "fake"] { _ = try png(folder, "\(name).png") }
+        try json(
+            ["prompt": "relative", "model": "z-image-turbo", "image_path": "start.png", "image_strength": 0.3],
+            to: folder.appending(path: "relative.metadata.json"))
+        try json(
+            ["prompt": "missing", "model": "z-image-turbo", "image_path": "inputs/gone.png", "image_strength": 0.3],
+            to: folder.appending(path: "missing.metadata.json"))
+        try json(
+            ["prompt": "fake", "model": "z-image-turbo", "mode": "generate", "init_image": start.path, "image_strength": 0.6],
+            to: folder.appending(path: "fake.metadata.json"))
+        #expect(await app.history.importFolder(folder) == 3)
+        func row(_ prompt: String) throws -> HistoryItem { try #require(app.history.items().first { $0.prompt == prompt }) }
+        #expect(try row("relative").initImage == start.path)
+        #expect(try row("missing").initImage == nil && row("missing").imageStrength == nil)
+        #expect(try row("fake").initImage == start.path && row("fake").imageStrength == 0.6)
+    }
+
     /// History files written before the init-image fields existed still open, rows intact.
     @Test func historyFromBeforeInitImagesStillOpens() throws {
         let folder = try TestSupport.temporaryDirectory()

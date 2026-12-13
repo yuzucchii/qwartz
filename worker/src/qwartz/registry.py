@@ -344,15 +344,22 @@ def _identify(folder: Path, name: str) -> tuple[str, str | None]:
             if isinstance(info.get("base_model"), str):
                 raise _NotUsable(f"Based on {info['base_model']}, which Qwartz doesn't support yet.")
             # A save of a built-in model records its registry key as model_name (a repo id has a "/").
-            if isinstance(info.get("model_name"), str) and "/" not in info["model_name"]:
-                raise _NotUsable(f"Based on {info['model_name']}, which Qwartz doesn't support yet.")
+            model_name = info.get("model_name")
+            if isinstance(model_name, str) and "/" not in model_name:
+                spelled = _normalized(model_name)
+                for key, aliases in ALIASES.items():
+                    if spelled in aliases:
+                        return key, label
+                raise _NotUsable(f"Based on {model_name}, which Qwartz doesn't support yet.")
     # The entry's own name first, then (for a symlink) the name of the folder it points to.
+    candidates = list(dict.fromkeys((name, folder.name)))
+    # ControlNet variants share their base model's name ("qwen-image-2.1-turbo-controlnet-union"), so they're
+    # checked first, under every name, however "ControlNet" is spelled.
+    if any("controlnet" in re.sub(r"[^a-z0-9]", "", candidate.lower()) for candidate in candidates):
+        raise _NotUsable("Based on a ControlNet model, which Qwartz doesn't support yet.")
     by_length = sorted(((alias, key) for key, aliases in ALIASES.items() for alias in aliases), key=lambda p: -len(p[0]))
-    for candidate in dict.fromkeys((name, folder.name)):
-        normalized = re.sub(r"[\s_]+", "-", candidate.lower())
-        # ControlNet variants share their base model's name ("qwen-image-2.1-turbo-controlnet-union").
-        if _contains(normalized, "controlnet"):
-            raise _NotUsable("Based on a ControlNet model, which Qwartz doesn't support yet.")
+    for candidate in candidates:
+        normalized = _normalized(candidate)
         for alias, key in by_length:
             if _contains(normalized, alias):
                 return key, label
@@ -363,6 +370,11 @@ def _identify(folder: Path, name: str) -> tuple[str, str | None]:
     raise _NotUsable(
         f'Can\'t tell which model this is based on. Add a qwartz.toml with base = "qwen-image-2.1" (or {others}).'
     )
+
+
+def _normalized(name: str) -> str:
+    """Lowercase, with runs of spaces and underscores as one hyphen: "Qwen Image_2.1" is "qwen-image-2.1"."""
+    return re.sub(r"[\s_]+", "-", name.lower())
 
 
 def _contains(name: str, alias: str) -> bool:

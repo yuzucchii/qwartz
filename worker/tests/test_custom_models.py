@@ -70,6 +70,24 @@ def test_controlnet_names_are_unusable(models_dir):
     assert "ControlNet" in problem_for(models_dir, "z-image-turbo-controlnet-union-2.1-q4")
 
 
+@pytest.mark.parametrize("name", ["qwen-image-2.1-turbo-ControlNetUnion", "z_image_turbo_control_net"])
+def test_controlnet_spellings_are_unusable(models_dir, name):
+    make_model_folder(models_dir, name)
+    assert "ControlNet" in problem_for(models_dir, name)
+
+
+def test_a_link_to_a_controlnet_folder_is_unusable(models_dir, tmp_path):
+    target = make_model_folder(tmp_path / "elsewhere", "Z-Image-Turbo-Fun-Controlnet-Union-2.1")
+    (models_dir / "my-z-image-turbo").symlink_to(target)
+    assert "ControlNet" in problem_for(models_dir, "my-z-image-turbo")
+
+
+@pytest.mark.parametrize(("model_name", "base"), [("Qwen-Image-2.1-Turbo", "qwen-image-2.1-turbo"), ("zimage-turbo", "z-image-turbo")])
+def test_known_model_names_in_other_spellings_are_usable(models_dir, model_name, base):
+    make_model_folder(models_dir, "saved", files={"mflux_model.json": json.dumps({"model_name": model_name})})
+    assert usable(models_dir)["custom:saved"].base == base
+
+
 def test_custom_spec_copies_base_rules(models_dir):
     folder = make_model_folder(models_dir, "Qwen-Image-2.1-Heretic-mlx-4bit")
     spec = usable(models_dir)["custom:Qwen-Image-2.1-Heretic-mlx-4bit"]

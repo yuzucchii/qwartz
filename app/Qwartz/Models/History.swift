@@ -363,9 +363,14 @@ final class HistoryStore {
             steps: json["steps"] as? Int, guidance: json["guidance"] as? Double, width: nil, height: nil,
             seconds: json["generation_time_seconds"] as? Double, imagePath: image.path, metadataPath: sidecar.path,
             maskPath: nil, references: references)
-        if !isEdit, let start = json["image_path"] as? String {  // image-to-image (mflux's own keys)
-            entry.initImage = start
-            entry.imageStrength = json["image_strength"] as? Double
+        // Image-to-image: mflux writes image_path, the fake engine init_image. mflux records the path as it was
+        // typed, often relative to where the command ran, so a relative one is looked for next to the sidecar.
+        if !isEdit, let start = (json["image_path"] as? String) ?? (json["init_image"] as? String) {
+            let url = start.hasPrefix("/") ? URL(filePath: start) : sidecar.deletingLastPathComponent().appending(path: start)
+            if start.hasPrefix("/") || FileManager.default.fileExists(atPath: url.path) {
+                entry.initImage = url.path
+                entry.imageStrength = json["image_strength"] as? Double
+            }
         }
         if let width = json["width"] as? Int, let height = json["height"] as? Int {
             entry.width = width

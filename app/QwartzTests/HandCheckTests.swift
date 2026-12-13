@@ -82,37 +82,54 @@ struct HandCheckTests {
         return found
     }
 
-    /// Presses the item titled `title` in `menu` the way choosing it would.
     /// The Edit screen's reference thumbnails, left to right, each with its right-click menu.
     private func referenceMenus(in window: NSWindow) -> [NSMenu] {
         let host = window.contentView!
-        var found: [(x: CGFloat, menu: NSMenu)] = []
-        for y in stride(from: 4.0, to: host.bounds.maxY, by: 8) {
-            for x in stride(from: 4.0, to: host.bounds.maxX, by: 8) {
-                let point = NSPoint(x: x, y: y)
-                let event = mouse(.rightMouseDown, at: point, in: window)
-                guard let view = host.hitTest(point),
-                    let menu = sequence(first: view, next: \.superview).lazy.compactMap({ $0.menu(for: event) }).first,
-                    menu.items.contains(where: { $0.title == "Make First (Image to Edit)" })
-                else { continue }
-                found.append((x, menu))
+        let event = { (point: NSPoint) in self.mouse(.rightMouseDown, at: point, in: window) }
+        func referenceMenu(at point: NSPoint) -> NSMenu? {
+            guard let view = host.hitTest(point),
+                let menu = sequence(first: view, next: \.superview).lazy.compactMap({ $0.menu(for: event(point)) }).first,
+                menu.items.contains(where: { $0.title == "Make First (Image to Edit)" })
+            else { return nil }
+            return menu
+        }
+        // A coarse scan finds the strip's row; thumbnails are 64 points, far bigger than the 8-point grid.
+        var row: CGFloat?
+        search: for y in stride(from: 4.0, to: host.bounds.maxY, by: 8) {
+            for x in stride(from: 4.0, to: host.bounds.maxX, by: 8) where referenceMenu(at: NSPoint(x: x, y: y)) != nil {
+                row = y
+                break search
             }
         }
-        // Thumbnails sit in one row: a gap along x starts the next one.
+        guard let row else { return [] }
+        // Then every point along that row: a point with no thumbnail ends one, so any spacing between them works.
         var menus: [NSMenu] = []
-        var lastX = -CGFloat.infinity
-        for (x, menu) in found.sorted(by: { $0.x < $1.x }) {
-            if x - lastX > 12 { menus.append(menu) }
-            lastX = x
+        var inThumbnail = false
+        for x in stride(from: 0.5, to: host.bounds.maxX, by: 1) {
+            let menu = referenceMenu(at: NSPoint(x: x, y: row))
+            if let menu, !inThumbnail { menus.append(menu) }
+            inThumbnail = menu != nil
         }
         return menus
     }
 
+    /// Presses the item titled `title` in `menu` the way choosing it would. False if there's no such item or
+    /// it's disabled.
     private func choose(_ title: String, in menu: NSMenu) -> Bool {
-        menu.update()
-        guard let index = menu.items.firstIndex(where: { $0.title == title }) else { return false }
+        guard let index = enabledIndex(of: title, in: menu) else { return false }
         menu.performActionForItem(at: index)
         return true
+    }
+
+    /// Whether `menu` has an item titled `title` that can be chosen.
+    private func isEnabled(_ title: String, in menu: NSMenu) -> Bool {
+        enabledIndex(of: title, in: menu) != nil
+    }
+
+    private func enabledIndex(of title: String, in menu: NSMenu) -> Int? {
+        menu.update()
+        guard let index = menu.items.firstIndex(where: { $0.title == title }), menu.items[index].isEnabled else { return nil }
+        return index
     }
 
     private func press(_ title: String, inSheetOf window: NSWindow) throws {
@@ -247,10 +264,8 @@ struct HandCheckTests {
 
     // MARK: Task 5, step 3
 
-    /// A painted mask reaches the worker: `<stem>.mask.png` is written, the result appears, and History keeps
-    /// the mask. (The strokes are added through the form, as the canvas does: SwiftUI only takes drags in an
-    /// active key window.)
-    /// Task 5's reference strip: its right-click menu reorders and removes references.
+    /// Task 5's reference strip: its right-click menu reorders and removes references, and offers only the
+    /// moves that make sense for each thumbnail.
     @Test func theReferenceStripMenuReordersAndRemoves() async throws {
         let output = try TestSupport.temporaryDirectory()
         let app = try makeApp(output: output)
@@ -269,7 +284,11 @@ struct HandCheckTests {
                 return menus.count == app.edit.references.count ? menus : nil
             })
         }
-        #expect(choose("Make First (Image to Edit)", in: try await menus()[2]))
+        let first = try await menus()
+        #expect(!isEnabled("Make First (Image to Edit)", in: first[0]) && !isEnabled("Move Left", in: first[0]))
+        #expect(isEnabled("Move Right", in: first[0]) && isEnabled("Remove", in: first[0]))
+        #expect(!isEnabled("Move Right", in: first[2]) && isEnabled("Move Left", in: first[2]))
+        #expect(choose("Make First (Image to Edit)", in: first[2]))
         #expect(app.edit.references == [refs[2], refs[0], refs[1]])
         #expect(choose("Move Right", in: try await menus()[0]))
         #expect(app.edit.references == [refs[0], refs[2], refs[1]])
@@ -277,6 +296,9 @@ struct HandCheckTests {
         #expect(app.edit.references == [refs[0], refs[2]])
     }
 
+    /// A painted mask reaches the worker: `<stem>.mask.png` is written, the result appears, and History keeps
+    /// the mask. (The strokes are added through the form, as the canvas does: SwiftUI only takes drags in an
+    /// active key window.)
     @Test func aMaskedEditRunsAndKeepsItsMask() async throws {
         let output = try TestSupport.temporaryDirectory()
         let app = try makeApp(history: try history().0, output: output)
