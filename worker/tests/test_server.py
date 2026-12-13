@@ -192,6 +192,31 @@ class TestConcurrency:
         slow_worker.send("cancel", target=job)
         assert slow_worker.until_terminal(job)[-1]["event"] == "cancelled"
 
+    def test_the_worker_is_free_before_any_terminal_event_goes_out(self, worker, out):
+        """The app sends its next job the moment it reads a terminal event, so it must not get busy."""
+        free_at_terminal = []
+        write = worker.sink.write
+
+        def spy(data: bytes) -> int:
+            message = json.loads(data)
+            if message["event"] in ("downloaded", "loaded", "unloaded", "done", "cancelled", "error"):
+                free_at_terminal.append((message["event"], worker.server._active_id))
+            return write(data)
+
+        worker.sink.write = spy
+        worker.wait_for("downloaded", worker.send("download", model="z-image-turbo"))
+        worker.load()
+        worker.until_terminal(worker.send("generate", **gen_args(out)))
+        worker.until_terminal(worker.send("generate", **gen_args(out, width=250)))  # rejected by the model rules
+        worker.wait_for("unloaded", worker.send("unload"))
+        assert [event for event, _ in free_at_terminal] == ["downloaded", "loaded", "done", "error", "unloaded"]
+        assert all(active is None for _, active in free_at_terminal), free_at_terminal
+
+    def test_back_to_back_jobs_are_accepted(self, worker, out):
+        worker.load()
+        for n in range(5):
+            assert worker.until_terminal(worker.send("generate", **gen_args(out, f"{n}.png")))[-1]["event"] == "done"
+
     def test_cancel_for_another_or_finished_job_is_ignored(self, worker):
         worker.send("cancel", target="nope")
         assert worker.wait_for("ready", worker.send("hello"))

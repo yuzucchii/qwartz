@@ -86,8 +86,7 @@ class Server:
             try:
                 self._run_work(request, params)
             finally:
-                with self._lock:
-                    self._active_id = None
+                self._release(request.id)  # normally done already, just before the terminal event
         self._safe_unload()
         return 0
 
@@ -177,36 +176,43 @@ class Server:
         ctx = JobContext(request.id, self._emit, self._cancel)
         try:
             if request.cmd == "download":
-                self._download(params, ctx)
+                terminal = self._download(params, ctx)
             elif request.cmd == "load":
-                self._load(params, ctx)
+                terminal = self._load(params, ctx)
             elif request.cmd == "unload":
                 self.engine.unload()
                 self._loaded = None
-                self._emit(encode_event("unloaded", request.id))
-            elif request.cmd == "generate":
-                self._job(params, ctx)
-            elif request.cmd == "edit":
-                self._job(params, ctx)
+                terminal = encode_event("unloaded", request.id)
+            else:  # generate, edit
+                terminal = self._job(params, ctx)
         except Cancelled as c:
-            self._emit(encode_event("cancelled", request.id, at_step=c.at_step))
+            terminal = encode_event("cancelled", request.id, at_step=c.at_step)
         except ProtocolError as e:
-            self._emit(error_event(e.code, e.message, request.id))
+            terminal = error_event(e.code, e.message, request.id)
         except Exception as e:  # the engine failed: report it, keep serving
             code = self.engine.classify_error(e) or ErrorCode.INTERNAL
             log.exception("%s %s failed (%s)", request.cmd, request.id, code)
-            self._emit(error_event(code, f"{type(e).__name__}: {e}", request.id))
+            terminal = error_event(code, f"{type(e).__name__}: {e}", request.id)
+        # The app sends its next job as soon as it reads the terminal event, so the worker must
+        # accept work again before that event goes out.
+        self._release(request.id)
+        self._emit(terminal)
         if request.cmd in ("load", "unload", "generate", "edit"):
             self._emit(self._stats_event(None))
 
-    def _download(self, params: object, ctx: JobContext) -> None:
+    def _release(self, request_id: str) -> None:
+        with self._lock:
+            if self._active_id == request_id:
+                self._active_id = None
+
+    def _download(self, params: object, ctx: JobContext) -> bytes:
         assert isinstance(params, DownloadParams)
         spec = registry.get_model(params.model, ctx.request_id)
         checkpoint = spec.checkpoint_for(params.checkpoint)
         path, size = self.engine.download(spec, checkpoint, ctx)
-        self._emit(encode_event("downloaded", ctx.request_id, model=spec.key, checkpoint=checkpoint.repo, path=path, bytes=size))
+        return encode_event("downloaded", ctx.request_id, model=spec.key, checkpoint=checkpoint.repo, path=path, bytes=size)
 
-    def _load(self, params: object, ctx: JobContext) -> None:
+    def _load(self, params: object, ctx: JobContext) -> bytes:
         assert isinstance(params, LoadParams)
         spec = registry.get_model(params.model, ctx.request_id)
         checkpoint = spec.checkpoint_for(params.checkpoint)
@@ -215,9 +221,9 @@ class Server:
             self._loaded = None
         details = self.engine.load(spec, checkpoint, params, ctx)
         self._loaded = (spec, checkpoint.repo)
-        self._emit(encode_event("loaded", ctx.request_id, model=spec.key, checkpoint=checkpoint.repo, **details))
+        return encode_event("loaded", ctx.request_id, model=spec.key, checkpoint=checkpoint.repo, **details)
 
-    def _job(self, params: object, ctx: JobContext) -> None:
+    def _job(self, params: object, ctx: JobContext) -> bytes:
         if self._loaded is None:
             raise ProtocolError(ErrorCode.NOT_LOADED, "No model is loaded; send load first.", ctx.request_id)
         spec = self._loaded[0]
@@ -228,18 +234,16 @@ class Server:
             assert isinstance(params, EditParams)
             registry.check_edit(spec, params, ctx.request_id)
             result = self.engine.edit(spec, params, ctx)
-        self._emit(
-            encode_event(
-                "done",
-                ctx.request_id,
-                path=result.path,
-                metadata_path=result.metadata_path,
-                seconds=result.seconds,
-                seed=result.seed,
-                width=result.width,
-                height=result.height,
-                peak_memory_gb=result.peak_memory_gb,
-            )
+        return encode_event(
+            "done",
+            ctx.request_id,
+            path=result.path,
+            metadata_path=result.metadata_path,
+            seconds=result.seconds,
+            seed=result.seed,
+            width=result.width,
+            height=result.height,
+            peak_memory_gb=result.peak_memory_gb,
         )
 
     def _safe_unload(self) -> None:

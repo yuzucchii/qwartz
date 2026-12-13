@@ -310,6 +310,24 @@ The protocol keeps both names with their mflux meanings (`generate.image_strengt
 - `ZImage.generate_image` defaults to `num_inference_steps=4`, but the registry default for Z-Image Turbo is 9. The worker always passes steps explicitly.
 - `GeneratedImage.save(path, overwrite=False)` may change the file name when the path exists (`ImageUtil.resolve_output_path`). The worker saves with `overwrite=True`, because the app picks the paths.
 
+## 14. Building the app (M3, 2026-12-13)
+
+### Measured in the app
+
+The Debug app with the real engine on this Mac (other apps open, 6.2 GB already swapped), Z-Image Turbo q4, low-RAM policy on, 768×768, 9 steps:
+
+- First image in the GUI: **29.7 s** including the lazy load, `mx.get_peak_memory()` 6.5 GB. MLX active between jobs was 2.3 GB. The worker's footprint peaked at **7.7 GB**.
+- Cancel at step 4 of 9: the job ended within a step and the model stayed loaded (MLX 2.3 GB, state Ready).
+- SIGKILL during step 2 (Worker → Simulate Worker Crash): the banner said the worker was killed and showed the last log lines, and the app kept running. Restart Worker came back as "Ready (no model loaded)" in about 4 s with a 0.3 GB worker. The next image reloaded the model and took 29.6 s.
+- Over the 122 one-second samples, the pressure level was at warning (2) 9 times and never critical. Swap went from 6.2 to 8.0 GB.
+
+### macOS facts that shaped `WorkerClient`
+
+- **`FileHandle.bytes` starves when two pipes are read at once.** With both stdout and stderr read through `FileHandle.AsyncBytes` (the brief's `bytes.lines`), events stopped arriving and the hosted tests hung for minutes. `WorkerClient` uses one `Thread` per pipe doing blocking `read(2)` into an `AsyncStream<Data>`, and that has been reliable. `AsyncLineSequence` would also split on U+2028, U+2029 and U+0085, which JSON allows unescaped inside strings (the worker writes `ensure_ascii=False`). So lines are split on the `\n` byte instead.
+- **Privacy prompts block the worker.** The repo is on `~/Desktop` (a protected folder), and the Debug build is ad hoc signed, so its privacy identity is its cdhash. After every code change, the first worker launch asks "Qwartz would like to access files in your Desktop folder". Python blocks on that request until it is answered. tccd logs `Failed to match existing code requirement … kTCCServiceSystemPolicyDesktopFolder` followed by `AUTHREQ_PROMPTING`. The worker then starts the second Allow is clicked (seen at 05:37:25 → 05:39:26). Rebuilding without changing the code keeps the cdhash and doesn't prompt. Ways out: keep the repo outside Desktop, Documents and Downloads (for example `~/Developer`), or sign Debug builds with a stable certificate (none is installed now). Release builds bundle the worker (M6), so they don't read the Desktop.
+- Xcode gives the app `DYLD_*`, `__XPC_*` and `XCTest*` variables, both when run and when testing. They aren't the cause of the stall above, but the worker doesn't need them, so `WorkerClient.workerEnvironment` drops them along with `PYTHONPATH` and `PYTHONHOME`.
+- The worker used to send a job's terminal event before marking itself free, so a job sent right after `done` could get `busy`. The worker now releases first (PROTOCOL.md, Concurrency).
+
 ## Appendix A: reproducing the API facts
 
 Run these from the repo root with the worker venv:

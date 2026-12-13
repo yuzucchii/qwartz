@@ -6,6 +6,7 @@ This file is the **single source of truth** for the app↔worker protocol. Chang
 
 - The app launches `worker/.venv/bin/python -m qwartz [--engine mflux|fake]` directly, with no shell and no `uv`. `--engine fake` speaks the same protocol but draws placeholder images (`--fake-step-delay SECONDS`, default 0.05).
 - **stdin:** requests. **stdout:** events. Both are JSON Lines: one UTF-8 JSON object per line, `\n`-terminated. The worker flushes after every event.
+- Split lines on the `\n` byte only. The worker writes non-ASCII text unescaped (`ensure_ascii=False`), so a string can contain U+2028, U+2029 or U+0085, which line APIs such as Swift's `AsyncLineSequence` treat as line breaks.
 - **stderr:** human-readable logs only (Python logging, tqdm bars, `print`, tracebacks). The app writes it to a rolling log file and never parses it.
 - At startup the worker duplicates fd 1 for the protocol, points fd 1 at stderr, and sets `sys.stdout = sys.stderr`. Anything else that writes to stdout ends up in the log.
 
@@ -28,6 +29,7 @@ Every message has `"v": 1`.
 
 - Every `generate` and `edit` ends with exactly one terminal event: `done`, `cancelled` or `error`. `download` ends with `downloaded`, `cancelled` or `error`; `load` with `loaded`, `cancelled` or `error`; `unload` with `unloaded` or `error`.
 - After every `load`, `unload`, `generate` and `edit`, whether it succeeded or not, the worker sends an unsolicited `stats` event.
+- The worker accepts the next work command **before** it sends a terminal event, so the app can send its next job as soon as it reads one. (The unsolicited `stats` may then arrive after the next job's first events.)
 - If stdin closes, the worker cancels any running work and exits with code 0.
 
 ## Commands

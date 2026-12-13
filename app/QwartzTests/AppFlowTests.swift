@@ -1,0 +1,96 @@
+import Foundation
+import Testing
+
+@testable import Qwartz
+
+/// The app model and job queue driving a fake worker, as the Generate screen does.
+@MainActor
+@Suite(.timeLimit(.minutes(2)))
+struct AppFlowTests {
+    private func makeApp() throws -> (AppModel, URL) {
+        let output = try TestSupport.temporaryDirectory()
+        let defaults = try #require(UserDefaults(suiteName: "QwartzTests-\(UUID().uuidString)"))
+        let settings = AppSettings(
+            defaults: defaults,
+            environment: [
+                "QWARTZ_WORKER_DIR": TestSupport.workerDirectory.path,
+                "QWARTZ_ENGINE": "fake",
+                "QWARTZ_NO_AUTOSTART": "1",
+                "QWARTZ_LOG_FILE": output.appending(path: "worker.log").path,
+            ])
+        settings.outputFolderPath = output.path
+        settings.lowRam = true
+        return (AppModel(settings: settings), output)
+    }
+
+    private func jobs(_ app: AppModel, count: Int = 1, steps: Int? = nil) throws -> [JobQueue.Job] {
+        let model = try #require(app.model("z-image-turbo"))
+        app.generate.prompt = "a lighthouse at dusk"
+        app.generate.batchCount = count
+        app.generate.stepsOverride = steps
+        app.generate.useCustomSize = true
+        app.generate.customWidth = 256
+        app.generate.customHeight = 256
+        return app.generate.makeJobs(model: model, lowRam: app.settings.lowRam, outputFolder: app.settings.outputFolder)
+    }
+
+    @Test func aBatchLoadsTheModelOnceAndWritesEveryImage() async throws {
+        let (app, output) = try makeApp()
+        await app.startWorker()
+        #expect(app.workerState == .idle && app.launchProblem == nil)
+        #expect(app.model("z-image-turbo")?.defaultCheckpoint?.cached == false)
+
+        app.queue.enqueue(try jobs(app, count: 3))
+        #expect(await TestSupport.eventually { app.queue.results.count == 3 && !app.queue.isWorking })
+        #expect(app.queue.results.allSatisfy { $0.url.path.hasPrefix(output.path) && FileManager.default.fileExists(atPath: $0.url.path) })
+        #expect(app.queue.results.allSatisfy { $0.image != nil })
+        #expect(app.loaded == AppModel.LoadedModel(key: "z-image-turbo", checkpoint: "mflux-community/z-image-turbo-mflux-q4", bits: 4, lowRam: true))
+        #expect(app.model("z-image-turbo")?.defaultCheckpoint?.cached == true, "the models list is refreshed after a download")
+        #expect(app.queue.message == nil)
+        await app.stopWorker()
+        #expect(app.workerState == .stopped)
+    }
+
+    @Test func cancelStopsTheJobButKeepsTheModel() async throws {
+        let (app, _) = try makeApp()
+        await app.startWorker()
+        app.queue.enqueue(try jobs(app, steps: 200))
+        #expect(await TestSupport.eventually { if case .step = app.queue.running?.phase { true } else { false } })
+        app.queue.cancelCurrent()
+        #expect(await TestSupport.eventually { !app.queue.isWorking })
+        #expect(app.queue.results.isEmpty && app.queue.message == nil)
+        #expect(app.loaded?.key == "z-image-turbo")
+        await app.stopWorker()
+    }
+
+    @Test func aCrashIsReportedAndARestartRecovers() async throws {
+        let (app, _) = try makeApp()
+        await app.startWorker()
+        app.queue.enqueue(try jobs(app, count: 2, steps: 200))
+        #expect(await TestSupport.eventually { if case .step = app.queue.running?.phase { true } else { false } })
+        await app.simulateCrash()
+        #expect(await TestSupport.eventually { app.isCrashed && !app.queue.isWorking })
+        guard case .crashed(let exit) = app.workerState else { Issue.record("not crashed"); return }
+        #expect(exit.summary.contains("SIGKILL"))
+        let message = try #require(app.queue.message)
+        #expect(message.contains("SIGKILL") && message.contains("1 queued job was dropped"))
+        #expect(app.loaded == nil && app.queue.results.isEmpty)
+
+        await app.restartWorker()
+        #expect(app.workerState == .idle && !app.isCrashed)
+        #expect(app.queue.message == nil, "a fresh worker clears the note about the old one")
+        app.queue.enqueue(try jobs(app, steps: 2))
+        #expect(await TestSupport.eventually { app.queue.results.count == 1 && !app.queue.isWorking })
+        #expect(app.loaded?.key == "z-image-turbo", "the model is loaded again after the restart")
+        await app.stopWorker()
+    }
+
+    @Test func aMissingWorkerFolderIsExplained() async throws {
+        let defaults = try #require(UserDefaults(suiteName: "QwartzTests-\(UUID().uuidString)"))
+        let settings = AppSettings(defaults: defaults, environment: ["QWARTZ_WORKER_DIR": "/nonexistent/worker", "QWARTZ_NO_AUTOSTART": "1"])
+        let app = AppModel(settings: settings)
+        await app.startWorker()
+        #expect(app.launchProblem?.contains("/nonexistent/worker") == true)
+        #expect(app.workerState == .stopped && app.client == nil)
+    }
+}

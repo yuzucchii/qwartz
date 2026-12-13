@@ -1,0 +1,180 @@
+import AppKit
+import Foundation
+import Observation
+
+/// The app owns the job queue (PROTOCOL.md): jobs run one at a time, each after making sure its model
+/// is loaded. Generate adds jobs now; Edit (Milestone 4) will add its own kind.
+@MainActor
+@Observable
+final class JobQueue {
+    struct Job: Identifiable, Sendable, Equatable {
+        let id = UUID()
+        var model: ModelInfo
+        var lowRam: Bool
+        var params: GenerateParams
+    }
+
+    enum Phase: Equatable {
+        case waitingForWorker
+        case downloading(bytes: Int64, total: Int64)
+        case loadingModel
+        case preparing
+        case step(StepProgress)
+    }
+
+    struct Running: Equatable {
+        var job: Job
+        var phase: Phase = .waitingForWorker
+        var workerRequest: String?
+        var previewURL: URL?
+        var startedAt = Date.now
+    }
+
+    struct Result: Identifiable {
+        let id = UUID()
+        var job: Job
+        var url: URL
+        var metadataURL: URL?
+        var seconds: Double
+        var peakMemoryGB: Double?
+        var image: NSImage?
+        var finishedAt = Date.now
+    }
+
+    @ObservationIgnored weak var app: AppModel?
+
+    private(set) var pending: [Job] = []
+    private(set) var running: Running?
+    /// This session's images, newest first. History (Milestone 5) will cover earlier sessions.
+    private(set) var results: [Result] = []
+    var selectedResultID: Result.ID?
+    /// The last failure, shown until dismissed or the next success.
+    var message: String?
+
+    @ObservationIgnored private var runner: Task<Void, Never>?
+    @ObservationIgnored private var cancelRequested = false
+
+    var isWorking: Bool { running != nil || !pending.isEmpty }
+
+    var selectedResult: Result? {
+        results.first { $0.id == selectedResultID } ?? results.first
+    }
+
+    func enqueue(_ jobs: [Job]) {
+        guard !jobs.isEmpty else { return }
+        message = nil
+        pending.append(contentsOf: jobs)
+        guard runner == nil else { return }
+        runner = Task { [weak self] in
+            await self?.drain()
+            self?.runner = nil
+        }
+    }
+
+    /// Stops the running job at its next step. A load or download in progress is cancelled too.
+    func cancelCurrent() {
+        guard running != nil else { return }
+        cancelRequested = true
+        Task { await app?.client?.cancelActiveWork() }
+    }
+
+    func cancelAll() {
+        pending.removeAll()
+        cancelCurrent()
+    }
+
+    func report(_ error: any Error) {
+        message = error.localizedDescription
+    }
+
+    // MARK: Running
+
+    private func drain() async {
+        while !pending.isEmpty {
+            let job = pending.removeFirst()
+            let keepGoing = await run(job)
+            if !keepGoing {
+                let dropped = pending.count
+                pending.removeAll()
+                if dropped > 0, let message {
+                    self.message = message + " \(dropped) queued \(dropped == 1 ? "job was" : "jobs were") dropped."
+                }
+            }
+        }
+    }
+
+    /// Runs one job. Returns false when the rest of the queue should stop (the worker is gone).
+    private func run(_ job: Job) async -> Bool {
+        cancelRequested = false
+        running = Running(job: job)
+        var previews: Set<URL> = []
+        defer {
+            running = nil
+            for url in previews { try? FileManager.default.removeItem(at: url) }
+        }
+        guard let app else { return false }
+        do {
+            let client = try await app.ensureWorker()
+            try checkCancelled()
+            running?.phase = .loadingModel
+            try await app.ensureLoaded(job.model, lowRam: job.lowRam) { [weak self] event in
+                if case .downloadProgress(let bytes, let total) = event {
+                    self?.running?.phase = .downloading(bytes: bytes, total: total)
+                }
+            }
+            try checkCancelled()
+            running?.phase = .preparing
+            try FileManager.default.createDirectory(
+                at: URL(filePath: job.params.outputPath).deletingLastPathComponent(), withIntermediateDirectories: true)
+            let request = try await client.send(.generate(job.params))
+            running?.workerRequest = request.id
+            if cancelRequested { await client.cancelActiveWork() }
+            for try await event in request.events {
+                switch event {
+                case .progress(let progress):
+                    running?.phase = .step(progress)
+                    if let path = progress.previewPath {
+                        let url = URL(filePath: path)
+                        previews.insert(url)
+                        running?.previewURL = url
+                    }
+                case .done(let done):
+                    finished(job, done)
+                default:
+                    break
+                }
+            }
+            return true
+        } catch is JobCancelled {
+            return true
+        } catch WorkerError.exited(let exit) {
+            message = "\(exit.summary) The image wasn't finished. Restart the worker to continue."
+            return false
+        } catch WorkerError.launchFailed(let why) {
+            message = why
+            return false
+        } catch {
+            message = error.localizedDescription
+            return true
+        }
+    }
+
+    private func checkCancelled() throws {
+        if cancelRequested { throw JobCancelled() }
+    }
+
+    private func finished(_ job: Job, _ done: JobDone) {
+        let url = URL(filePath: done.path)
+        let result = Result(
+            job: job,
+            url: url,
+            metadataURL: done.metadataPath.map { URL(filePath: $0) },
+            seconds: done.seconds,
+            peakMemoryGB: done.peakMemoryGb,
+            image: NSImage(contentsOf: url)
+        )
+        results.insert(result, at: 0)
+        selectedResultID = result.id
+        message = nil
+    }
+}
