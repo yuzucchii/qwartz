@@ -179,6 +179,23 @@ def test_quantization_read_where_mlx_lm_reads_it():
     assert (vlm.bits, vlm.notes) == (8, ("Vision part unused",))
 
 
+def test_quantization_config_without_quant_method_needs_quantization_beside_it():
+    # mlx-lm reads quantization_config["quant_method"] whenever there's no top-level quantization
+    # (utils.py:520-523), so with the real config.json known that config fails at load.
+    cant_load = "mlx-lm 0.32.2 can't load a quantization_config without a quant_method."
+    config = {"model_type": "llama", "quantization_config": {"bits": 4, "group_size": 64}}
+    c = classify_repo(synthetic("config.json", "model.safetensors", config=config))
+    assert (c.kind, c.reason) == ("unsupported", cant_load)
+    nested = {"model_type": "llama", "text_config": {"quantization_config": {"bits": 4}}}
+    assert classify_repo(synthetic("config.json", "model.safetensors", config=nested)).reason == cant_load
+    # mlx-lm writes both keys, and then quantization wins.
+    both = {**config, "quantization": {"bits": 4, "group_size": 64}}
+    assert classify_repo(synthetic("config.json", "model.safetensors", config=both)).kind == "chat"
+    # A search result's trimmed config keeps only the copy (digiflow's {"bits": 4}): still MLX-quantized there.
+    search = classify_repo(RepoMeta(repo="someone/thing", config=config, tags=("safetensors",)))
+    assert (search.kind, search.bits, search.notes) == ("chat", 4, ())
+
+
 def test_bf16_is_chat_unquantized():
     for meta in (recorded(BF16), recorded(BF16, search=True)):
         c = classify_repo(meta)
@@ -348,6 +365,67 @@ def test_a_single_model_safetensors_needs_no_index(tmp_path):
     (folder / "model.safetensors").write_bytes(b"w")
     info = inspect_folder(folder)
     assert (info.kind, info.complete, info.problem) == ("chat", True, None)
+
+
+def test_shard_names_count_without_an_index(tmp_path):
+    # An xet download cut short before the index arrived: its stale markers are ignored, so the names decide.
+    folder = tmp_path / "no-index"
+    folder.mkdir()
+    (folder / "config.json").write_text('{"model_type": "llama"}')
+    (folder / "model-00001-of-00003.safetensors").write_bytes(b"w")
+    info = inspect_folder(folder)
+    assert (info.kind, info.complete) == ("chat", False)
+    assert info.missing == ("model-00002-of-00003.safetensors", "model-00003-of-00003.safetensors")
+    assert info.problem == "Incomplete: 2 files missing (interrupted download?)"
+    # Every shard there: mlx-lm never reads the index, so the folder loads.
+    for i in (2, 3):
+        (folder / f"model-{i:05d}-of-00003.safetensors").write_bytes(b"w")
+    assert (inspect_folder(folder).complete, inspect_folder(folder).problem) == (True, None)
+    # A truncated index is no index.
+    (folder / "model-00003-of-00003.safetensors").unlink()
+    (folder / "model.safetensors.index.json").write_text('{"weight_map": {"a": "model-0000')
+    assert inspect_folder(folder).missing == ("model-00003-of-00003.safetensors",)
+    # An image component the same way; mflux's own shard names (0.safetensors) carry no count.
+    image = make_model_folder(tmp_path, "qwen-image-2.1-no-index")
+    encoder = image / "text_encoder"
+    (encoder / "model.safetensors.index.json").unlink()
+    (encoder / "0.safetensors").unlink()
+    (encoder / "model-00002-of-00002.safetensors").write_bytes(b"w")
+    info = inspect_folder(image)
+    assert (info.kind, info.missing) == ("image", ("text_encoder/model-00001-of-00002.safetensors",))
+    (image / "vae" / "model.safetensors.index.json").unlink()
+    assert inspect_folder(image).missing == ("text_encoder/model-00001-of-00002.safetensors",)
+
+
+def test_inspect_folder_skips_what_it_cannot_read(tmp_path):
+    folder = make_chat_folder(tmp_path)
+    add_marker(folder)
+    cache = folder / ".cache"
+    cache.chmod(0o000)  # the folder reads fine; its download cache can't be searched
+    try:
+        info = inspect_folder(folder)
+    finally:
+        cache.chmod(0o755)
+    assert (info.kind, info.missing) == ("chat", ())
+    # A folder that can be listed but not searched.
+    image = make_model_folder(tmp_path, "qwen-image-2.1-locked")
+    image.chmod(0o600)
+    try:
+        info = inspect_folder(image)
+    finally:
+        image.chmod(0o755)
+    assert (info.kind, info.complete, info.size_bytes) == ("unknown", True, 0)
+    # An index that names paths outside its folder is ignored, as mflux ignores it (weight_loader.py:242-245).
+    odd = make_chat_folder(tmp_path, "odd")
+    weight_map = {"a": "/etc/hosts", "b": "../elsewhere.safetensors", "c": "model-00001-of-00002.safetensors"}
+    (odd / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+    assert (inspect_folder(odd).complete, inspect_folder(odd).missing) == (True, ())
+    component = make_model_folder(tmp_path, "qwen-image-2.1-odd")
+    (component / "vae" / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "/etc/hosts"}}))
+    assert inspect_folder(component).missing == ()
+    # A config.json nested past the parser's recursion limit is unreadable, not an error.
+    (odd / "config.json").write_text("[" * 100_000)
+    assert inspect_folder(odd).kind == "unknown"
 
 
 def test_incomplete_markers_make_a_folder_incomplete(tmp_path):

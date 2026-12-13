@@ -158,7 +158,8 @@ class Classification:
 
 def classify_repo(meta: RepoMeta) -> Classification:
     """The PROTOCOL rules, first match wins. With a search result's metadata the answer is preliminary, and
-    whatever it can't settle is "check"; with `inspect`'s file list and config.json it is definitive."""
+    whatever it can't settle is "check"; with `inspect`'s file list and config.json it is definitive. A known
+    file list means `config` is the repo's own config.json (or None), never the Hub's trimmed copy."""
     builtin = _builtin_for(meta.repo)
     names = [f.path for f in meta.files] if meta.files is not None else None
     library = (meta.library or "").lower()
@@ -242,8 +243,13 @@ def _classify_chat(
         notes.append(NOTE_CONVERTED)
         bits = _bits(settings.get("bits"))
     elif isinstance(settings, dict) and settings:
+        if names is not None:
+            # The real config.json: without a top-level quantization, mlx-lm reads quantization_config's
+            # quant_method (utils.py:520-523), so this one raises KeyError at load.
+            reason = f"{mlx_lm_label()} can't load a quantization_config without a quant_method."
+            return Classification("unsupported", reason, builtin=builtin)
         # mlx-lm writes quantization_config as a copy of quantization, which has no quant_method (utils.py:1085);
-        # the Hub's trimmed config keeps only that copy, sometimes only its bits ({"bits": 4}).
+        # the Hub's trimmed config in a search result keeps only that copy, sometimes only its bits ({"bits": 4}).
         mlx_quantized, bits = True, _bits(settings.get("bits"))
     elif names is not None and "hf_quant_config.json" in names:  # ModelOpt's settings file (utils.py:481-487)
         notes.append(NOTE_CONVERTED)
@@ -435,8 +441,8 @@ class FolderInfo:
     """One look at a folder in the models folder (PROTOCOL, models: chat folders and Completeness)."""
 
     kind: str  # "image", "chat" or "unknown"
-    complete: bool  # no live download markers and no shard missing from an index
-    missing: tuple[str, ...]  # shards an index names that aren't there, relative to the folder
+    complete: bool  # no live download markers and no weight file missing
+    missing: tuple[str, ...]  # weight files an index names, or a gap in numbered shards, absent; folder-relative
     problem: str | None  # why it can't be used yet, as far as this look can tell; None when nothing is wrong
     record: dict | None  # the hub helper's install record, whatever its status
     size_bytes: int  # its files, hidden entries (.cache, the record) left out
@@ -445,7 +451,7 @@ class FolderInfo:
 
 def inspect_folder(folder: Path) -> FolderInfo:
     """Kind, completeness and size of one folder (or a symlink to one). Never creates or changes anything in it,
-    and an unreadable part is skipped rather than raised; check the folder's permissions first.
+    and never raises for what's inside: an unreadable part is skipped, so check the folder's permissions first.
 
     The kind: a complete install record that says "image" or "chat" decides; else mflux's component folders
     make an image folder; else a config.json `model_type` mlx-lm runs makes a chat folder."""
@@ -456,7 +462,7 @@ def inspect_folder(folder: Path) -> FolderInfo:
     recorded = record.get("kind") if record is not None and record.get("status") == "complete" else None
     if recorded in ("image", "chat"):
         kind = recorded
-    elif all((folder / c).is_dir() for c in COMPONENT_DIRS):
+    elif all(os.path.isdir(folder / c) for c in COMPONENT_DIRS):  # os.path's probes don't raise
         kind = "image"
     elif model_type is not None and model_type in mlx_lm_model_types():
         kind = "chat"
@@ -517,7 +523,7 @@ def _live_markers(folder: Path) -> int:
     still running or cut short. An empty one older than an hour, in a folder where no `*.lock` is held, is the
     leftover of an attempt that ended, and doesn't count (PROTOCOL, models, Completeness)."""
     root = folder / ".cache" / "huggingface" / "download"
-    if not root.is_dir():
+    if not os.path.isdir(root):
         return 0
     now = time.time()
     held: dict[Path, bool] = {}
@@ -552,41 +558,74 @@ def _any_lock_held(directory: Path) -> bool:
 
 
 def _missing_chat_shards(folder: Path) -> tuple[str, ...]:
-    """The files model.safetensors.index.json's weight_map names that aren't in the folder. Without an index
-    there is nothing to compare: mlx-lm loads whatever model*.safetensors it finds (utils.py:449)."""
-    return _missing_from_index(folder, folder / "model.safetensors.index.json")
+    """The weight files a chat folder lacks (`_missing_shards`). Only model*.safetensors count, since that is
+    all mlx-lm loads (utils.py:449); it never reads the index."""
+    return _missing_shards(folder, "", stem_prefix="model")
 
 
 def _missing_component_shards(folder: Path) -> tuple[str, ...]:
-    """For each subfolder with a model.safetensors.index.json (mflux's components), the shards it names that
-    aren't there."""
+    """The weight files each subfolder (mflux's components) lacks (`_missing_shards`), as "<sub>/<file>"."""
     try:
-        subfolders = sorted(p for p in folder.iterdir() if not p.name.startswith(".") and p.is_dir())
+        names = sorted(os.listdir(folder))
     except OSError:
         return ()
     missing: list[str] = []
-    for sub in subfolders:
-        missing.extend(_missing_from_index(folder, sub / "model.safetensors.index.json"))
+    for name in names:
+        if not name.startswith(".") and os.path.isdir(folder / name):
+            missing.extend(_missing_shards(folder / name, f"{name}/"))
     return tuple(missing)
 
 
-def _missing_from_index(folder: Path, index_path: Path) -> tuple[str, ...]:
+# A shard name that carries its count: model-00001-of-00003.safetensors, diffusion_pytorch_model-00002-of-00002…
+SHARD_NAME = re.compile(r"(.+)-(\d+)-of-(\d+)\.safetensors")
+MAX_SHARDS = 10_000  # a bigger count is a name, not a shard set
+
+
+def _missing_shards(directory: Path, prefix: str, stem_prefix: str = "") -> tuple[str, ...]:
+    """The weight files `directory` should hold and doesn't, each as `prefix` + its name: those its
+    model.safetensors.index.json names, or without a usable index, the gaps in shard names that carry their
+    count (from 1 to N). Other names, a single model.safetensors or mflux's 0.safetensors, can't show a gap.
+    `stem_prefix` limits the shard names that count."""
+    expected = _indexed_names(directory / "model.safetensors.index.json")
+    if expected is None:
+        expected = _names_by_count(directory, stem_prefix)
+    return tuple(prefix + name for name in expected if not os.path.isfile(directory / name))
+
+
+def _indexed_names(index_path: Path) -> list[str] | None:
+    """The files an index's weight_map names, sorted. None for no usable index, as mflux decides it
+    (weight_loader.py:221-246): missing or unreadable, no weight_map, an empty one, or one naming anything but a
+    file beside the index (an absolute path, "..", a subfolder)."""
     index = _read_json(index_path)
     weight_map = index.get("weight_map") if isinstance(index, dict) else None
-    if not isinstance(weight_map, dict):
-        return ()
-    names = sorted({v for v in weight_map.values() if isinstance(v, str) and v})
-    missing = []
-    for name in names:
-        shard = index_path.parent / name
-        if not shard.is_file():
-            missing.append(shard.relative_to(folder).as_posix())
-    return tuple(missing)
+    if not isinstance(weight_map, dict) or not weight_map:
+        return None
+    names = list(weight_map.values())
+    if not all(isinstance(n, str) and n not in ("", "..") and Path(n).name == n for n in names):
+        return None
+    return sorted(set(names))
+
+
+def _names_by_count(directory: Path, stem_prefix: str) -> list[str]:
+    try:
+        present = os.listdir(directory)
+    except OSError:
+        return []
+    expected: set[str] = set()
+    for name in present:
+        match = SHARD_NAME.fullmatch(name)
+        if match is None or not match.group(1).startswith(stem_prefix):
+            continue
+        stem, number, count = match.groups()
+        if not 1 <= int(number) <= int(count) <= MAX_SHARDS:
+            continue
+        expected.update(f"{stem}-{i:0{len(number)}d}-of-{count}.safetensors" for i in range(1, int(count) + 1))
+    return sorted(expected)
 
 
 def _has_top_model_safetensors(folder: Path) -> bool:
     try:
-        return any(p.is_file() for p in folder.glob("model*.safetensors"))
+        return any(os.path.isfile(p) for p in folder.glob("model*.safetensors"))
     except OSError:
         return False
 
@@ -636,7 +675,7 @@ def _read_json(path: Path) -> object:
     try:
         with open(path, "rb") as f:
             return json.load(f)
-    except (OSError, ValueError, UnicodeDecodeError):
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError):  # RecursionError: nesting past the limit
         return None
 
 
