@@ -538,14 +538,14 @@ In a search result, which has no file list, rule 3 takes any safetensors weights
 | field | type | meaning |
 |---|---|---|
 | `key` | string | `deepseek-v4-qwen3.5-9b`, `phi-3.5-mini` or `custom:<folder name>` |
-| `label` | string | |
+| `label` | string | the built-in's; for a custom folder, its `qwartz.toml` `label`, else the folder name (as `installed` labels it) |
 | `repo`, `revision` | string or null | the pinned repo and sha for built-ins; null for custom folders |
-| `bytes` | int | the download size for built-ins; the weights' size for custom folders |
+| `bytes` | int | the download size for built-ins (what `install` fetches: every file at the pinned commit but `*.py`); the size of the top-level `model*.safetensors` files for custom folders |
 | `folder_name` | string | the folder it installs to, or is in |
-| `thinking`, `tools` | bool | whether it has a reasoning mode and tool calling |
-| `context_limit`, `max_tokens` | int | the default caps on prompt and reply tokens |
-| `sampling_think` | Sampling or null | defaults with thinking on; null for a model without thinking |
-| `sampling_plain` | Sampling | defaults with thinking off |
+| `thinking`, `tools` | bool | whether it has a reasoning mode and tool calling. For a custom folder: `thinking` when a chat template contains `<think>`, `tools` when one contains `tools`. The templates are read where transformers finds them: `chat_template.jinja`, `additional_chat_templates/*.jinja`, and the `chat_template` of `tokenizer_config.json` or `chat_template.json` (text, or a list of named templates) |
+| `context_limit`, `max_tokens` | int | the default caps on prompt and reply tokens. Custom folders: 8192, or the config's `max_position_embeddings` (top level or `text_config`) when that is smaller; and 2048 |
+| `sampling_think` | Sampling or null | defaults with thinking on; null for a model without thinking. Custom folders with thinking: as `sampling_plain` |
+| `sampling_plain` | Sampling | defaults with thinking off. Custom folders: temperature 0.7, top_p 0.9, the rest null |
 | `resident_gb` | number | memory once loaded, in GB: weights plus the context at its cap for built-ins, weights plus 0.5 for custom folders |
 | `role` | `"quality"`, `"fast"` or null | for the two built-ins |
 | `custom` | bool | |
@@ -580,7 +580,7 @@ python -m qwartz.hub scan --models-dir D
 
 - No network, and no mlx or mflux import.
 - `chat_models` always starts with the two built-in chat models, installed or not, followed by every usable custom chat folder (`registry.scan_chat`).
-- A built-in chat model counts as installed when a complete folder for its repo is in the models folder. That is a folder whose complete record names the repo, or else a folder named `folder_name` whose `.cache/huggingface/download/*.metadata` names the pinned sha.
+- A built-in chat model counts as installed when a complete folder for its repo is in the models folder. That is a folder whose complete record names the repo (compared without case), or else, for a folder without a complete record, one named `folder_name` whose `config.json` was downloaded at the pinned sha: the first line of `.cache/huggingface/download/config.json.metadata`, where `hf download --local-dir` writes the commit (it never writes the repo id). A record that names another repo settles it: that folder isn't the built-in. When several complete folders hold the same built-in, one found by its record wins, then the first by name; the others aren't listed again.
 - `chat_unusable` lists the chat folders that can't load, as `{"name","path","problem"}`. They also appear in `installed` with `usable: false`.
 
 ### search

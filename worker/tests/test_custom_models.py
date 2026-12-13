@@ -6,9 +6,10 @@ import json
 from pathlib import Path
 
 import pytest
-from conftest import make_model_folder
+from conftest import make_chat_folder, make_model_folder
 
 from qwartz import registry
+from qwartz.catalog import INSTALL_RECORD
 from qwartz.registry import default_models_dir, scan_custom
 
 
@@ -209,3 +210,93 @@ def test_an_unreadable_component_folder_says_so(models_dir):
         (folder / "vae").chmod(0o755)
     assert "can't read" in problem and "vae" in problem
     assert "Missing weights" not in problem
+
+
+def add_marker(folder: Path, name: str = "transformer/0.safetensors.abc.incomplete") -> None:
+    marker = folder / ".cache" / "huggingface" / "download" / name
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_bytes(b"partial")
+
+
+def test_chat_folders_are_not_listed_unusable(models_dir):
+    # The two default chat models as hf download leaves them, beside an image model: chat folders belong to
+    # the chat worker, so the image scan neither lists them nor calls them unusable.
+    make_model_folder(models_dir, "Qwen-Image-2.1-Heretic-mlx-4bit")
+    make_chat_folder(models_dir, "DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit", model_type="qwen3_5")
+    make_chat_folder(models_dir, "phi_3_5_mini_instruct_4bit", shards=1, model_type="phi3")
+    # Chat folders that can't load yet are the chat side's to report too (the hub helper's chat_unusable).
+    make_chat_folder(models_dir, "half-chat", missing=(2,))
+    old_layout = models_dir / "old-layout"
+    old_layout.mkdir()
+    (old_layout / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    (old_layout / "weights.00.safetensors").write_bytes(b"w")
+    # A complete install record that says chat decides, even over mflux's layout and an image model's name.
+    record = {"status": "complete", "repo": "a/b", "sha": "0" * 40, "kind": "chat", "base": "llama"}
+    make_model_folder(models_dir, "qwen-image-2.1-lookalike", files={INSTALL_RECORD: json.dumps(record)})
+    specs, problems = scan_custom(models_dir)
+    assert [spec.key for spec in specs] == ["custom:Qwen-Image-2.1-Heretic-mlx-4bit"]
+    assert problems == []
+
+
+def test_half_downloaded_image_folder_is_unusable(tmp_path):
+    marked = tmp_path / "marked"
+    add_marker(make_model_folder(marked, "Qwen-Image-2.1-Heretic-mlx-4bit"))
+    assert problem_for(marked, "Qwen-Image-2.1-Heretic-mlx-4bit") == "Incomplete: 1 file still downloading or interrupted."
+    # A shard its component's index names never arrived (a copy cut short, no download cache left).
+    short = tmp_path / "short"
+    folder = make_model_folder(short, "qwen-image-2.1-turbo-copy")
+    index = {"metadata": {"quantization_level": "4"}, "weight_map": {"a": "0.safetensors", "b": "1.safetensors"}}
+    (folder / "transformer" / "model.safetensors.index.json").write_text(json.dumps(index))
+    assert problem_for(short, "qwen-image-2.1-turbo-copy") == "Incomplete: 1 file missing (interrupted download?)"
+    # A download still landing whose folder isn't recognisable yet says so too, instead of "can't tell".
+    landing = tmp_path / "landing"
+    (landing / "some-download" / "transformer").mkdir(parents=True)
+    add_marker(landing / "some-download")
+    assert problem_for(landing, "some-download") == "Incomplete: 1 file still downloading or interrupted."
+    # Once complete, the same folder is usable.
+    (folder / "transformer" / "1.safetensors").write_bytes(b"x" * 100)
+    assert usable(short)["custom:qwen-image-2.1-turbo-copy"].base == "qwen-image-2.1-turbo"
+
+
+def test_models_json_has_memory_figures(models_dir):
+    assert registry.MODELS["z-image-turbo"].to_json(lambda c: False)["peak_gb"] == 6.6
+    figures = {key: spec.to_json(lambda c: False) for key, spec in registry.MODELS.items()}
+    assert {key: (j["resident_gb"], j["peak_gb"]) for key, j in figures.items()} == {
+        "z-image-turbo": (2.3, 6.6),
+        "qwen-image-2.1-turbo": (10.0, 15.0),
+        "qwen-image-2.1": (10.3, 15.0),
+    }
+    # A custom model has its base's figures (PROTOCOL, models).
+    make_model_folder(models_dir, "Qwen-Image-2.1-Heretic-mlx-4bit")
+    spec = usable(models_dir)["custom:Qwen-Image-2.1-Heretic-mlx-4bit"].to_json(lambda c: True)
+    assert (spec["resident_gb"], spec["peak_gb"]) == (10.3, 15.0)
+
+
+def test_install_record_names_the_base(models_dir):
+    # A complete record's base comes after qwartz.toml and mflux_model.json, and before the folder name.
+    record = {"status": "complete", "repo": "someone/my-diffusion-q4", "sha": "0" * 40, "kind": "image", "base": "z-image-turbo"}
+    make_model_folder(models_dir, "my-diffusion-q4", files={INSTALL_RECORD: json.dumps(record)})
+    make_model_folder(models_dir, "qwen-image-2.1-renamed", files={INSTALL_RECORD: json.dumps(record)})
+    toml = {INSTALL_RECORD: json.dumps(record), "qwartz.toml": 'base = "qwen-image-2.1"\n'}
+    make_model_folder(models_dir, "with-toml", files=toml)
+    specs = usable(models_dir)
+    assert specs["custom:my-diffusion-q4"].base == "z-image-turbo"
+    assert specs["custom:qwen-image-2.1-renamed"].base == "z-image-turbo"
+    assert specs["custom:with-toml"].base == "qwen-image-2.1"
+
+
+def test_an_install_record_without_a_known_base_says_why(tmp_path):
+    record = {"status": "complete", "repo": "someone/thing", "sha": "0" * 40, "kind": "image", "base": None}
+    # No base in the record (the classifier couldn't name one): the name decides, as before.
+    unnamed = tmp_path / "unnamed"
+    make_model_folder(unnamed, "thing", files={INSTALL_RECORD: json.dumps(record)})
+    assert "Can't tell which model this is based on" in problem_for(unnamed, "thing")
+    # An install still running doesn't count.
+    running = tmp_path / "running"
+    installing = {**record, "status": "installing", "base": "z-image-turbo"}
+    make_model_folder(running, "thing", files={INSTALL_RECORD: json.dumps(installing)})
+    assert "Can't tell which model this is based on" in problem_for(running, "thing")
+    # A base this version of Qwartz doesn't have.
+    unknown = tmp_path / "unknown"
+    make_model_folder(unknown, "thing", files={INSTALL_RECORD: json.dumps({**record, "base": "flux2-klein"})})
+    assert problem_for(unknown, "thing") == "Based on flux2-klein, which Qwartz doesn't support yet."

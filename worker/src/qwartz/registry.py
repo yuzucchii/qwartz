@@ -2,6 +2,9 @@
 
 Both engines (mflux and fake) share this file, so a request the fake engine accepts is one the
 real engine accepts too. Facts here come from docs/RECON.md (mflux 0.24.0).
+
+The chat models (`CHAT_MODELS`, `scan_chat`) live here too, for the chat worker and the hub helper. Nothing in
+this file imports mlx, mflux or mlx-lm.
 """
 
 from __future__ import annotations
@@ -15,7 +18,14 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
-from qwartz.catalog import NotIdentified, identify_by_name, normalized_name
+from qwartz.catalog import (
+    FolderInfo,
+    NotIdentified,
+    download_commit,
+    identify_by_name,
+    inspect_folder,
+    normalized_name,
+)
 from qwartz.protocol import EditParams, ErrorCode, GenerateParams, ProtocolError
 
 log = logging.getLogger(__name__)
@@ -58,6 +68,10 @@ class ModelSpec:
     checkpoints: tuple[Checkpoint, ...]  # the first one is the default
     custom: bool = False  # found in the custom models folder (see scan_custom)
     base: str | None = None  # for a custom model, the built-in key whose rules it follows
+    # Measured MLX memory in GB between jobs and at the peak (RECON §8), or None when unknown. A custom model
+    # copies its base's. The app's memory rule and the hub helper's fit label use them.
+    resident_gb: float | None = None
+    peak_gb: float | None = None
 
     def checkpoint_for(self, repo: str | None) -> Checkpoint:
         if self.custom:
@@ -100,11 +114,15 @@ class ModelSpec:
             ],
             "custom": self.custom,
             "base": self.base,
+            "resident_gb": self.resident_gb,
+            "peak_gb": self.peak_gb,
         }
 
 
 # Sizes and revisions: Hugging Face API, 2026-12-13. Only pre-quantized checkpoints are listed for now,
-# because quantizing at load would first download the 32-33 GB originals (RECON §8).
+# because quantizing at load would first download the 32-33 GB originals (RECON §8). Memory figures: RECON §8,
+# measured on the 16 GB M5 (Z-Image q4 holds 2.3 GB and peaks at 6.6 GB; Qwen-Image q4 holds about 10 GB, peaks
+# at 14-15 GB).
 MODELS: dict[str, ModelSpec] = {
     spec.key: spec
     for spec in (
@@ -131,6 +149,8 @@ MODELS: dict[str, ModelSpec] = {
                     size_bytes=5_902_988_435,
                 ),
             ),
+            resident_gb=2.3,
+            peak_gb=6.6,
         ),
         ModelSpec(
             key="qwen-image-2.1-turbo",
@@ -155,6 +175,8 @@ MODELS: dict[str, ModelSpec] = {
                     size_bytes=9_963_448_387,
                 ),
             ),
+            resident_gb=10.0,
+            peak_gb=15.0,
         ),
         ModelSpec(
             key="qwen-image-2.1",
@@ -179,6 +201,8 @@ MODELS: dict[str, ModelSpec] = {
                     size_bytes=10_638_928_735,
                 ),
             ),
+            resident_gb=10.3,
+            peak_gb=15.0,
         ),
     )
 }
@@ -260,7 +284,8 @@ def default_models_dir(environ: Mapping[str, str] = os.environ) -> Path:
 
 
 def scan_custom(models_dir: Path | None) -> tuple[list[ModelSpec], list[Unusable]]:
-    """Every folder (or symlink to one) in `models_dir`: usable ones as specs, the rest with a reason."""
+    """Every folder (or symlink to one) in `models_dir`: usable ones as specs, the rest with a reason. Chat
+    folders belong to the chat worker (`scan_chat`) and appear in neither list."""
     if models_dir is None:
         return [], []
     try:
@@ -277,7 +302,9 @@ def scan_custom(models_dir: Path | None) -> tuple[list[ModelSpec], list[Unusable
                 raise _NotUsable(f"The link points to a missing folder: {os.readlink(entry)}")
             if not entry.is_dir():
                 continue
-            specs.append(_custom_spec(entry))
+            spec = _custom_spec(entry)
+            if spec is not None:
+                specs.append(spec)
         except _NotUsable as e:
             unusable.append(Unusable(entry.name, str(entry), str(e)))
         except OSError as e:
@@ -288,11 +315,18 @@ def scan_custom(models_dir: Path | None) -> tuple[list[ModelSpec], list[Unusable
     return specs, unusable
 
 
-def _custom_spec(entry: Path) -> ModelSpec:
+def _custom_spec(entry: Path) -> ModelSpec | None:
+    """The folder's spec, or None for a chat folder (the chat worker's). Raises _NotUsable with the reason. An
+    unfinished download is reported as one before anything else (PROTOCOL, models, Completeness)."""
     folder = entry.resolve()
     if not os.access(folder, os.R_OK | os.X_OK):
         raise _NotUsable("Qwartz can't read this folder (check its permissions).")
-    base_key, label = _identify(folder, entry.name)
+    info = inspect_folder(folder)
+    if info.kind == "chat":
+        return None
+    if info.problem is not None:
+        raise _NotUsable(info.problem)
+    base_key, label = _identify(folder, entry.name, info.record)
     base = MODELS[base_key]
     components = COMPONENTS[base.family]
     locked = [c for c in components if (folder / c).is_dir() and not os.access(folder / c, os.R_OK | os.X_OK)]
@@ -314,8 +348,9 @@ def _custom_spec(entry: Path) -> ModelSpec:
     )
 
 
-def _identify(folder: Path, name: str) -> tuple[str, str | None]:
-    """(base registry key, label from qwartz.toml or None). Raises _NotUsable with the reason."""
+def _identify(folder: Path, name: str, record: dict | None = None) -> tuple[str, str | None]:
+    """(base registry key, label from qwartz.toml or None). Raises _NotUsable with the reason. First match wins:
+    qwartz.toml, mflux_model.json, a complete install `record` with a base, the names (PROTOCOL, models)."""
     label = None
     settings = folder / "qwartz.toml"
     if settings.is_file():
@@ -352,6 +387,13 @@ def _identify(folder: Path, name: str) -> tuple[str, str | None]:
                     if spelled in aliases:
                         return key, label
                 raise _NotUsable(f"Based on {model_name}, which Qwartz doesn't support yet.")
+    # The hub helper's install record: the base the classifier gave the repo, when it could name one.
+    if record is not None and record.get("status") == "complete":
+        base = record.get("base")
+        if isinstance(base, str) and base:
+            if base in MODELS:
+                return base, label
+            raise _NotUsable(f"Based on {base}, which Qwartz doesn't support yet.")
     # The entry's own name first, then (for a symlink) the name of the folder it points to.
     try:
         return identify_by_name(name, folder.name), label
@@ -365,6 +407,346 @@ def _saved_bits(component: Path) -> int | None:
         level = json.loads((component / "model.safetensors.index.json").read_text())["metadata"]["quantization_level"]
         return int(level)
     except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return None
+
+
+# Chat models ----------------------------------------------------------------------------------------------------
+# Local MLX language models for the chat worker (docs/PROTOCOL.md: Chat worker; Hub helper, scan and ChatEntry).
+# The chat worker never downloads: a model is usable once a complete folder for it is in the models folder.
+
+
+@dataclass(frozen=True)
+class Sampling:
+    """A chat model's sampling defaults. None leaves a setting unset, so mlx-lm's own default applies."""
+
+    temperature: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
+    min_p: float | None = None
+    presence_penalty: float | None = None
+    repetition_penalty: float | None = None
+
+    def to_json(self) -> dict:
+        return {
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "top_k": self.top_k,
+            "min_p": self.min_p,
+            "presence_penalty": self.presence_penalty,
+            "repetition_penalty": self.repetition_penalty,
+        }
+
+
+@dataclass(frozen=True)
+class ChatModelSpec:
+    key: str  # a CHAT_MODELS key, or "custom:<folder name>"
+    label: str
+    repo: str | None  # the pinned repo and commit for a built-in; None for a custom folder
+    revision: str | None
+    size_bytes: int  # the download size for a built-in; the model*.safetensors weights for a custom folder
+    folder_name: str  # the folder it installs to, or is in
+    thinking: bool  # it has a reasoning mode
+    tools: bool  # it can call tools
+    context_limit: int  # default cap on prompt tokens
+    max_tokens: int  # default cap on reply tokens
+    sampling_think: Sampling | None  # defaults with thinking on; None for a model without thinking
+    sampling_plain: Sampling  # defaults with thinking off
+    resident_gb: float  # memory once loaded: weights plus the context at its cap (custom: weights + 0.5)
+    role: str | None  # "quality" or "fast" for the built-ins
+    custom: bool = False
+    path: str | None = None  # its folder (the entry in the models folder) when installed
+
+    def to_json(self) -> dict:
+        return {
+            "key": self.key,
+            "label": self.label,
+            "repo": self.repo,
+            "revision": self.revision,
+            "bytes": self.size_bytes,
+            "folder_name": self.folder_name,
+            "thinking": self.thinking,
+            "tools": self.tools,
+            "context_limit": self.context_limit,
+            "max_tokens": self.max_tokens,
+            "sampling_think": self.sampling_think.to_json() if self.sampling_think is not None else None,
+            "sampling_plain": self.sampling_plain.to_json(),
+            "resident_gb": self.resident_gb,
+            "role": self.role,
+            "custom": self.custom,
+            "path": self.path,
+        }
+
+
+# Repos, commits and sizes: Hugging Face API, 2026-12-13 (RECON §17). `size_bytes` is what install fetches: every
+# file at the pinned commit except `*.py`, which install always leaves out. resident_gb: the weights mlx-lm keeps
+# plus the KV cache at context_limit (DeepSeek: 5.04 GB without its unused vision tower, 32 KiB a token; Phi:
+# 2.15 GB, 384 KiB a token). Sampling: Qwen3.5's recommended settings for the first; Microsoft's example
+# (greedy) for Phi. Neither repo ships its own.
+CHAT_MODELS: dict[str, ChatModelSpec] = {
+    spec.key: spec
+    for spec in (
+        ChatModelSpec(
+            key="deepseek-v4-qwen3.5-9b",
+            label="DeepSeek-V4 Qwen3.5 9B",
+            repo="digiflow/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit",
+            revision="6471ad9cbc5f4de34601d52380bfc0fabdfffc7f",
+            size_bytes=5_975_599_072,
+            folder_name="DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit",
+            thinking=True,
+            tools=True,
+            context_limit=32768,
+            max_tokens=8192,
+            sampling_think=Sampling(1.0, 0.95, 20, 0.0, 1.5, None),
+            sampling_plain=Sampling(0.7, 0.8, 20, 0.0, 1.5, None),
+            resident_gb=6.1,
+            role="quality",
+        ),
+        ChatModelSpec(
+            key="phi-3.5-mini",
+            label="Phi-3.5 mini",
+            repo="tbhrc/phi_3_5_mini_instruct_4bit",
+            revision="ba906a71b6d19447f5fc3c9bfcf115ba2e0f6fe6",
+            size_bytes=2_152_083_759,  # 2,152,174,857 in the repo, less its three .py files
+            folder_name="phi_3_5_mini_instruct_4bit",
+            thinking=False,
+            tools=False,
+            context_limit=4096,
+            max_tokens=2048,
+            sampling_think=None,
+            sampling_plain=Sampling(0.0, None, None, None, None, None),
+            resident_gb=3.7,
+            role="fast",
+        ),
+    )
+}
+
+# Settings for a custom chat folder, beyond what its template and config.json say.
+CUSTOM_CHAT_CONTEXT = 8192
+CUSTOM_CHAT_MAX_TOKENS = 2048
+CUSTOM_CHAT_SAMPLING = Sampling(temperature=0.7, top_p=0.9)
+CUSTOM_CHAT_OVERHEAD_GB = 0.5  # the KV cache and buffers on top of the weights, roughly
+MIN_CONTEXT = 256  # the smallest context_limit a chat request may ask for (PROTOCOL, chat)
+
+
+@dataclass(frozen=True, eq=False)
+class _ChatFolder:
+    """One chat folder in the models folder, looked at once (`catalog.inspect_folder`)."""
+
+    entry: Path  # the entry in the models folder, not resolved through a symlink
+    info: FolderInfo
+    builtin: str | None  # the CHAT_MODELS key whose repo it holds, by its record or by its name and commit
+    by_record: bool  # a complete install record names its repo
+
+    @property
+    def usable(self) -> bool:
+        return self.info.problem is None
+
+
+def scan_chat(models_dir: Path | None) -> tuple[list[ChatModelSpec], list[Unusable]]:
+    """The chat models: both built-ins first, installed or not (`path` is their folder, or None), then every
+    usable custom chat folder as `custom:<folder name>`. The second list holds the chat folders that can't load
+    yet, with the reason: an incomplete download, or no model*.safetensors.
+
+    A built-in is installed when a complete folder for its repo is in `models_dir`: one whose complete install
+    record names the repo, else one named `folder_name` whose `config.json` was downloaded at the pinned commit
+    (`catalog.download_commit`). A record wins over a name. A second complete copy isn't listed again.
+
+    Image folders, folders of neither kind, unreadable entries and links to missing folders are the image
+    scan's (`scan_custom`), so each is reported once."""
+    folders = _chat_folders(models_dir)
+    chosen = {key: _pick_builtin(key, folders) for key in CHAT_MODELS}
+    specs = [
+        replace(spec, path=str(chosen[key].entry)) if chosen[key] is not None else spec
+        for key, spec in CHAT_MODELS.items()
+    ]
+    unusable: list[Unusable] = []
+    for folder in folders:
+        name = folder.entry.name
+        if any(folder is c for c in chosen.values()):
+            continue
+        if not folder.usable:
+            unusable.append(Unusable(name, str(folder.entry), folder.info.problem))
+            continue
+        if folder.builtin is not None:
+            continue  # another complete copy of a built-in model, which is listed already
+        try:
+            specs.append(_custom_chat_spec(folder))
+        except Exception as e:  # one odd folder must never take the whole list down
+            log.exception("scanning custom chat model %s", folder.entry)
+            unusable.append(Unusable(name, str(folder.entry), f"Qwartz couldn't check this folder: {e}."))
+    return specs, unusable
+
+
+def find_builtin_chat_folder(spec: ChatModelSpec, models_dir: Path | None) -> Path | None:
+    """The complete folder in `models_dir` that holds the built-in chat model `spec` (see `scan_chat`), as the
+    entry in the models folder, or None when it isn't installed."""
+    if spec.key not in CHAT_MODELS:
+        return None
+    chosen = _pick_builtin(spec.key, _chat_folders(models_dir))
+    return chosen.entry if chosen is not None else None
+
+
+def get_chat_model(key: str, request_id: str | None = None, models_dir: Path | None = None) -> ChatModelSpec:
+    """An installed chat model, from a fresh scan of `models_dir`, with its `path` set. A built-in that isn't
+    installed gets `model_missing`; an unknown key, or a custom folder that can't load, gets `bad_request` with
+    the problem (PROTOCOL, Chat worker, load)."""
+    if key in CHAT_MODELS:
+        spec = CHAT_MODELS[key]
+        folder = find_builtin_chat_folder(spec, models_dir)
+        if folder is None:
+            message = f"{spec.label} isn't installed. Install it from the Models screen."
+            raise ProtocolError(ErrorCode.MODEL_MISSING, message, request_id)
+        return replace(spec, path=str(folder))
+    if key.startswith(CUSTOM_PREFIX):
+        specs, unusable = scan_chat(models_dir)
+        for spec in specs:
+            if spec.key == key:
+                return spec
+        for entry in unusable:
+            if CUSTOM_PREFIX + entry.name == key:
+                raise ProtocolError(ErrorCode.BAD_REQUEST, f"{key!r} can't be used: {entry.problem}", request_id)
+        message = f"There is no custom chat model {key!r} in {models_dir}."
+        raise ProtocolError(ErrorCode.BAD_REQUEST, message, request_id)
+    known = ", ".join(CHAT_MODELS)
+    message = f"Unknown chat model {key!r}. Known chat models: {known}, or custom:<folder name>."
+    raise ProtocolError(ErrorCode.BAD_REQUEST, message, request_id)
+
+
+def _chat_folders(models_dir: Path | None) -> list[_ChatFolder]:
+    if models_dir is None:
+        return []
+    try:
+        entries = sorted(models_dir.iterdir(), key=lambda e: e.name.lower())
+    except OSError:
+        return []
+    folders: list[_ChatFolder] = []
+    for entry in entries:
+        if entry.name.startswith("."):
+            continue
+        try:
+            # Files, links to missing folders and unreadable folders are the image scan's to report.
+            if not entry.is_dir() or not os.access(entry, os.R_OK | os.X_OK):
+                continue
+            info = inspect_folder(entry)
+        except OSError:
+            continue
+        if info.kind != "chat":
+            continue
+        builtin, by_record = _builtin_chat_key(entry, info)
+        folders.append(_ChatFolder(entry, info, builtin, by_record))
+    return folders
+
+
+def _builtin_chat_key(entry: Path, info: FolderInfo) -> tuple[str | None, bool]:
+    """(the built-in chat model the folder holds or None, whether a complete install record says so). A complete
+    record decides alone; without one, the folder's name and its config.json's download commit must both match."""
+    record = info.record
+    if record is not None and record.get("status") == "complete":
+        repo = record.get("repo")
+        wanted = repo.casefold() if isinstance(repo, str) else None
+        for key, spec in CHAT_MODELS.items():
+            if spec.repo is not None and spec.repo.casefold() == wanted:
+                return key, True
+        return None, True
+    for key, spec in CHAT_MODELS.items():
+        if entry.name == spec.folder_name and download_commit(entry) == spec.revision:
+            return key, False
+    return None, False
+
+
+def _pick_builtin(key: str, folders: list[_ChatFolder]) -> _ChatFolder | None:
+    """The usable folder for a built-in: one named by a record first, then by name; by name within each."""
+    candidates = [f for f in folders if f.builtin == key and f.usable]
+    candidates.sort(key=lambda f: not f.by_record)  # stable: the scan's name order stays within each
+    return candidates[0] if candidates else None
+
+
+def _custom_chat_spec(folder: _ChatFolder) -> ChatModelSpec:
+    """A spec for a usable chat folder that isn't a built-in, with settings from its template and config.json:
+    thinking when the chat template has `<think>`, tools when it mentions `tools`, and the context capped at the
+    model's own `max_position_embeddings` when that is smaller than the default."""
+    entry = folder.entry
+    templates = _chat_templates(entry)
+    thinking = any("<think>" in t for t in templates)
+    tools = any("tools" in t for t in templates)
+    weights = _model_weights_bytes(entry)
+    return ChatModelSpec(
+        key=CUSTOM_PREFIX + entry.name,
+        label=_toml_label(entry) or entry.name,
+        repo=None,
+        revision=None,
+        size_bytes=weights,
+        folder_name=entry.name,
+        thinking=thinking,
+        tools=tools,
+        context_limit=_custom_context_limit(_json_file(entry / "config.json")),
+        max_tokens=CUSTOM_CHAT_MAX_TOKENS,
+        sampling_think=CUSTOM_CHAT_SAMPLING if thinking else None,
+        sampling_plain=CUSTOM_CHAT_SAMPLING,
+        resident_gb=weights / 1e9 + CUSTOM_CHAT_OVERHEAD_GB,
+        role=None,
+        custom=True,
+        path=str(entry),
+    )
+
+
+def _chat_templates(folder: Path) -> list[str]:
+    """Every chat template the folder's tokenizer can use, where transformers 5 looks for them: chat_template.jinja,
+    additional_chat_templates/*.jinja, tokenizer_config.json's `chat_template` (text, or a list of named
+    templates), and the older chat_template.json."""
+    texts: list[str] = []
+    for path in (folder / "chat_template.jinja", *sorted((folder / "additional_chat_templates").glob("*.jinja"))):
+        try:
+            texts.append(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            continue
+    for name in ("tokenizer_config.json", "chat_template.json"):
+        data = _json_file(folder / name)
+        template = data.get("chat_template") if isinstance(data, dict) else None
+        if isinstance(template, str):
+            texts.append(template)
+        elif isinstance(template, list):
+            texts.extend(t["template"] for t in template if isinstance(t, dict) and isinstance(t.get("template"), str))
+    return texts
+
+
+def _custom_context_limit(config: object) -> int:
+    limits = [CUSTOM_CHAT_CONTEXT]
+    if isinstance(config, dict):
+        for source in (config, config.get("text_config")):
+            value = source.get("max_position_embeddings") if isinstance(source, dict) else None
+            if isinstance(value, int) and not isinstance(value, bool) and value >= MIN_CONTEXT:
+                limits.append(value)
+    return min(limits)
+
+
+def _model_weights_bytes(folder: Path) -> int:
+    """The model*.safetensors files at the folder's top, all mlx-lm loads (mlx_lm/utils.py:449)."""
+    total = 0
+    for path in folder.glob("model*.safetensors"):
+        try:
+            if path.is_file():
+                total += path.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def _toml_label(folder: Path) -> str | None:
+    """A `label` from the folder's qwartz.toml, as image folders have; anything unreadable is no label."""
+    try:
+        data = tomllib.loads((folder / "qwartz.toml").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return None
+    label = data.get("label")
+    return label if isinstance(label, str) and label else None
+
+
+def _json_file(path: Path) -> object:
+    try:
+        with open(path, "rb") as f:
+            return json.load(f)
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError):
         return None
 
 

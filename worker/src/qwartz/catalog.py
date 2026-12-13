@@ -301,7 +301,7 @@ def _builtin_for(repo: str) -> str | None:
     for key, spec in registry.MODELS.items():
         if any(c.repo.casefold() == wanted for c in spec.checkpoints):
             return key
-    for key, spec in getattr(registry, "CHAT_MODELS", {}).items():
+    for key, spec in registry.CHAT_MODELS.items():
         if isinstance(spec.repo, str) and spec.repo.casefold() == wanted:
             return key
     return None
@@ -492,6 +492,23 @@ def read_install_record(folder: Path) -> dict | None:
     """The folder's `.qwartz-install.json` as a dict, or None when it is missing or unreadable."""
     record = _read_json(folder / INSTALL_RECORD)
     return record if isinstance(record, dict) else None
+
+
+COMMIT = re.compile(r"[0-9a-f]{40}")
+
+
+def download_commit(folder: Path, path: str = "config.json") -> str | None:
+    """The commit `hf download --local-dir` fetched `path` (a repo path) from: the first line of
+    `.cache/huggingface/download/<path>.metadata`, which holds the commit, the etag and the time, one per line
+    (huggingface_hub `_local_folder.py`, `read_download_metadata`). None when there is no such file or its first
+    line isn't a full commit sha. The metadata never names the repo."""
+    metadata = folder / ".cache" / "huggingface" / "download" / f"{path}.metadata"
+    try:
+        with open(metadata, encoding="utf-8") as f:
+            commit = f.readline(100).strip()
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    return commit if COMMIT.fullmatch(commit) else None
 
 
 def lock_held(path: Path) -> bool:

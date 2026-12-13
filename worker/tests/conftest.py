@@ -159,6 +159,32 @@ def make_model_folder(
     return folder
 
 
+def make_chat_folder(
+    root: Path,
+    name: str = "chatty",
+    shards: int = 2,
+    missing: tuple[int, ...] = (),
+    model_type: str = "llama",
+    files: dict[str, str] | None = None,
+) -> Path:
+    """A stand-in for an mlx-lm model folder: config.json, an index and tiny shards (1000 bytes each, numbered
+    from 1; those in `missing` left out), no real weights. `files` adds more, at paths relative to the folder."""
+    folder = root / name
+    folder.mkdir(parents=True)
+    config = {"model_type": model_type, "quantization": {"group_size": 64, "bits": 4}}
+    (folder / "config.json").write_text(json.dumps(config))
+    names = [f"model-{i:05d}-of-{shards:05d}.safetensors" for i in range(1, shards + 1)]
+    index = {"metadata": {}, "weight_map": {f"layers.{i}.weight": n for i, n in enumerate(names)}}
+    (folder / "model.safetensors.index.json").write_text(json.dumps(index))
+    for i, shard in enumerate(names, start=1):
+        if i not in missing:
+            (folder / shard).write_bytes(b"w" * 1000)
+    for relative, text in (files or {}).items():
+        (folder / relative).parent.mkdir(parents=True, exist_ok=True)
+        (folder / relative).write_text(text)
+    return folder
+
+
 @pytest.fixture
 def models_dir(tmp_path: Path) -> Path:
     directory = tmp_path / "models"

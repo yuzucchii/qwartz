@@ -16,9 +16,9 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from conftest import make_model_folder
+from conftest import make_chat_folder, make_model_folder
 
-from qwartz import catalog, registry
+from qwartz import catalog
 from qwartz.catalog import (
     INSTALL_RECORD,
     Classification,
@@ -83,9 +83,6 @@ def test_phi_is_chat_despite_transformers_library():
         assert (c.kind, c.base, c.bits, c.notes) == ("chat", "phi3", 4, ())
 
 
-@pytest.mark.xfail(
-    not hasattr(registry, "CHAT_MODELS"), reason="registry.CHAT_MODELS arrives in Task 3", strict=True
-)
 def test_builtin_chat_repos_name_their_registry_key():
     assert classify_repo(recorded(DIGIFLOW)).builtin == "deepseek-v4-qwen3.5-9b"
     assert classify_repo(recorded(PHI)).builtin == "phi-3.5-mini"
@@ -307,21 +304,6 @@ def test_identify_by_name_matches_registry_rules():
 
 
 # Folders ------------------------------------------------------------------------------------------------
-
-
-def make_chat_folder(root: Path, name: str = "chatty", shards: int = 2, missing: tuple[int, ...] = ()) -> Path:
-    """A stand-in for an mlx-lm model folder: config.json, index and tiny shards, no real weights."""
-    folder = root / name
-    folder.mkdir(parents=True)
-    config = {"model_type": "llama", "quantization": {"group_size": 64, "bits": 4}}
-    (folder / "config.json").write_text(json.dumps(config))
-    names = [f"model-{i:05d}-of-{shards:05d}.safetensors" for i in range(1, shards + 1)]
-    index = {"metadata": {}, "weight_map": {f"layers.{i}.weight": n for i, n in enumerate(names)}}
-    (folder / "model.safetensors.index.json").write_text(json.dumps(index))
-    for i, shard in enumerate(names, start=1):
-        if i not in missing:
-            (folder / shard).write_bytes(b"w" * 1000)
-    return folder
 
 
 def add_marker(folder: Path, name: str = "x.safetensors.abc.incomplete", data: bytes = b"", age: float = 0.0) -> Path:
