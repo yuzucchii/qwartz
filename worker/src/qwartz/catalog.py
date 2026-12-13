@@ -212,7 +212,7 @@ def _classify_image(meta: RepoMeta, builtin: str | None) -> Classification:
     name = meta.repo.rsplit("/", 1)[-1]
     if builtin in registry.MODELS:
         return Classification("image", base=builtin, bits=registry.MODELS[builtin].checkpoints[0].bits, builtin=builtin)
-    bits = _bits_from_name(name, q_suffix=True)
+    bits = bits_from_name(name, q_suffix=True)
     try:
         base = identify_by_name(name)
     except NotIdentified as e:
@@ -263,7 +263,7 @@ def _classify_chat(
     else:
         notes.append(NOTE_UNQUANTIZED)
     if mlx_quantized and bits is None:
-        bits = _bits_from_name(meta.repo.rsplit("/", 1)[-1])
+        bits = bits_from_name(meta.repo.rsplit("/", 1)[-1])
     if _has_vision_part(config, meta.index):
         notes.append(NOTE_VISION)
     return Classification("chat", notes=tuple(notes), base=model_type, bits=bits, builtin=builtin)
@@ -428,7 +428,7 @@ def _contains(name: str, alias: str) -> bool:
     return re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", name) is not None
 
 
-def _bits_from_name(name: str, q_suffix: bool = False) -> int | None:
+def bits_from_name(name: str, q_suffix: bool = False) -> int | None:
     """Bits from a name: 4 for "…-MLX-4bit", and with `q_suffix` for mflux's "…-q4" too."""
     spelled = name.lower()
     match = re.search(r"(?<![a-z0-9.])(\d{1,2})[-_ ]?bits?(?![a-z0-9])", spelled)

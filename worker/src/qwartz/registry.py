@@ -638,12 +638,12 @@ def _chat_folders(models_dir: Path | None) -> list[_ChatFolder]:
             continue
         if info.kind != "chat":
             continue
-        builtin, by_record = _builtin_chat_key(entry, info)
+        builtin, by_record = builtin_chat_key(entry, info)
         folders.append(_ChatFolder(entry, info, builtin, by_record))
     return folders
 
 
-def _builtin_chat_key(entry: Path, info: FolderInfo) -> tuple[str | None, bool]:
+def builtin_chat_key(entry: Path, info: FolderInfo) -> tuple[str | None, bool]:
     """(the built-in chat model the folder holds or None, whether a complete install record says so). A complete
     record decides alone; without one, the folder's name and its config.json's download commit must both match."""
     record = info.record
@@ -678,7 +678,7 @@ def _custom_chat_spec(folder: _ChatFolder) -> ChatModelSpec:
     weights = _model_weights_bytes(entry)
     return ChatModelSpec(
         key=CUSTOM_PREFIX + entry.name,
-        label=_toml_label(entry) or entry.name,
+        label=toml_label(entry) or entry.name,
         repo=None,
         revision=None,
         size_bytes=weights,
@@ -738,7 +738,7 @@ def _model_weights_bytes(folder: Path) -> int:
     return total
 
 
-def _toml_label(folder: Path) -> str | None:
+def toml_label(folder: Path) -> str | None:
     """A `label` from the folder's qwartz.toml, as image folders have; anything unreadable is no label."""
     try:
         data = tomllib.loads((folder / "qwartz.toml").read_text(encoding="utf-8"))

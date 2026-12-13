@@ -578,7 +578,7 @@ python -m qwartz.hub scan --models-dir D
  "chat_unusable":[]}
 ```
 
-- No network, and no mlx or mflux import.
+- No network, and no mlx or mflux import. Without `--models-dir`, the helper scans the workers' default folder (as in inspect).
 - `chat_models` always starts with the two built-in chat models, installed or not, followed by every usable custom chat folder (`registry.scan_chat`).
 - A built-in chat model counts as installed when a complete folder for its repo is in the models folder. That is a folder whose complete record names the repo (compared without case), or else, for a folder without a complete record, one named `folder_name` whose `config.json` was downloaded at the pinned sha: the first line of `.cache/huggingface/download/config.json.metadata`, where `hf download --local-dir` writes the commit (it never writes the repo id). A record that names another repo settles it: that folder isn't the built-in. When several complete folders hold the same built-in, one found by its record wins, then the first by name; the others aren't listed again.
 - `chat_unusable` lists the chat folders that can't load, as `{"name","path","problem"}`. They also appear in `installed` with `usable: false`.
@@ -618,8 +618,11 @@ python -m qwartz.hub inspect --repo R [--revision REV] [--include P]… [--exclu
 ```
 
 - `--revision` is a branch, tag or commit, `main` by default.
-- It makes one tree call (`/api/models/R/tree/<sha>?recursive=true`, which gives exact sizes and paginates) and fetches `config.json`, plus `model.safetensors.index.json` when there is one. These are small JSON files only, never written into the Hugging Face cache.
-- `--include` keeps only the files that match one of its globs; `--exclude` drops matches; `*.py` is always dropped, because mlx-lm never runs it.
+- It makes one tree call (`/api/models/R/tree/<sha>?recursive=true`, which gives exact sizes and paginates) and fetches `config.json`, plus `model.safetensors.index.json` when there is one. These are small JSON files only (5 MiB at most), never written into the Hugging Face cache.
+- `--include` keeps only the files that match one of its globs; `--exclude` drops matches; `*.py` is always dropped, because mlx-lm never runs it. The globs are `hf download`'s own (huggingface_hub `filter_repo_objects`: `*` crosses folders, and a trailing `/` means the whole folder).
+- The classification is of `files`, what install would fetch: patterns that leave out `config.json` or the weights make the repo `unsupported`, as the folder would be.
+- A gated repo whose `config.json` this account can't read gets the `gated` error, not an inspection.
+- A folder of the repo's name that holds another repo makes `folder_name` `<name>--<author>` (see install, Arguments).
 - `--models-dir` decides `folder_name` and the command's folder. Without it, the helper uses the workers' default (`$XDG_CONFIG_HOME/qwartz/models`, else `~/.config/qwartz/models`).
 
 ### install
@@ -699,7 +702,7 @@ python -m qwartz.hub parse < TEXT
 ```
 
 - **The text comes on stdin** (UTF-8, read to EOF), never in argv, so a token pasted along with a command (`--token hf_…`, `--token=hf_…`, `HF_TOKEN=hf_… hf download a/b`) never shows in `ps`. The app writes the text and closes stdin; it doesn't need to edit it first.
-- The text is split with shell rules. Leading `NAME=value` words (environment assignments) go to `ignored`. It may then be:
+- The text is one line; lines continued with a trailing backslash count as one. It is split with shell rules. Leading `NAME=value` words (environment assignments) go to `ignored`. It may then be:
   - a repo id `org/name`;
   - a link, `https://huggingface.co/org/name/…` or `hf.co/…`, where the path after `org/name` is ignored;
   - an `hf download …` or `huggingface-cli download …` line.

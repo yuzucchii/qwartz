@@ -7,7 +7,6 @@ Repo metadata comes from recorded `/api/models/<repo>?blobs=true` answers in `fi
 from __future__ import annotations
 
 import ast
-import contextlib
 import json
 import os
 import subprocess
@@ -17,7 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from conftest import make_chat_folder, make_model_folder
+from conftest import flock_held_by_another_process, make_chat_folder, make_model_folder
 
 from qwartz import catalog
 from qwartz.catalog import (
@@ -423,27 +422,6 @@ def test_incomplete_markers_make_a_folder_incomplete(tmp_path):
     image = make_model_folder(tmp_path, "qwen-image-2.1-x")
     add_marker(image)
     assert inspect_folder(image).complete is False
-
-
-@contextlib.contextmanager
-def flock_held_by_another_process(path: Path, mode: str):
-    """`path` flock'ed ("LOCK_EX" or "LOCK_SH") by a child process until the block ends."""
-    holder = subprocess.Popen(
-        [sys.executable, "-c",
-         "import fcntl, os, sys\n"
-         "fd = os.open(sys.argv[1], os.O_RDWR)\n"
-         "fcntl.flock(fd, getattr(fcntl, sys.argv[2]))\n"
-         "print('locked', flush=True)\n"
-         "sys.stdin.read()\n",
-         str(path), mode],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-    )  # fmt: skip
-    try:
-        assert holder.stdout.readline().strip() == "locked"
-        yield
-    finally:
-        holder.stdin.close()
-        holder.wait(5)
 
 
 def test_old_empty_marker_is_ignored_only_while_no_lock_is_held(tmp_path):

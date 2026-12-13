@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import queue
+import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -183,6 +186,27 @@ def make_chat_folder(
         (folder / relative).parent.mkdir(parents=True, exist_ok=True)
         (folder / relative).write_text(text)
     return folder
+
+
+@contextlib.contextmanager
+def flock_held_by_another_process(path: Path, mode: str):
+    """`path` flock'ed ("LOCK_EX" or "LOCK_SH") by a child process until the block ends."""
+    holder = subprocess.Popen(
+        [sys.executable, "-c",
+         "import fcntl, os, sys\n"
+         "fd = os.open(sys.argv[1], os.O_RDWR)\n"
+         "fcntl.flock(fd, getattr(fcntl, sys.argv[2]))\n"
+         "print('locked', flush=True)\n"
+         "sys.stdin.read()\n",
+         str(path), mode],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    try:
+        assert holder.stdout.readline().strip() == "locked"
+        yield
+    finally:
+        holder.stdin.close()
+        holder.wait(5)
 
 
 @pytest.fixture
