@@ -102,18 +102,52 @@ enum TestSupport {
 
     /// Settings for a Models screen (`ModelLibrary`) whose hub helper answers from `--fake` fixtures and installs
     /// with the fake `hf`, as `hubConfiguration` sets them up, with `models` as the models folder and a token kept
-    /// in memory. Nothing reaches the network, the user's token or the user's models folder.
+    /// in memory. Nothing reaches the network, the user's token or the user's models folder. `worker` replaces the
+    /// worker folder (a `RecordingWorker`'s); `extra` is added to the app's environment.
     @MainActor
-    static func hubSettings(models: URL, hub: FakeHub? = nil) throws -> AppSettings {
+    static func hubSettings(
+        models: URL, hub: FakeHub? = nil, worker: URL? = nil, extra: [String: String] = [:]
+    ) throws -> AppSettings {
         let configuration = try hubConfiguration(fixtures: hub?.fixtures ?? hubFixtures, environment: hub?.environment ?? [:])
-        var environment = configuration.baseEnvironment
-        environment["QWARTZ_WORKER_DIR"] = workerDirectory.path
+        var environment = configuration.baseEnvironment.merging(extra) { $1 }
+        environment["QWARTZ_WORKER_DIR"] = (worker ?? workerDirectory).path
         environment["QWARTZ_MODELS_DIR"] = models.path
         environment["QWARTZ_HUB_FIXTURES"] = configuration.fixtures?.path
         environment["QWARTZ_HF_COMMAND"] = configuration.hfCommand
         environment["QWARTZ_NO_AUTOSTART"] = "1"
         environment["QWARTZ_TOKEN_FILE"] = try temporaryDirectory().appending(path: "hf_token").path
         return AppSettings(defaults: try defaults(), environment: environment, tokenStore: MemoryTokenStore())
+    }
+
+    /// A worker folder whose `.venv/bin/python` writes each launch's arguments to `log`, one line per launch, then
+    /// runs the real interpreter: it shows what reached a child's argv, which is what `ps` shows.
+    struct RecordingWorker {
+        let directory: URL
+        let log: URL
+
+        /// Every launch so far, its arguments joined by spaces.
+        func launches() -> [String] {
+            ((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+        }
+    }
+
+    static func makeRecordingWorker() throws -> RecordingWorker {
+        let root = try temporaryDirectory()
+        let directory = root.appending(path: "worker", directoryHint: .isDirectory)
+        let bin = directory.appending(path: ".venv/bin", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let log = root.appending(path: "argv.log")
+        let python = workerDirectory.appending(path: ".venv/bin/python")
+        let script = """
+            #!/bin/sh
+            printf '%s\\n' "$*" >> '\(log.path)'
+            exec '\(python.path)' "$@"
+
+            """
+        let wrapper = bin.appending(path: "python")
+        try Data(script.utf8).write(to: wrapper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wrapper.path)
+        return RecordingWorker(directory: directory, log: log)
     }
 
     /// Whether some process holds the install lock in `folder` (PROTOCOL, install, "The install lock").

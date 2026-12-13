@@ -98,6 +98,48 @@ struct ModelLibraryTests {
         #expect(library.selected?.repo == "tbhrc/phi_3_5_mini_instruct_4bit")
     }
 
+    /// A token pasted with an `hf download` line reaches the helper over stdin only (spec H): not through the search
+    /// a new kind runs again (ModelsView's `searchAgain`), nor in a line the paste check doesn't recognise.
+    @Test func aPastedTokenNeverReachesArgv() async throws {
+        let worker = try TestSupport.makeRecordingWorker()
+        let library = ModelLibrary(
+            settings: try TestSupport.hubSettings(models: try TestSupport.temporaryDirectory(), worker: worker.directory)
+        ) { _ in }
+        let secret = "QwartzArgvTestNotARealToken0123456"  // 34 letters and digits: token-shaped, not a token
+        let token = "hf_\(secret)"
+        library.query = "qwen"
+        await library.search()
+        #expect(!library.results.isEmpty, "\(library.searchError ?? "")")
+
+        library.query = "hf download \(Self.deepSeek) --token \(token)"
+        await library.submit(library.query)
+        #expect(library.selected?.repo == Self.deepSeek, "\(library.searchError ?? library.selectionError ?? "")")
+        #expect(library.ignoredWords == ["--token ***"])
+        #expect(library.query == Self.deepSeek, "the field shows the repo, not the pasted line")
+        library.kind = .chat
+        await library.search()
+        #expect(library.searchError == nil)
+
+        // Lines that only a token marks as pasted: whatever reads them, the helper gets them on stdin.
+        let lines = [
+            "python -m huggingface_hub.cli.hf download a/b --token \(token)", "HF_TOKEN=\(token) python -m x", token,
+            "\(token)/x", "qwen --token=abc",
+        ]
+        for line in lines {
+            library.query = line
+            await library.search()
+            #expect(!library.query.contains("token") && !library.query.contains(secret), "cleared: \(line)")
+            await library.submit(line)
+            #expect(library.searchError != nil, "refused: \(line)")
+        }
+
+        let launches = worker.launches()
+        #expect(launches.filter { $0.contains(" search --query=") }.count == 2, "\(launches)")
+        #expect(launches.contains { $0.contains(" search --query=\(Self.deepSeek) --kind=chat") })
+        #expect(launches.filter { $0.hasSuffix(" parse") }.count == 1 + 2 * lines.count)
+        #expect(!launches.contains { $0.contains(secret) || $0.contains("token") }, "\(launches)")
+    }
+
     // MARK: Installs
 
     @Test func installQueueRunsOneAtATime() async throws {

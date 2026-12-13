@@ -218,6 +218,30 @@ struct HubClientTests {
         #expect(again == pasted)
     }
 
+    /// A search query is argv (and goes to Hugging Face): one that may hold a token is refused before any launch.
+    @Test func searchRefusesTokenTextBeforeLaunch() async throws {
+        let worker = try TestSupport.makeRecordingWorker()
+        var configuration = try TestSupport.hubConfiguration()
+        configuration.workerDirectory = worker.directory
+        let client = HubClient(configuration: configuration)
+        let token = "hf_" + String(repeating: "x", count: 34)
+        for query in [
+            token, "hf download a/b --token \(token)", "qwen --token=abc", "qwen --token", "HF_TOKEN=abc qwen",
+            "hugging_face_hub_token=abc",
+        ] {
+            #expect(HubClient.mayHoldToken(query), "\(query)")
+            await #expect(throws: HubError.self) {
+                try await client.search(query: query, kind: "any", sort: "downloads", limit: 30)
+            }
+        }
+        #expect(worker.launches().isEmpty, "nothing was launched")
+        for query in ["qwen", "token classification", "hf_tiny", "hf-internal-testing/tiny-random", "--tokenizer", "hf_" + String(repeating: "x", count: 29)] {
+            #expect(!HubClient.mayHoldToken(query), "\(query)")
+        }
+        _ = try await client.search(query: "qwen", kind: "any", sort: "downloads", limit: 30)
+        #expect(worker.launches().count == 1 && worker.launches()[0].contains(" search --query=qwen "))
+    }
+
     @Test func tokenReachesOnlyTheHelperEnv() async throws {
         let withToken = try await client(token: "hf_test").whoami()
         #expect(withToken.source == "settings" && withToken.user == "fixture-user")

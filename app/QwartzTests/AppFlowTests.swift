@@ -347,6 +347,35 @@ struct AppFlowTests {
         await app.stopWorker()
     }
 
+    /// The image worker reads the Settings token only at launch (spec H): after Save Token or Clear Token while it
+    /// runs, Settings asks for a restart, until the worker's token is the saved one again.
+    @Test func aTokenChangeAsksForAWorkerRestart() async throws {
+        let output = try TestSupport.temporaryDirectory()
+        let settings = try TestSupport.hubSettings(
+            models: try TestSupport.temporaryDirectory(),
+            extra: ["QWARTZ_ENGINE": "fake", "QWARTZ_LOG_FILE": output.appending(path: "worker.log").path])
+        let app = AppModel(settings: settings)
+        try await app.library.saveToken("hf_first")
+        #expect(!app.workerTokenOutdated, "no worker runs yet")
+
+        await app.startWorker()
+        #expect(app.workerState.isRunning && app.client?.configuration.token == "hf_first")
+        #expect(!app.workerTokenOutdated)
+        try await app.library.saveToken("hf_second")
+        #expect(app.workerTokenOutdated)
+        try await app.library.saveToken("hf_first")
+        #expect(!app.workerTokenOutdated, "the worker's own token again")
+        try await app.library.saveToken(nil)
+        #expect(app.workerTokenOutdated, "a cleared token too")
+
+        await app.restartWorker()
+        #expect(app.workerState.isRunning && app.client?.configuration.token == nil)
+        #expect(!app.workerTokenOutdated)
+        try await app.library.saveToken("hf_third")
+        await app.stopWorker()
+        #expect(!app.workerTokenOutdated, "a stopped worker starts with the saved token")
+    }
+
     @Test func aMissingWorkerFolderIsExplained() async throws {
         let defaults = try TestSupport.defaults()
         let settings = AppSettings(defaults: defaults, environment: ["QWARTZ_WORKER_DIR": "/nonexistent/worker", "QWARTZ_NO_AUTOSTART": "1"])

@@ -153,10 +153,15 @@ actor HubClient {
 
     /// Searches Hugging Face for MLX repos. `kind` is `any`, `chat` or `image`; `sort` is `downloads`, `likes`,
     /// `updated` or `trending`. `workingSetBytes` (the image worker's GPU working set) sets the fit label; without
-    /// it, 0.74 × RAM.
+    /// it, 0.74 × RAM. A query that may hold a token is refused before launch: it would show in `ps` and go to
+    /// Hugging Face as search text (spec H). Callers send such text to `parse`, over stdin.
     func search(
         query: String, kind: String, sort: String, limit: Int, workingSetBytes: Int64? = nil
     ) async throws -> [HubResult] {
+        guard !Self.mayHoldToken(query) else {
+            throw HubError.launchFailed(
+                "The search text looks like it holds a Hugging Face token, so Qwartz didn't send it. Remove the token and search again.")
+        }
         let run = try start(
             ["search", "--query=\(query)", "--kind=\(kind)", "--sort=\(sort)", "--limit=\(limit)"]
                 + Self.memoryArguments(workingSetBytes: workingSetBytes))
@@ -214,6 +219,15 @@ actor HubClient {
     }
 
     // MARK: Helpers
+
+    /// Whether `text` may hold a Hugging Face token: a token-shaped word (`hf_` and 30 or more letters and digits,
+    /// as the helper's parse reads it), a `--token` option, or an assignment to a variable huggingface_hub reads a
+    /// token from (PROTOCOL, parse). Such text goes only to the helper's stdin, never to argv.
+    static func mayHoldToken(_ text: String) -> Bool {
+        if text.range(of: #"hf_[A-Za-z0-9]{30,}"#, options: .regularExpression) != nil { return true }
+        let flagOrVariable = #"(^|\s)(--token(=|\s|$)|(HF_TOKEN|HUGGING_FACE_HUB_TOKEN|HUGGING_FACE_API)=)"#
+        return text.range(of: flagOrVariable, options: [.regularExpression, .caseInsensitive]) != nil
+    }
 
     /// Runs a command and waits for the run to end; `pick` chooses the answer among its events. Cancelling the
     /// calling task stops the helper.

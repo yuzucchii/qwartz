@@ -65,6 +65,9 @@ final class AppModel {
     private(set) var logTail: [String] = []
     /// Why the worker couldn't start (missing folder, launch failure, no answer). Cleared on the next try.
     var launchProblem: String?
+    /// The Settings token changed after the image worker started. The worker reads it only at launch, so its
+    /// built-in downloads use the old one (or none) until it restarts (spec H).
+    private(set) var workerTokenOutdated = false
 
     private(set) var client: WorkerClient?
     @ObservationIgnored private var notificationsTask: Task<Void, Never>?
@@ -87,6 +90,7 @@ final class AppModel {
         self.library.onDownloadBuiltinImage = { [weak self] key in
             Task { await self?.downloadBuiltinImage(key) }
         }
+        self.library.onTokenChange = { [weak self] in self?.tokenChanged() }
         self.library.workingSetBytes = { [weak self] in
             self?.ready?.gpuWorkingSetGb.map { Int64($0 * 1e9) }
         }
@@ -144,6 +148,11 @@ final class AppModel {
     func restartWorker() async {
         await stopWorker()
         await startWorker()
+    }
+
+    /// Settings saved or cleared the token: a worker started with another one needs a restart to use it.
+    private func tokenChanged() {
+        workerTokenOutdated = client.map { $0.configuration.token != settings.tokenStore.read() } ?? false
     }
 
     /// Starts the worker if it's stopped. A crashed worker waits for the user to restart it.
@@ -285,6 +294,7 @@ final class AppModel {
     private func attach(_ client: WorkerClient) {
         detach()
         self.client = client
+        tokenChanged()
         notificationsTask = Task { [weak self] in
             for await note in client.notifications {
                 self?.handle(note, from: client)
@@ -296,6 +306,7 @@ final class AppModel {
         notificationsTask?.cancel()
         notificationsTask = nil
         client = nil
+        workerTokenOutdated = false
         ready = nil
         loaded = nil
         workerStats = nil

@@ -82,6 +82,11 @@ struct SettingsView: View {
                 if let tokenProblem {
                     Text(tokenProblem).font(.caption).foregroundStyle(.red)
                 }
+                if app.workerTokenOutdated {
+                    Text("The image worker still has the token it started with. Restart it so its downloads use this change.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("Restart Worker to Apply") { Task { await app.restartWorker() } }
+                }
                 Text("A token here overrides your `hf auth login`. It is stored in a private file until Qwartz is signed (Keychain then).")
                     .font(.caption).foregroundStyle(.secondary)
             }

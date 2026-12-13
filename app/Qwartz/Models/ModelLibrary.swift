@@ -137,6 +137,8 @@ final class ModelLibrary {
     @ObservationIgnored var onChange: (() -> Void)?
     /// Asks the app to queue the image worker's `download` of a built-in image model (by key).
     @ObservationIgnored var onDownloadBuiltinImage: ((String) -> Void)?
+    /// Called after the Settings token is saved or cleared: a running image worker keeps the token it started with.
+    @ObservationIgnored var onTokenChange: (() -> Void)?
     /// The image worker's GPU working set in bytes, when it is known, for the fit label.
     @ObservationIgnored var workingSetBytes: () -> Int64? = { nil }
 
@@ -168,12 +170,18 @@ final class ModelLibrary {
     // MARK: Search and selection
 
     /// Searches Hugging Face for `query`, with the kind and sort chosen. A newer search wins over an older one.
+    /// A link, an `hf download` line or text that may hold a token is never searched for: it goes to `submit`, which
+    /// gives it to the helper over stdin (spec H), as when a new kind or sort runs the search again.
     func search() async {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isSearchText(text) else {
+            await submit(text)
+            return
+        }
         searchGeneration += 1
         let generation = searchGeneration
         searching = true
         searchError = nil
-        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let found = try await hub().search(
                 query: text, kind: kind.argument, sort: sort.rawValue, limit: Self.searchLimit,
@@ -212,7 +220,9 @@ final class ModelLibrary {
     }
 
     /// The search field's Return: a repo id, a Hugging Face link or an `hf download` line selects that repo (the
-    /// helper parses it, so a token pasted with it never reaches argv); anything else is a search.
+    /// helper parses it, so a token pasted with it never reaches argv); anything else is a search. The pasted text
+    /// then leaves the field, which a new kind or sort searches again: it shows the repo instead, and after a
+    /// refusal it is cleared if it may hold a token (else kept, to be corrected).
     func submit(_ text: String) async {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         searchError = nil
@@ -223,22 +233,37 @@ final class ModelLibrary {
         }
         do {
             let pasted = try await hub().parse(text)
+            query = pasted.repo
             await select(repo: pasted.repo, revision: pasted.revision, include: pasted.include, exclude: pasted.exclude)
             if selectedRepo == pasted.repo { ignoredWords = pasted.ignored }
         } catch {
+            if HubClient.mayHoldToken(text) { query = "" }
             searchError = error.localizedDescription
         }
     }
 
-    /// Whether `text` reads as something to parse rather than words to search for.
+    /// Whether `text` reads as something to parse rather than words to search for. Text that may hold a token
+    /// always does, so it goes to the helper's stdin whatever its shape.
     nonisolated static func looksPasted(_ text: String) -> Bool {
+        if HubClient.mayHoldToken(text) { return true }
         let lower = text.lowercased()
         let links = ["http://", "https://", "hf.co/", "huggingface.co/", "www.huggingface.co/"]
         if links.contains(where: { lower.hasPrefix($0) }) { return true }
         if lower.range(of: #"(^|\s)(hf|huggingface-cli)\s+download(\s|$)"#, options: .regularExpression) != nil {
             return true
         }
-        return text.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil
+        return isRepoID(text)
+    }
+
+    /// `org/name`, alone.
+    nonisolated static func isRepoID(_ text: String) -> Bool {
+        text.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil
+    }
+
+    /// Whether `search()` may send `text` to Hugging Face as search words: anything but a link, an `hf download`
+    /// line or text that may hold a token. A repo id is searched for as it is (the field shows one after a paste).
+    nonisolated static func isSearchText(_ text: String) -> Bool {
+        !looksPasted(text) || (isRepoID(text) && !HubClient.mayHoldToken(text))
     }
 
     // MARK: Inventory
@@ -503,6 +528,7 @@ final class ModelLibrary {
     /// Saves the Settings token (nil or blank removes it), then checks the account again.
     func saveToken(_ token: String?) async throws {
         try settings.tokenStore.write(token)
+        onTokenChange?()
         await refreshWhoami()
     }
 
