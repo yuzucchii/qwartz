@@ -7,6 +7,7 @@ Repo metadata comes from recorded `/api/models/<repo>?blobs=true` answers in `fi
 from __future__ import annotations
 
 import ast
+import contextlib
 import json
 import os
 import subprocess
@@ -424,6 +425,27 @@ def test_incomplete_markers_make_a_folder_incomplete(tmp_path):
     assert inspect_folder(image).complete is False
 
 
+@contextlib.contextmanager
+def flock_held_by_another_process(path: Path, mode: str):
+    """`path` flock'ed ("LOCK_EX" or "LOCK_SH") by a child process until the block ends."""
+    holder = subprocess.Popen(
+        [sys.executable, "-c",
+         "import fcntl, os, sys\n"
+         "fd = os.open(sys.argv[1], os.O_RDWR)\n"
+         "fcntl.flock(fd, getattr(fcntl, sys.argv[2]))\n"
+         "print('locked', flush=True)\n"
+         "sys.stdin.read()\n",
+         str(path), mode],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    try:
+        assert holder.stdout.readline().strip() == "locked"
+        yield
+    finally:
+        holder.stdin.close()
+        holder.wait(5)
+
+
 def test_old_empty_marker_is_ignored_only_while_no_lock_is_held(tmp_path):
     folder = make_chat_folder(tmp_path)
     add_marker(folder, age=2 * 3600)
@@ -433,28 +455,26 @@ def test_old_empty_marker_is_ignored_only_while_no_lock_is_held(tmp_path):
     assert not lock.exists()  # the probe never creates a .lock
     lock.write_bytes(b"")
     assert inspect_folder(folder).complete is True  # a lock nobody holds
-    holder = subprocess.Popen(
-        [sys.executable, "-c",
-         "import fcntl, os, sys\n"
-         "fd = os.open(sys.argv[1], os.O_RDWR)\n"
-         "fcntl.flock(fd, fcntl.LOCK_EX)\n"
-         "print('locked', flush=True)\n"
-         "sys.stdin.read()\n",
-         str(lock)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-    )  # fmt: skip
-    try:
-        assert holder.stdout.readline().strip() == "locked"
+    with flock_held_by_another_process(lock, "LOCK_EX"):  # huggingface_hub's filelock (_native/_unix.py:72)
         info = inspect_folder(folder)
         assert info.complete is False
         assert info.problem == "Incomplete: 1 file still downloading or interrupted."
-    finally:
-        holder.stdin.close()
-        holder.wait(5)
     assert inspect_folder(folder).complete is True
     # Only an empty marker can be a leftover; an old one with bytes in it still counts.
     add_marker(folder, "z.safetensors.abc.incomplete", data=b"half", age=2 * 3600)
     assert inspect_folder(folder).complete is False
+
+
+def test_another_scanners_probe_is_not_a_live_download(tmp_path):
+    # Another scan probing the same .lock at the same moment (a shared flock) mustn't make a stale marker count.
+    folder = make_chat_folder(tmp_path)
+    add_marker(folder, age=2 * 3600)
+    lock = folder / ".cache" / "huggingface" / "download" / "x.safetensors.lock"
+    lock.write_bytes(b"")
+    with flock_held_by_another_process(lock, "LOCK_SH"):
+        info = inspect_folder(folder)
+        assert (info.complete, info.problem) == (True, None)
+        assert catalog.lock_held(lock) is False
 
 
 def test_chat_folder_without_model_safetensors_cannot_load(tmp_path):

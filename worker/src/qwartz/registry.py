@@ -19,12 +19,14 @@ from pathlib import Path
 from typing import Callable
 
 from qwartz.catalog import (
+    COMPONENT_DIRS,
     FolderInfo,
     NotIdentified,
     download_commit,
     identify_by_name,
     inspect_folder,
     normalized_name,
+    unsupported_type_reason,
 )
 from qwartz.protocol import EditParams, ErrorCode, GenerateParams, ProtocolError
 
@@ -317,7 +319,8 @@ def scan_custom(models_dir: Path | None) -> tuple[list[ModelSpec], list[Unusable
 
 def _custom_spec(entry: Path) -> ModelSpec | None:
     """The folder's spec, or None for a chat folder (the chat worker's). Raises _NotUsable with the reason. An
-    unfinished download is reported as one before anything else (PROTOCOL, models, Completeness)."""
+    unfinished download is reported as one before anything else (PROTOCOL, models, Completeness). A language
+    model mlx-lm can't run, without any of mflux's component folders, gets catalog's reason, not an image base."""
     folder = entry.resolve()
     if not os.access(folder, os.R_OK | os.X_OK):
         raise _NotUsable("Qwartz can't read this folder (check its permissions).")
@@ -326,6 +329,9 @@ def _custom_spec(entry: Path) -> ModelSpec | None:
         return None
     if info.problem is not None:
         raise _NotUsable(info.problem)
+    layout = any(os.path.isdir(folder / c) for c in COMPONENT_DIRS)
+    if info.kind == "unknown" and info.model_type is not None and not layout:
+        raise _NotUsable(unsupported_type_reason(info.model_type))
     base_key, label = _identify(folder, entry.name, info.record)
     base = MODELS[base_key]
     components = COMPONENTS[base.family]

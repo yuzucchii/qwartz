@@ -62,6 +62,10 @@ def no_weights_reason() -> str:
     return f"No model*.safetensors weights; {mlx_lm_label()} can't load this layout."
 
 
+def unsupported_type_reason(model_type: str) -> str:
+    return f"{mlx_lm_label()} doesn't support model type '{model_type}'."
+
+
 # Repos ----------------------------------------------------------------------------------------------------
 
 
@@ -188,7 +192,7 @@ def classify_repo(meta: RepoMeta) -> Classification:
         return _classify_chat(meta, config, model_type, names, builtin)
     # 4. A model type mlx-lm doesn't implement.
     if model_type is not None and not supported:
-        return unsupported(f"{mlx_lm_label()} doesn't support model type '{model_type}'.")
+        return unsupported(unsupported_type_reason(model_type))
     # 5. PyTorch weights only.
     if names is not None and _pytorch_only(names):
         return unsupported(REASON_PYTORCH)
@@ -512,10 +516,12 @@ def download_commit(folder: Path, path: str = "config.json") -> str | None:
 
 
 def lock_held(path: Path) -> bool:
-    """Whether some process holds a `flock` on `path` (huggingface_hub holds a file's `.lock` for its whole
-    download, file_download.py:1503). Tested with a non-blocking exclusive `flock` on a read-only descriptor,
-    released at once. A missing file is free, and is never created. A file that can't be opened counts as held:
-    that can't show a download has stopped."""
+    """Whether some process holds an exclusive `flock` on `path` (huggingface_hub holds a file's `.lock` for its
+    whole download, file_download.py:1503, and its filelock takes LOCK_EX, filelock/_native/_unix.py:72). Tested
+    with a non-blocking shared `flock` on a read-only descriptor, released at once: a shared probe only fails
+    against an exclusive lock, so two scans probing the same file at once don't read each other as a download.
+    A missing file is free, and is never created. A file that can't be opened counts as held: that can't show a
+    download has stopped."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
     except FileNotFoundError:
@@ -523,7 +529,7 @@ def lock_held(path: Path) -> bool:
     except OSError:
         return True
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except BlockingIOError:
         return True
     except OSError:

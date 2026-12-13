@@ -300,3 +300,22 @@ def test_an_install_record_without_a_known_base_says_why(tmp_path):
     unknown = tmp_path / "unknown"
     make_model_folder(unknown, "thing", files={INSTALL_RECORD: json.dumps({**record, "base": "flux2-klein"})})
     assert problem_for(unknown, "thing") == "Based on flux2-klein, which Qwartz doesn't support yet."
+
+
+def test_a_language_model_mlx_lm_cannot_run_says_so(models_dir):
+    # A config.json model_type mlx-lm doesn't implement, no mflux layout: catalog's reason, not an image base.
+    nonesuch = models_dir / "nonesuch-7b"
+    nonesuch.mkdir()
+    (nonesuch / "config.json").write_text(json.dumps({"model_type": "nonesuch"}))
+    (nonesuch / "model.safetensors").write_bytes(b"w")
+    problem = problem_for(models_dir, "nonesuch-7b")
+    assert problem.startswith("mlx-lm ")
+    assert problem.endswith(" doesn't support model type 'nonesuch'.")
+    # Even with an image model's name: a folder with no component folder can't be one.
+    (models_dir / "nonesuch-7b").rename(models_dir / "qwen-image-2.1-nonesuch")
+    assert problem_for(models_dir, "qwen-image-2.1-nonesuch") == problem
+    # Some of mflux's layout makes it an image folder still: the image reasons apply.
+    partial = make_model_folder(models_dir, "qwen-image-2.1-novae", components=("transformer", "text_encoder"))
+    (partial / "config.json").write_text(json.dumps({"model_type": "nonesuch"}))
+    specs, problems = scan_custom(models_dir)
+    assert "Missing weights in: vae" in {p.name: p.problem for p in problems}["qwen-image-2.1-novae"]
