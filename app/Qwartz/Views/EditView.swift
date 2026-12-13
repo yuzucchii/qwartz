@@ -119,7 +119,9 @@ struct EditView: View {
 
     private func enqueue(_ model: ModelInfo) {
         do {
-            let jobs = try app.edit.makeJobs(model: model, lowRam: app.settings.lowRam, outputFolder: app.settings.outputFolder)
+            let jobs = try app.edit.makeJobs(
+                model: model, lowRam: app.settings.lowRam, outputFolder: app.settings.outputFolder,
+                taken: app.queue.outputPaths)
             app.queue.enqueue(jobs)
             showingResult = true
         } catch {

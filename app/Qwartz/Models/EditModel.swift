@@ -204,7 +204,9 @@ final class EditModel {
     }
 
     /// One job per seed, like Generate. With a painted mask, each job gets `<output stem>.mask.png`.
-    func makeJobs(model: ModelInfo, lowRam: Bool, outputFolder: URL, now: Date = .now) throws -> [JobQueue.Job] {
+    func makeJobs(
+        model: ModelInfo, lowRam: Bool, outputFolder: URL, now: Date = .now, taken: Set<String> = []
+    ) throws -> [JobQueue.Job] {
         guard problem(for: model) == nil, let first = references.first else { return [] }
         var size: (width: Int, height: Int)?
         var mask: CGImage?
@@ -218,7 +220,7 @@ final class EditModel {
         let autoMaskText = autoMask.trimmingCharacters(in: .whitespacesAndNewlines)
         let negative = negativePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let count = min(max(batchCount, 1), GenerateModel.maxBatch)
-        var reserved: Set<String> = []
+        var reserved = taken
         var jobs: [JobQueue.Job] = []
         for index in 0..<count {
             let seed = seedMode == .fixed ? (fixedSeed + index) % (Int(UInt32.max) + 1) : Int.random(in: 0...Int(UInt32.max))

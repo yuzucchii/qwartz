@@ -73,7 +73,8 @@ struct GenerateView: View {
     }
 
     private func enqueue(_ model: ModelInfo) {
-        let jobs = app.generate.makeJobs(model: model, lowRam: app.settings.lowRam, outputFolder: app.settings.outputFolder)
+        let jobs = app.generate.makeJobs(
+            model: model, lowRam: app.settings.lowRam, outputFolder: app.settings.outputFolder, taken: app.queue.outputPaths)
         app.queue.enqueue(jobs)
     }
 

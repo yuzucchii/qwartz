@@ -194,6 +194,28 @@ struct AppFlowTests {
         await app.stopWorker()
     }
 
+    @Test func aDuplicateQueuedInTheSameSecondGetsItsOwnName() async throws {
+        let (app, _) = try makeApp()
+        await app.startWorker()
+        let model = try #require(app.model("z-image-turbo"))
+        app.generate.prompt = "a lighthouse"
+        app.generate.seedMode = .fixed
+        app.generate.fixedSeed = 7
+        app.generate.stepsOverride = 200
+        let now = Date.now
+        let first = app.generate.makeJobs(model: model, lowRam: true, outputFolder: app.settings.outputFolder, now: now)
+        app.queue.enqueue(first)
+        #expect(await TestSupport.eventually { if case .step = app.queue.running?.phase { true } else { false } })
+        // Generate pressed again within the same second (Reuse Settings fixes the seed): the running job hasn't
+        // written its file yet, so only the queue knows the name is taken.
+        let second = app.generate.makeJobs(
+            model: model, lowRam: true, outputFolder: app.settings.outputFolder, now: now, taken: app.queue.outputPaths)
+        #expect(second.first?.outputPath != first.first?.outputPath)
+        app.queue.cancelAll()
+        #expect(await TestSupport.eventually { !app.queue.isWorking })
+        await app.stopWorker()
+    }
+
     @Test func useAsReferenceSwitchesToEdit() throws {
         let (app, output) = try makeApp()
         let older = output.appending(path: "older.png")

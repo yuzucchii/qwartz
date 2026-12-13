@@ -88,11 +88,13 @@ final class GenerateModel {
     }
 
     /// One job per seed. A fixed seed counts up across the batch; random seeds are drawn per job.
-    func makeJobs(model: ModelInfo, lowRam: Bool, outputFolder: URL, now: Date = .now) -> [JobQueue.Job] {
+    func makeJobs(
+        model: ModelInfo, lowRam: Bool, outputFolder: URL, now: Date = .now, taken: Set<String> = []
+    ) -> [JobQueue.Job] {
         guard problem(for: model) == nil else { return [] }
         let (width, height) = size(for: model)
         let count = min(max(batchCount, 1), Self.maxBatch)
-        var reserved: Set<String> = []
+        var reserved = taken
         return (0..<count).map { index in
             let seed = seedMode == .fixed ? (fixedSeed + index) % (Int(UInt32.max) + 1) : Int.random(in: 0...Int(UInt32.max))
             let output = OutputNaming.nextURL(in: outputFolder, seed: seed, date: now, reserved: &reserved)

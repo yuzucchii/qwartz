@@ -107,6 +107,9 @@ final class JobQueue {
 
     var isWorking: Bool { running != nil || !pending.isEmpty }
 
+    /// Output paths of queued and running jobs: their files don't exist yet, so new jobs must not reuse them.
+    var outputPaths: Set<String> { Set(pending.map(\.outputPath) + [running?.job.outputPath].compactMap { $0 }) }
+
     var selectedResult: Result? {
         results.first { $0.id == selectedResultID } ?? results.first
     }
