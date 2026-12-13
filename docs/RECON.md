@@ -13,7 +13,7 @@ Anything marked **verify in M2** was read in code but not yet run with real weig
 | GPU working set | `mx.device_info()["max_recommended_working_set_size"]` = **12.7 GB** |
 | macOS | 27.2.1 (26B131), so the macOS 15 deployment target stands |
 | Xcode / Swift | Xcode 27.2 (27B52), Swift 6.4.2 |
-| Tools | `uv` 0.13.8 present, `git` present, Homebrew present. **`xcodegen` is missing** (needed in M3; installing it via Homebrew is system-wide, so it needs approval) |
+| Tools | `uv` 0.13.8, `git`, Homebrew, and `xcodegen` 2.49.1 (installed by the user after recon) |
 | Disk | 94 GB free of 926 GB (90% used) |
 | State at recon time | on battery (28%), 5.7 GB of swap in use, GPU 94% busy from another process |
 
@@ -40,7 +40,9 @@ The brief is Qwen-Image-2.1 only ("other models" are out of scope). The user's m
 Consequences:
 - The "small model registry" in the brief becomes the core abstraction: a family adapter maps protocol requests to the right mflux class.
 - Qwen-Image-2.1 is still the first family to wire end to end (M2), because it has the richest feature set (text-to-image, edit, mask, RGBA).
-- **"dream lite" does not exist in mflux 0.24.0.** No module, alias, README or source text matches `dream.?lite`. The closest "lite" model in the registry is `fibo-lite` (`briaai/Fibo-lite`). See open question Q1.
+- **"dream lite" does not exist in mflux 0.24.0.** No module, alias, README or source text matches `dream.?lite`. The user means **DreamLite** ([ByteVisionLab/DreamLite](https://github.com/ByteVisionLab/DreamLite), ECCV 2026). It's a 0.39B pruned mobile U-Net with a Qwen-VL text encoder, doing text-to-image and instruction editing in one network. Base runs 28 steps with CFG; Mobile runs 4 steps without CFG. Both are 1024². Weights are `carlofkl/DreamLite-base` and `carlofkl/DreamLite-mobile` (branch `main` for the repo's own code, `diffusers` for Diffusers). The weights license is **non-commercial, research only**.
+  - It is **PyTorch**: the repo's own `dreamlite` package (`requirements.txt` pins `transformers==4.57.3`, which conflicts with mflux's `transformers>=5.5`) or `DreamLitePipeline` in diffusers `main` (not yet in a stable release). Its `deploy/` folder is an iPhone app using CoreML (U-Net, VAE) and MLX Swift (text encoder).
+  - Running it in Qwartz would need a **second engine backend** (PyTorch on MPS through diffusers, probably in a separate venv because of the transformers conflict). That is an architecture change, so it needs the user's approval. **Deferred** (user, 2026-12-13): Z-Image and Qwen-Image-2.1 come first.
 
 ## 4. One API shape for every family
 
@@ -212,7 +214,7 @@ Sizes are download sizes, roughly the resident weight size for pre-quantized rep
 
 | Tier | Default model | Other models that should work |
 |---|---|---|
-| **≤ 16 GB** (this Mac) | Qwen-2.1 **Turbo q4** (`mflux-community/qwen-image-2-1-turbo-mflux-q4`, 10.0 GB), low-RAM policy on, max 1024 px, no previews | Z-Image Turbo q4 (5.9 GB), Anima q4 or q8 (3.1 / 4.0 GB), Iris 3B Turbo q4 or q8 (5.0 / 8.0 GB), FLUX.2 Klein 4B q4 (4.6 GB), FLUX.3 Klein q4 (5.3 GB), FLUX.1 schnell q4 (9.6 GB, tight). **Not viable:** Ming q4 (13.5 GB), Qwen-Image 2512 q4 (27.6 GB) |
+| **≤ 16 GB** (this Mac) | **Z-Image Turbo q4** (`mflux-community/z-image-turbo-mflux-q4`, 5.9 GB), low-RAM policy on, max 1024 px, no previews (user's choice, §13) | Qwen-2.1 Turbo q4 (10.0 GB, tight), Anima q4 or q8 (3.1 / 4.0 GB), Iris 3B Turbo q4 or q8 (5.0 / 8.0 GB), FLUX.2 Klein 4B q4 (4.6 GB), FLUX.3 Klein q4 (5.3 GB), FLUX.1 schnell q4 (9.6 GB, tight). **Not viable:** Ming q4 (13.5 GB), Qwen-Image 2512 q4 (27.6 GB) |
 | 24–36 GB | Qwen-2.1 Turbo or base **q8** (17.8 GB) | everything above at q8; Ming q4 or q8 |
 | ≥ 48 GB | bf16 allowed (Qwen-2.1 peak about 46 GB) | originals with quantize-at-load |
 
@@ -244,15 +246,29 @@ These are drafted in [PROTOCOL.md](PROTOCOL.md):
 - `edit.auto_mask` becomes a string or null. Add `use_kv_cache`, `use_step_cache`, `enhance_prompt` and `verify`.
 - Cancel stays in the worker (exception between steps); no restart.
 
-## 13. Open questions
+## 13. Decisions (user, 2026-12-13)
 
-1. **"dream lite":** it isn't in mflux 0.24.0. Which model do you mean? A Hugging Face link would settle it. Possibly `fibo-lite`, or something mflux doesn't support yet.
-2. **Default model on 16 GB:** Qwen-2.1 Turbo q4 (10 GB, tight; whether it fits is measured in M2) or Z-Image Turbo q4 (5.9 GB, comfortable) as the out-of-the-box default? Recommendation: Qwen-2.1 Turbo q4 if M2 shows it fits without heavy swapping, otherwise Z-Image Turbo q4.
-3. **xcodegen:** may I install it with `brew install xcodegen` (system-wide) before M3?
-4. **Qwen-2.1 single class:** OK to use `QwenImage21Edit` for both Generate and Edit (one resident model, RGBA available), with Generate's init image mapped to edit `strength`? The alternative is loading `QwenImage21` for classic img2img, which costs a full model swap on 16 GB.
-5. **viggle_turbo LoRA:** mflux doesn't ship or name it. Do you have the file (or the repo ID)? Without it, the "Base + viggle_turbo" variant should stay hidden.
-6. **Family order after Qwen-2.1:** proposed Z-Image, then FLUX.2/FLUX.3 Klein, then Anima, then Iris, then FLUX.1. Ming waits for a 24 GB+ Mac (its q4 is 13.5 GB).
-7. **Git:** the brief asks for a commit per milestone, and the folder isn't a repo yet. I'll `git init` and commit at the end of each milestone on `main`, local only, unless you say otherwise.
+1. **DreamLite:** it's [ByteVisionLab/DreamLite](https://github.com/ByteVisionLab/DreamLite), not an mflux model (§3). Deferred.
+2. **Priority:** get **Z-Image and Qwen-Image-2.1** working first, **quantized to fit 16 GB**. That means the pre-quantized q4 checkpoints in §10: `mflux-community/z-image-turbo-mflux-q4` (5.9 GB) and `mflux-community/qwen-image-2-1-turbo-mflux-q4` (10.0 GB), plus the Qwen base q4 (10.6 GB) when the user picks the 40-step model. Quantizing ourselves would first download the 32–33 GB originals.
+3. **Default model on 16 GB: Z-Image Turbo q4.**
+4. **Qwen-2.1 runs through `QwenImage21Edit` for every screen.** Generate's init image maps to an edit with `strength = 1 − image_strength` (the two parameters run in opposite directions; see below).
+5. **viggle_turbo: hidden.** The user has no LoRA for it.
+6. **Family order after the two priorities:** FLUX.2/FLUX.3 Klein, then Anima, then Iris, then FLUX.1. Ming waits for a 24 GB+ Mac.
+7. **Git:** one commit per milestone on `main`, local only.
+8. **XcodeGen:** installed by the user (2.49.1).
+
+### Two "strength" parameters, opposite directions
+
+- mflux img2img (`image_strength`, as in `ZImage.generate_image` and `QwenImage21.generate_image`): `Config.init_time_step = max(1, int(steps × strength))`, so **higher keeps more of the init image** ("0.0 means no influence"; CLI default 0.4).
+- Qwen-2.1 edit (`strength`): "skips the first `1 − strength` of the schedule", so **1.0 starts from pure noise** and lower keeps more of the source.
+
+The protocol keeps both names with their mflux meanings (`generate.image_strength`, `edit.strength`), and `PROTOCOL.md` documents the direction of each. The UI should label them accordingly ("Image influence" versus "Amount of change").
+
+### More facts found while building
+
+- `Config` silently rounds width and height **down** to multiples of 16 (`16 * (width // 16)`). The worker rejects non-multiples so the output is the size the app asked for.
+- `ZImage.generate_image` defaults to `num_inference_steps=4`, but the registry default for Z-Image Turbo is 9. The worker always passes steps explicitly.
+- `GeneratedImage.save(path, overwrite=False)` may change the file name when the path exists (`ImageUtil.resolve_output_path`). The worker saves with `overwrite=True`, because the app picks the paths.
 
 ## Appendix A: reproducing the API facts
 

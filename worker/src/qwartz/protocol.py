@@ -1,0 +1,366 @@
+"""JSON Lines protocol between the Qwartz app and this worker.
+
+docs/PROTOCOL.md is the specification; keep this module in step with it. Everything a request can get
+wrong becomes a ProtocolError, which the server turns into an `error` event.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+
+PROTOCOL_VERSION = 1
+
+# Answered on the reader thread, even while a job runs.
+IMMEDIATE_COMMANDS = frozenset({"hello", "models", "stats", "cancel"})
+# Run one at a time on the main thread; a second one while the first runs gets `busy`.
+WORK_COMMANDS = frozenset({"download", "load", "unload", "generate", "edit"})
+COMMANDS = IMMEDIATE_COMMANDS | WORK_COMMANDS | {"shutdown"}
+
+QUANTIZE_CHOICES = (3, 4, 5, 6, 8)  # mflux.cli.defaults.defaults.QUANTIZE_CHOICES
+COMPUTE_PRECISIONS = ("float16", "bfloat16")
+IMAGE_SUFFIXES = frozenset({".png", ".webp", ".tif", ".tiff", ".jpg", ".jpeg"})
+SEED_MAX = 2**32 - 1
+MAX_SIDE = 4096
+
+
+class ErrorCode(StrEnum):
+    BAD_REQUEST = "bad_request"
+    UNKNOWN_COMMAND = "unknown_command"
+    BUSY = "busy"
+    NOT_LOADED = "not_loaded"
+    MODEL_MISSING = "model_missing"
+    DOWNLOAD_FAILED = "download_failed"
+    DISK_FULL = "disk_full"
+    OOM = "oom"
+    INTERNAL = "internal"
+
+
+class ProtocolError(Exception):
+    def __init__(self, code: ErrorCode, message: str, request_id: str | None = None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.request_id = request_id
+
+
+@dataclass(frozen=True)
+class Request:
+    id: str
+    cmd: str
+    args: dict[str, Any]  # every field except v, id and cmd
+
+
+def decode_request(line: str | bytes) -> Request:
+    if isinstance(line, bytes):
+        try:
+            line = line.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ProtocolError(ErrorCode.BAD_REQUEST, "Request is not valid UTF-8.") from None
+    try:
+        obj = json.loads(line)
+    except json.JSONDecodeError as e:
+        raise ProtocolError(ErrorCode.BAD_REQUEST, f"Request is not valid JSON: {e.msg}.") from None
+    if not isinstance(obj, dict):
+        raise ProtocolError(ErrorCode.BAD_REQUEST, "Request must be a JSON object.")
+    raw_id = obj.get("id")
+    request_id = raw_id if isinstance(raw_id, str) and raw_id else None
+    version = obj.get("v")
+    if isinstance(version, bool) or version != PROTOCOL_VERSION:
+        raise ProtocolError(
+            ErrorCode.BAD_REQUEST,
+            f"Unsupported protocol version {version!r}; this worker speaks v{PROTOCOL_VERSION}.",
+            request_id,
+        )
+    if request_id is None:
+        raise ProtocolError(ErrorCode.BAD_REQUEST, 'Request needs a non-empty string "id".')
+    cmd = obj.get("cmd")
+    if not isinstance(cmd, str):
+        raise ProtocolError(ErrorCode.BAD_REQUEST, 'Request needs a string "cmd".', request_id)
+    if cmd not in COMMANDS:
+        raise ProtocolError(ErrorCode.UNKNOWN_COMMAND, f"Unknown command {cmd!r}.", request_id)
+    args = {k: v for k, v in obj.items() if k not in ("v", "id", "cmd")}
+    return Request(id=request_id, cmd=cmd, args=args)
+
+
+def encode_event(event: str, request_id: str | None, **fields: Any) -> bytes:
+    """One protocol line. json.dumps escapes newlines inside strings, so a message is always one line."""
+    message = {"v": PROTOCOL_VERSION, "id": request_id, "event": event, **fields}
+    text = json.dumps(message, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return (text + "\n").encode("utf-8")
+
+
+def error_event(code: ErrorCode, message: str, request_id: str | None) -> bytes:
+    return encode_event("error", request_id, code=str(code), message=message)
+
+
+# Typed parameters --------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class LoraSpec:
+    path: str
+    scale: float
+
+
+@dataclass(frozen=True)
+class CancelParams:
+    target: str
+
+
+@dataclass(frozen=True)
+class DownloadParams:
+    model: str
+    checkpoint: str | None
+
+
+@dataclass(frozen=True)
+class LoadParams:
+    model: str
+    checkpoint: str | None
+    quantize: int | None
+    low_ram: bool
+    compute_precision: str | None
+    small_text_encoder: bool
+    loras: tuple[LoraSpec, ...]
+
+
+@dataclass(frozen=True)
+class GenerateParams:
+    prompt: str
+    negative_prompt: str | None
+    seed: int
+    steps: int | None
+    guidance: float | None
+    width: int
+    height: int
+    init_image: str | None
+    image_strength: float | None  # influence of init_image: 0 = none, 1 = most (mflux img2img semantics)
+    scheduler: str | None
+    output_path: str
+    preview_every: int
+
+
+@dataclass(frozen=True)
+class EditParams:
+    prompt: str
+    negative_prompt: str | None
+    seed: int
+    steps: int | None
+    guidance: float | None
+    references: tuple[str, ...]
+    mask_path: str | None
+    auto_mask: str | None  # a text description of the region to repaint, not a bool
+    strength: float  # amount of change to the first reference: 1 = start from pure noise (Qwen edit semantics)
+    output_resolution: int
+    width: int | None
+    height: int | None
+    use_kv_cache: bool
+    use_step_cache: bool
+    enhance_prompt: bool
+    verify: bool
+    verify_retries: int
+    output_path: str
+    preview_every: int
+
+
+def parse_params(request: Request) -> object | None:
+    """Syntactic checks only. Rules that depend on the loaded model live in registry.check_*."""
+    f = _Fields(request)
+    cmd = request.cmd
+    if cmd == "cancel":
+        return CancelParams(target=f.string("target", required=True, non_empty=True))
+    if cmd == "download":
+        return DownloadParams(model=f.string("model", required=True), checkpoint=f.checkpoint("checkpoint"))
+    if cmd == "load":
+        quantize = f.integer("quantize")
+        if quantize is not None and quantize not in QUANTIZE_CHOICES:
+            f.fail("quantize", f"must be one of {list(QUANTIZE_CHOICES)} or null")
+        precision = f.string("compute_precision")
+        if precision is not None and precision not in COMPUTE_PRECISIONS:
+            f.fail("compute_precision", f"must be one of {list(COMPUTE_PRECISIONS)} or null")
+        return LoadParams(
+            model=f.string("model", required=True),
+            checkpoint=f.checkpoint("checkpoint"),
+            quantize=quantize,
+            low_ram=f.boolean("low_ram", default=False),
+            compute_precision=precision,
+            small_text_encoder=f.boolean("small_text_encoder", default=False),
+            loras=f.loras("loras"),
+        )
+    if cmd == "generate":
+        init_image = f.path("init_image", must_exist=True)
+        return GenerateParams(
+            prompt=f.string("prompt", required=True, non_empty=True),
+            negative_prompt=f.string("negative_prompt") or None,
+            seed=f.integer("seed", required=True, minimum=0, maximum=SEED_MAX),
+            steps=f.integer("steps", minimum=1),
+            guidance=f.number("guidance", minimum=0.0),
+            width=f.integer("width", default=1024, minimum=1, maximum=MAX_SIDE),
+            height=f.integer("height", default=1024, minimum=1, maximum=MAX_SIDE),
+            init_image=init_image,
+            image_strength=f.number("image_strength", minimum=0.0, maximum=1.0),
+            scheduler=f.string("scheduler"),
+            output_path=f.output_path("output_path"),
+            preview_every=f.integer("preview_every", default=0, minimum=0),
+        )
+    if cmd == "edit":
+        references = f.path_list("references", must_exist=True)
+        if not references:
+            f.fail("references", "needs at least one image")
+        return EditParams(
+            prompt=f.string("prompt", required=True, non_empty=True),
+            negative_prompt=f.string("negative_prompt") or None,
+            seed=f.integer("seed", required=True, minimum=0, maximum=SEED_MAX),
+            steps=f.integer("steps", minimum=1),
+            guidance=f.number("guidance", minimum=0.0),
+            references=references,
+            mask_path=f.path("mask_path", must_exist=True),
+            auto_mask=f.string("auto_mask", non_empty=True),
+            strength=f.number("strength", default=1.0, minimum=0.0, maximum=1.0),
+            output_resolution=f.integer("output_resolution", default=1024, minimum=1, maximum=MAX_SIDE),
+            width=f.integer("width", minimum=1, maximum=MAX_SIDE),
+            height=f.integer("height", minimum=1, maximum=MAX_SIDE),
+            use_kv_cache=f.boolean("use_kv_cache", default=True),
+            use_step_cache=f.boolean("use_step_cache", default=False),
+            enhance_prompt=f.boolean("enhance_prompt", default=False),
+            verify=f.boolean("verify", default=False),
+            verify_retries=f.integer("verify_retries", default=0, minimum=0, maximum=10),
+            output_path=f.output_path("output_path"),
+            preview_every=f.integer("preview_every", default=0, minimum=0),
+        )
+    return None  # hello, models, stats, unload, shutdown take no parameters
+
+
+class _Fields:
+    """Typed access to a request's arguments. JSON null counts as absent."""
+
+    def __init__(self, request: Request):
+        self._args = request.args
+        self._id = request.id
+        self._cmd = request.cmd
+
+    def fail(self, name: str, why: str) -> None:
+        raise ProtocolError(ErrorCode.BAD_REQUEST, f"{self._cmd}: {name!r} {why}.", self._id)
+
+    def _get(self, name: str, required: bool) -> Any:
+        value = self._args.get(name)
+        if value is None and required:
+            self.fail(name, "is required")
+        return value
+
+    def string(self, name: str, *, required: bool = False, non_empty: bool = False) -> Any:
+        value = self._get(name, required)
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            self.fail(name, "must be a string")
+        if non_empty and not value.strip():
+            self.fail(name, "must not be empty")
+        return value
+
+    def integer(
+        self,
+        name: str,
+        *,
+        required: bool = False,
+        default: int | None = None,
+        minimum: int | None = None,
+        maximum: int | None = None,
+    ) -> Any:
+        value = self._get(name, required)
+        if value is None:
+            return default
+        if isinstance(value, bool) or not isinstance(value, int):
+            self.fail(name, "must be an integer")
+        self._range(name, value, minimum, maximum)
+        return value
+
+    def number(
+        self,
+        name: str,
+        *,
+        default: float | None = None,
+        minimum: float | None = None,
+        maximum: float | None = None,
+    ) -> Any:
+        value = self._get(name, False)
+        if value is None:
+            return default
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            self.fail(name, "must be a finite number")
+        self._range(name, value, minimum, maximum)
+        return float(value)
+
+    def boolean(self, name: str, *, default: bool) -> bool:
+        value = self._get(name, False)
+        if value is None:
+            return default
+        if not isinstance(value, bool):
+            self.fail(name, "must be true or false")
+        return value
+
+    def path(self, name: str, *, required: bool = False, must_exist: bool = False) -> Any:
+        value = self.string(name, required=required, non_empty=True)
+        if value is None:
+            return None
+        if not os.path.isabs(value):
+            self.fail(name, "must be an absolute path")
+        if must_exist and not os.path.isfile(value):
+            self.fail(name, f"is not an existing file: {value}")
+        return value
+
+    def path_list(self, name: str, *, must_exist: bool) -> tuple[str, ...]:
+        value = self._get(name, False)
+        if value is None:
+            return ()
+        if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
+            self.fail(name, "must be a list of paths")
+        for item in value:
+            if not os.path.isabs(item):
+                self.fail(name, f"must hold absolute paths, got {item!r}")
+            if must_exist and not os.path.isfile(item):
+                self.fail(name, f"holds a path that is not an existing file: {item}")
+        return tuple(value)
+
+    def output_path(self, name: str) -> str:
+        value = self.path(name, required=True)
+        if Path(value).suffix.lower() not in IMAGE_SUFFIXES:
+            self.fail(name, f"must end in one of {sorted(IMAGE_SUFFIXES)}")
+        return value
+
+    def checkpoint(self, name: str) -> Any:
+        value = self.string(name, non_empty=True)
+        if value is None:
+            return None
+        is_repo = value.count("/") == 1 and not value.startswith(("/", ".", "~"))
+        if not (is_repo or os.path.isabs(value)):
+            self.fail(name, "must be a Hugging Face repo (org/name) or an absolute path")
+        return value
+
+    def loras(self, name: str) -> tuple[LoraSpec, ...]:
+        value = self._get(name, False)
+        if value is None:
+            return ()
+        if not isinstance(value, list):
+            self.fail(name, 'must be a list of {"path", "scale"} objects')
+        loras = []
+        for item in value:
+            if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                self.fail(name, 'must be a list of {"path", "scale"} objects')
+            scale = item.get("scale", 1.0)
+            if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(scale):
+                self.fail(name, "has a scale that is not a finite number")
+            loras.append(LoraSpec(path=item["path"], scale=float(scale)))
+        return tuple(loras)
+
+    def _range(self, name: str, value: float, minimum: float | None, maximum: float | None) -> None:
+        if minimum is not None and value < minimum:
+            self.fail(name, f"must be at least {minimum}")
+        if maximum is not None and value > maximum:
+            self.fail(name, f"must be at most {maximum}")

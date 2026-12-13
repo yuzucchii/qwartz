@@ -1,102 +1,150 @@
 # Worker protocol (v1)
 
-> **Status: DRAFT from Milestone 0.** It has the brief's shape, renamed and extended where [RECON.md](RECON.md) showed the brief's guesses were wrong. Milestone 1 finalizes it with the fake engine and pytest. From then on, this file is the single source of truth: change it first, then the worker and `WorkerClient`.
+This file is the **single source of truth** for the app↔worker protocol. Change it first, then `worker/src/qwartz/protocol.py` (and `server.py`) and the Swift `WorkerClient`. The worker's tests (`worker/tests/`) exercise every rule below with the fake engine.
 
 ## Transport
 
-- The app launches `worker/.venv/bin/python -m qwartz [--engine mflux|fake]` directly, with no shell and no `uv`.
-- **stdin:** requests. **stdout:** events. Both are JSON Lines: one UTF-8 JSON object per line, `\n`-terminated, flushed after every message.
-- **stderr:** human-readable logs only (Python logging, tqdm bars, tracebacks). The app writes it to a rolling log file and never parses it.
-- At startup the worker duplicates fd 1 for the protocol and points fd 1 at stderr, so stray `print`, tqdm or C-level output can't corrupt the stream.
+- The app launches `worker/.venv/bin/python -m qwartz [--engine mflux|fake]` directly, with no shell and no `uv`. `--engine fake` speaks the same protocol but draws placeholder images (`--fake-step-delay SECONDS`, default 0.05).
+- **stdin:** requests. **stdout:** events. Both are JSON Lines: one UTF-8 JSON object per line, `\n`-terminated. The worker flushes after every event.
+- **stderr:** human-readable logs only (Python logging, tqdm bars, `print`, tracebacks). The app writes it to a rolling log file and never parses it.
+- At startup the worker duplicates fd 1 for the protocol, points fd 1 at stderr, and sets `sys.stdout = sys.stderr`. Anything else that writes to stdout ends up in the log.
 
 ## Envelope
 
 Every message has `"v": 1`.
 
-- A request has `"id"` (a string chosen by the app, unique per worker session) and `"cmd"`.
-- An event has `"event"`. Events caused by a request echo its `"id"`. Unsolicited events (`stats` on a timer, `ready` at startup) have `"id": null`.
-- Unknown fields are ignored on both sides. An unknown `cmd` gets `error` with code `unknown_command`. The app must tolerate unknown `event` values.
-- Paths are absolute POSIX paths. The app chooses every output path.
+- A request has `"id"` (a non-empty string, chosen by the app and unique per worker session) and `"cmd"`. Every other key is a parameter. JSON `null` means "not given".
+- An event has `"event"` and `"id"`: the id of the request it answers, or `null` for unsolicited events (`stats` after work) and for errors about lines that had no usable id.
+- The app must ignore unknown event types and fields. The worker ignores unknown request fields.
+- Paths are absolute POSIX paths. The app chooses every output path, and the worker creates missing parent folders.
 
-## Concurrency model
+## Concurrency
 
-- One model in memory, one job (`generate` or `edit`) at a time. The **app** owns the queue; a job sent while one is running gets `error` with code `busy`.
-- `cancel`, `stats` and `hello` are answered even while a job runs, because a reader thread handles them.
-- A job ends with exactly one terminal event: `done`, `cancelled` or `error`.
+| Kind | Commands | Behaviour |
+|---|---|---|
+| Immediate | `hello`, `models`, `stats`, `cancel` | Answered at once by the reader thread, even while work runs. |
+| Work | `download`, `load`, `unload`, `generate`, `edit` | One at a time. A work command sent while another is accepted and unfinished gets `error` with code `busy`. The **app owns the queue.** |
+| Shutdown | `shutdown` | Cancels the running work, waits for it to end, then answers `bye` and exits with code 0. |
 
-## Commands and events
+- Every `generate` and `edit` ends with exactly one terminal event: `done`, `cancelled` or `error`. `download` ends with `downloaded`, `cancelled` or `error`; `load` with `loaded`, `cancelled` or `error`; `unload` with `unloaded` or `error`.
+- After every `load`, `unload`, `generate` and `edit`, whether it succeeded or not, the worker sends an unsolicited `stats` event.
+- If stdin closes, the worker cancels any running work and exits with code 0.
+
+## Commands
 
 ### hello, then ready
 
 ```json
 → {"v":1,"id":"1","cmd":"hello"}
-← {"v":1,"id":"1","event":"ready","protocol":1,"engine":"mflux","mflux":"0.24.0","mlx":"0.32.5","python":"3.13.18",
-   "chip":"Apple M5","ram_gb":16,"gpu_working_set_gb":12.7,"families":["qwen21","z_image","anima","iris","flux","flux2","flux3","ming"]}
+← {"v":1,"id":"1","event":"ready","protocol":1,"pid":4242,"families":["qwen21","z_image"],
+   "engine":"mflux","mflux":"0.24.0","mlx":"0.32.5","python":"3.13.18","chip":"Apple M5","ram_gb":16,"gpu_working_set_gb":12.7}
 ```
 
-### models: list the registry
+`engine` is `"mflux"` or `"fake"`. With the fake engine, `mflux` and `mlx` are null.
+
+### models
 
 ```json
 → {"v":1,"id":"2","cmd":"models"}
 ← {"v":1,"id":"2","event":"models","models":[
-    {"key":"qwen-image-2.1-turbo","family":"qwen21","label":"Qwen-Image-2.1 Turbo",
-     "checkpoints":[{"repo":"mflux-community/qwen-image-2-1-turbo-mflux-q4","revision":"…","bits":4,"bytes":10000000000,"cached":false}],
-     "default_steps":8,"guidance":false,"modes":["txt2img","edit"],"rgba":true,"size_multiple":32,"max_references":10}
-  ]}
+    {"key":"z-image-turbo","family":"z_image","label":"Z-Image Turbo","default_steps":9,"min_steps":1,
+     "guidance":false,"guidance_range":null,"modes":["img2img","txt2img"],"size_multiple":16,
+     "min_size":128,"max_size":2048,"max_references":0,"rgba":false,
+     "checkpoints":[{"repo":"mflux-community/z-image-turbo-mflux-q4","revision":"f427e257…","bits":4,"bytes":5902988435,"cached":false}]},
+    …]}
 ```
 
-### download: fetch without loading
+- `modes` is a subset of `txt2img`, `img2img` (generate with `init_image`), `edit` and `mask` (edit with `mask_path` or `auto_mask`).
+- `guidance: false` means the model runs without CFG. The app must then send `guidance: null` and no negative prompt.
+- The first checkpoint is the default. `cached` says whether its weights are complete on disk.
+
+### download
 
 ```json
-→ {"v":1,"id":"3","cmd":"download","model":"qwen-image-2.1-turbo","checkpoint":"mflux-community/qwen-image-2-1-turbo-mflux-q4"}
-← {"v":1,"id":"3","event":"download_progress","bytes":123,"total":10000000000}
-← {"v":1,"id":"3","event":"downloaded","path":"/Users/…/snapshots/…","bytes":10000000000}
+→ {"v":1,"id":"3","cmd":"download","model":"z-image-turbo","checkpoint":null}
+← {"v":1,"id":"3","event":"download_progress","bytes":1048576,"total":5902988435}
+← {"v":1,"id":"3","event":"downloaded","model":"z-image-turbo","checkpoint":"mflux-community/z-image-turbo-mflux-q4","path":"/Users/…/snapshots/f427e25…","bytes":5902988435}
 ```
 
-The worker checks free disk space against the dry-run total first; if it's short, it sends `error` with code `disk_full`.
+- `checkpoint` is a Hugging Face `org/name`, an absolute local path, or null (the model's default).
+- At most one `download_progress` event is sent every 0.25 s, plus one when the download completes.
+- Before downloading, the worker checks free disk space and answers `disk_full` if there isn't enough.
 
-### load, then loaded
+### load
 
 ```json
-→ {"v":1,"id":"4","cmd":"load","model":"qwen-image-2.1-turbo","checkpoint":"mflux-community/qwen-image-2-1-turbo-mflux-q4",
-   "quantize":null,"low_ram":true,"compute_precision":null,"small_text_encoder":false,"loras":[]}
-← {"v":1,"id":"4","event":"download_progress","bytes":…,"total":…}      (only if not cached)
-← {"v":1,"id":"4","event":"loaded","model":"qwen-image-2.1-turbo","bits":4,"lazy":true}
+→ {"v":1,"id":"4","cmd":"load","model":"qwen-image-2.1-turbo","checkpoint":null,"quantize":null,
+   "low_ram":true,"compute_precision":null,"small_text_encoder":false,"loras":[]}
+← {"v":1,"id":"4","event":"download_progress",…}            (only if the weights are not cached)
+← {"v":1,"id":"4","event":"loaded","model":"qwen-image-2.1-turbo","checkpoint":"mflux-community/qwen-image-2-1-turbo-mflux-q4","bits":4,"lazy":true}
+← {"v":1,"id":null,"event":"stats",…}
 ```
 
-- `checkpoint` is a Hugging Face repo, a local path or null (null means the registry's default repo for `model`).
-- `quantize` is null for pre-quantized checkpoints, or 3–8 to quantize at load.
-- `loras` is `[{"path":"…","scale":1.0}]`, applied at construction. It's here so LoRAs can be added later; the UI doesn't expose it yet.
-- **Weights are lazy:** `loaded` comes back quickly, and the real memory cost appears during the first job. Memory is reported by `stats`, not by `loaded`.
-- Loading while another model is loaded unloads the old one first.
+| field | type | meaning |
+|---|---|---|
+| `model` | string, required | a registry key from `models` |
+| `checkpoint` | string or null | as for `download` |
+| `quantize` | 3, 4, 5, 6, 8 or null | quantize at load. Null for pre-quantized checkpoints, which carry their own bits |
+| `low_ram` | bool, default false | small MLX cache limit and tiled VAE decode |
+| `compute_precision` | `"float16"`, `"bfloat16"` or null | null keeps mflux's default. M1-family Macs use `"float16"` |
+| `small_text_encoder` | bool, default false | Qwen-2.1 only: Qwen3.5-0.8B text encoder (English only; no auto-mask, enhance or verify) |
+| `loras` | list of `{"path","scale"}` | applied at construction. Reserved; the UI doesn't expose it yet |
 
-### generate (text-to-image, img2img)
+- Loading replaces any model already loaded.
+- With `lazy: true`, mflux reads the weights during the first job, so that job is slower and memory grows then. Watch `stats`, not `loaded`.
+
+### generate (text-to-image, image-to-image)
 
 ```json
-→ {"v":1,"id":"5","cmd":"generate","prompt":"…","negative_prompt":null,"seed":42,"steps":8,"guidance":null,
-   "width":1024,"height":1024,"init_image":null,"strength":null,"scheduler":null,
-   "output_path":"/…/5.png","preview_every":0}
-← {"v":1,"id":"5","event":"progress","step":3,"of":8,"elapsed":12.4,"preview_path":null}
-← {"v":1,"id":"5","event":"done","path":"/…/5.png","metadata_path":"/…/5.metadata.json","seconds":41.2,"seed":42,"peak_memory_gb":9.8}
+→ {"v":1,"id":"5","cmd":"generate","prompt":"a lighthouse at dusk","negative_prompt":null,"seed":42,
+   "steps":null,"guidance":null,"width":1024,"height":1024,"init_image":null,"image_strength":null,
+   "scheduler":null,"output_path":"/Users/me/Pictures/Qwartz/5.png","preview_every":0}
+← {"v":1,"id":"5","event":"progress","step":1,"of":9,"elapsed":4.1,"preview_path":null}
+← {"v":1,"id":"5","event":"done","path":"/Users/me/Pictures/Qwartz/5.png","metadata_path":"/Users/me/Pictures/Qwartz/5.metadata.json",
+   "seconds":38.2,"seed":42,"width":1024,"height":1024,"peak_memory_gb":7.9}
 ```
 
-- `null` means the family default (steps, guidance, scheduler).
-- The worker validates against the loaded family (size multiple, img2img support, Turbo's `guidance` rules) and answers `bad_request` with a specific message.
-- `preview_every: N` decodes a preview every N steps (0 means off). Each preview costs a VAE decode.
+| field | type | meaning |
+|---|---|---|
+| `prompt` | string, required, non-empty | |
+| `negative_prompt` | string or null | only for models with `guidance: true`. `""` counts as null |
+| `seed` | int 0 … 2³²−1, required | |
+| `steps` | int or null | null uses the model's `default_steps`. Allowed range: `min_steps` to 200 |
+| `guidance` | number or null | only for models with `guidance: true`, within `guidance_range` |
+| `width`, `height` | int, default 1024 | multiples of `size_multiple`, within `min_size` to `max_size` |
+| `init_image` | path or null | image-to-image. Needs `img2img` in `modes` |
+| `image_strength` | 0 … 1 or null | **how strongly `init_image` shapes the result**: 0 means no influence, higher keeps more of it (mflux img2img semantics; null means 0.4). Needs `init_image` |
+| `scheduler` | null | only the model's default scheduler for now |
+| `output_path` | path, required | `.png`, `.webp`, `.tif`, `.tiff`, `.jpg` or `.jpeg`. RGBA models (`rgba: true`) refuse JPEG |
+| `preview_every` | int ≥ 0, default 0 | write a preview every N steps (0 means off). Each preview costs a VAE decode |
 
-### edit (reference editing; Qwen-2.1, FLUX.2 Klein edit, FLUX.3 Klein edit)
+- `progress` comes after each finished step (`step` is 1-based). `preview_path` is `<output stem>_step<N>.png` next to the output, or null.
+- `metadata_path` is `<output path without its suffix>.metadata.json`. It holds the full settings and is what "Reuse settings" reads.
+- For Qwen-2.1, `init_image` with `image_strength = s` runs as an edit with `references=[init_image]` and `strength = 1 − s`.
+
+### edit (reference editing; models with `edit` in `modes`)
 
 ```json
-→ {"v":1,"id":"6","cmd":"edit","prompt":"…","seed":7,"steps":null,"references":["/a.png","/b.png"],
-   "mask_path":null,"auto_mask":null,"strength":1.0,"output_resolution":1024,"width":null,"height":null,
-   "use_kv_cache":true,"use_step_cache":false,"enhance_prompt":false,"verify":false,"verify_retries":0,
-   "output_path":"/…/6.png","preview_every":0}
+→ {"v":1,"id":"6","cmd":"edit","prompt":"make the jacket dark green","seed":7,"steps":null,"guidance":null,
+   "references":["/a.png","/b.png"],"mask_path":null,"auto_mask":null,"strength":1.0,"output_resolution":1024,
+   "width":null,"height":null,"use_kv_cache":true,"use_step_cache":false,"enhance_prompt":false,
+   "verify":false,"verify_retries":0,"output_path":"/…/6.png","preview_every":0}
 ```
 
-- `references`: 1–10 paths (the family's maximum applies). The first is the one edited. With no width or height given, the **last** one sets the aspect ratio.
-- `auto_mask` is a **text description** of the region ("the red shirt") or null. It's ignored when `mask_path` is set.
-- Fields a family doesn't support give `bad_request`; they are never silently ignored.
-- Events are the same as for `generate`.
+| field | type | meaning |
+|---|---|---|
+| `references` | 1 … `max_references` paths, required | the **first** is the image being edited. With no `width` or `height`, the **last** one sets the aspect ratio |
+| `mask_path` | path or null | white is repainted, black is kept. Needs `mask` in `modes` |
+| `auto_mask` | string or null | a **text description** of the region to repaint ("the red shirt"). Ignored when `mask_path` is set |
+| `strength` | 0 … 1, default 1.0 | **amount of change to the first reference**: 1 starts from pure noise, lower keeps more of the source. Note this runs the opposite way to `image_strength` |
+| `output_resolution` | int, default 1024 | pixel budget (side of a square of equal area) for automatic sizing and for resizing references. A multiple of `size_multiple` |
+| `width`, `height` | both or neither | explicit output size |
+| `use_kv_cache` | bool, default true | |
+| `use_step_cache` | bool, default false | needs `use_kv_cache`. Has no effect under 10 steps (Turbo) |
+| `enhance_prompt`, `verify` | bool, default false | use the text encoder's chat head |
+| `verify_retries` | int 0 … 10, default 0 | needs `verify` |
+
+All other fields, and the events, are as for `generate`.
 
 ### cancel
 
@@ -105,16 +153,19 @@ The worker checks free disk space against the dry-run total first; if it's short
 ← {"v":1,"id":"5","event":"cancelled","at_step":3}
 ```
 
-The worker stops at the next step boundary and the model **stays loaded**. Cancelling a job that already finished is a no-op (no event).
+- The `cancelled` event carries the **target's** id. `at_step` is the last finished step, or null for downloads and loads.
+- Work stops at the next step boundary (one step of latency at most). The loaded model **stays loaded**, and no output file is written.
+- Cancelling an id that isn't the running work (finished, unknown, or never accepted) does nothing and sends no event.
 
 ### stats
 
 ```json
 → {"v":1,"id":"8","cmd":"stats"}
-← {"v":1,"id":"8","event":"stats","mlx_active_gb":9.1,"mlx_cache_gb":0.4,"mlx_peak_gb":10.2,"rss_gb":10.9,"model":"qwen-image-2.1-turbo"}
+← {"v":1,"id":"8","event":"stats","model":"z-image-turbo","checkpoint":"mflux-community/z-image-turbo-mflux-q4",
+   "mlx_active_gb":6.1,"mlx_cache_gb":0.4,"mlx_peak_gb":7.9}
 ```
 
-The worker also sends `stats` with `"id": null` after every job and after `load` or `unload`. System-wide metrics (CPU, GPU, pressure, swap, thermal, battery) are gathered by the app, not the worker.
+These are the backend's memory figures only. The app measures system-wide metrics and the worker's own footprint (`proc_pid_rusage` on the worker's pid from `ready`).
 
 ### unload, shutdown
 
@@ -125,24 +176,26 @@ The worker also sends `stats` with `"id": null` after every job and after `load`
 ← {"v":1,"id":"10","event":"bye"}
 ```
 
-### error
+## Errors
 
 ```json
-← {"v":1,"id":"5","event":"error","code":"bad_request","message":"Qwen-Image-2.1 dimensions must be positive multiples of 32."}
+← {"v":1,"id":"5","event":"error","code":"bad_request","message":"Qwen-Image-2.1 Turbo: width must be a multiple of 32, got 1000."}
 ```
+
+`message` is written for the user and can be shown as is. Tracebacks go to stderr.
 
 | code | meaning |
 |---|---|
-| `bad_request` | invalid or unsupported parameters for the loaded model |
+| `bad_request` | malformed line, missing or invalid parameter, or something the loaded model can't do |
 | `unknown_command` | unrecognised `cmd` |
-| `busy` | a job is already running |
-| `not_loaded` | job sent with no model loaded |
+| `busy` | work command sent while other work is running |
+| `not_loaded` | `generate` or `edit` with no model loaded |
 | `model_missing` | checkpoint not found locally or on Hugging Face |
 | `download_failed` | network or Hugging Face error |
-| `disk_full` | not enough free space for the download |
-| `oom` | MLX or Metal allocation failure caught in Python (a hard OOM kill shows up as the process exiting instead) |
-| `internal` | anything else; the traceback goes to stderr |
+| `disk_full` | not enough free space for a download |
+| `oom` | an allocation failure the worker caught. If macOS kills the process instead, the app sees the process exit |
+| `internal` | anything else |
 
 ## Process lifecycle (app side)
 
-States: `stopped`, `starting`, `idle`, `loading`, `busy`, `crashed`. If the process exits unexpectedly, the in-flight job fails, the app shows the exit status and the tail of stderr, and the user can restart the worker. The model must then be loaded again.
+States: `stopped`, `starting` (spawned, waiting for `ready`), `idle`, `loading`, `busy`, `crashed`. If the process exits unexpectedly, any in-flight work counts as failed. The app shows the exit status and the tail of stderr, and the user can restart the worker. The model must then be loaded again.

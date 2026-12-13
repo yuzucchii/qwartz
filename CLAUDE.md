@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Qwartz is a native macOS app dedicated to local image generation with **mflux** (MLX) models. It's for one user's Apple Silicon MacBook (M5, **16 GB RAM**). Its goals, in the user's words:
 
-1. A friendly native interface for mflux image models: Qwen-Image (2.1 first), Z-Image, Anima, Iris, Ming-Image, FLUX, and "dream lite" (not found in mflux 0.24.0; open question in RECON §13).
+1. A friendly native interface for mflux image models. **Priority (user, 2026-12-13): Z-Image Turbo and Qwen-Image-2.1, as pre-quantized q4 checkpoints that fit 16 GB; Z-Image Turbo q4 is the default.** Later: FLUX.2/3 Klein, Anima, Iris, FLUX.1, Ming (24 GB+). DreamLite (ByteVisionLab, PyTorch, not mflux) is deferred: it would need a second backend, which is an architecture change (RECON §3).
 2. All the generation features: text-to-image, image-to-image, editing, and running prompts with ease.
 3. Show the Mac's resources live in the GUI (CPU, GPU, memory pressure, swap, worker memory, thermal, battery).
 4. A GUI that feels good, but **reliable and working comes first**. The user will design the final UI; keep views thin and standard.
@@ -19,7 +19,7 @@ Qwartz is a native macOS app dedicated to local image generation with **mflux** 
 
 ## Status
 
-Milestone 0 (recon) is done, and the open questions in RECON §13 are waiting on the user. Next is Milestone 1 (worker protocol, fake engine, pytest). Milestones run in the order the brief gives; each ends with tests or builds run, a commit, and a short note on what works, what's next and known issues.
+Milestones 0 (recon; decisions in RECON §13) and 1 (protocol, fake engine, pytest) are done. Next is Milestone 2: the real mflux engine for Z-Image Turbo q4 and Qwen-2.1 Turbo q4 (downloads, load, generate, progress, cancel, memory) and `scripts/worker-repl.py`. Milestones run in the order the brief gives; each ends with tests or builds run, a commit on `main`, and a short note on what works, what's next and known issues.
 
 ## Architecture (decided; ask before changing)
 
@@ -39,15 +39,23 @@ Milestone 0 (recon) is done, and the open questions in RECON §13 are waiting on
 
 ## Commands
 
-The worker scaffold exists. The app and tests don't yet.
-
 ```sh
-cd worker && uv sync                                  # create/refresh worker/.venv from uv.lock
-cd worker && uv add <pkg>==<ver>                      # add a pinned dependency
-worker/.venv/bin/mflux-capabilities --format json     # flags each mflux CLI honours, per command
+cd worker && uv sync                                            # create/refresh worker/.venv from uv.lock
+cd worker && uv run --frozen pytest                             # all worker tests (fake engine only, ~8 s)
+cd worker && uv run --frozen pytest tests/test_server.py::TestConcurrency::test_cancel_stops_between_steps_and_keeps_the_model
+worker/.venv/bin/python -m qwartz --engine fake                 # a worker speaking the protocol, no weights
+worker/.venv/bin/mflux-capabilities --format json               # flags each mflux CLI honours, per command
 ```
 
-From Milestone 1, the brief puts worker tests (pytest, fake engine only) in `worker/tests/`. Milestone 3 adds the Xcode project via XcodeGen and `xcodebuild`.
+Milestone 3 adds the Xcode project (XcodeGen 2.49.1 is installed) and `xcodebuild`.
+
+## Worker layout (`worker/src/qwartz/`)
+
+- `protocol.py`: envelope, error codes and typed `*Params`. Syntactic checks only.
+- `registry.py`: `ModelSpec`/`Checkpoint` entries (pinned repos, sizes, size multiples, modes) and `check_generate`/`check_edit`, the per-model rules. **Both engines share it**, so the fake engine rejects exactly what the real one would.
+- `server.py`: a reader thread answers `hello`/`models`/`stats`/`cancel` immediately; work commands run one at a time on the main thread, and a second one gets `busy`. Cancel sets an `Event` that `JobContext.step()` turns into `Cancelled` at the next step.
+- `engine.py`: the `Engine` interface and `JobContext`. `engine_fake.py`: deterministic placeholder images. `engine_mflux.py`: the real backend (Milestone 2).
+- `__main__.py`: protects stdout (fd 1 → stderr, `sys.stdout = sys.stderr`) and exits with `os._exit`, because the stdin reader thread is still blocked at shutdown and normal interpreter finalization aborts (SIGABRT).
 
 ## Ground rules (from the brief)
 

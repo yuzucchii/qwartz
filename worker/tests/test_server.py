@@ -1,0 +1,217 @@
+"""Command handling through the server with the fake engine: ordering, busy, cancel and errors."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+
+def gen_args(out: Path, name: str = "a.png", **overrides) -> dict:
+    return {"prompt": "a lighthouse at dusk", "seed": 42, "width": 256, "height": 192, "output_path": str(out / name), **overrides}
+
+
+class TestHandshake:
+    def test_hello_reports_protocol_engine_and_families(self, worker):
+        request_id = worker.send("hello")
+        ready = worker.wait_for("ready", request_id)
+        assert ready["v"] == 1 and ready["protocol"] == 1 and ready["engine"] == "fake"
+        assert {"z_image", "qwen21"} <= set(ready["families"])
+        assert isinstance(ready["pid"], int)
+
+    def test_models_lists_registry_with_cache_state(self, worker):
+        request_id = worker.send("models")
+        models = {m["key"]: m for m in worker.wait_for("models", request_id)["models"]}
+        assert models["z-image-turbo"]["checkpoints"][0]["cached"] is False
+        assert models["qwen-image-2.1-turbo"]["max_references"] == 10
+        assert models["qwen-image-2.1-turbo"]["size_multiple"] == 32
+
+
+class TestBadInput:
+    def test_garbage_line_gets_an_error_without_id_and_the_worker_keeps_going(self, worker):
+        worker.send_raw(b"{this is not json")
+        error = worker.next_event()
+        assert (error["event"], error["id"], error["code"]) == ("error", None, "bad_request")
+        assert worker.wait_for("ready", worker.send("hello"))
+
+    def test_unknown_command(self, worker):
+        request_id = worker.send("paint")
+        assert worker.wait_for("error", request_id)["code"] == "unknown_command"
+
+    def test_job_before_load(self, worker, out):
+        request_id = worker.send("generate", **gen_args(out))
+        assert worker.wait_for("error", request_id)["code"] == "not_loaded"
+
+    def test_model_rules_are_enforced(self, worker, out):
+        worker.load("z-image-turbo")
+        request_id = worker.send("generate", **gen_args(out, width=250))
+        error = worker.wait_for("error", request_id)
+        assert error["code"] == "bad_request" and "multiple of 16" in error["message"]
+
+    def test_unknown_model(self, worker):
+        request_id = worker.send("load", model="dream-lite")
+        assert worker.wait_for("error", request_id)["code"] == "bad_request"
+
+
+class TestDownloadAndLoad:
+    def test_load_downloads_first_then_reports_loaded_and_stats(self, worker):
+        request_id = worker.send("load", model="z-image-turbo")
+        events = []
+        while not events or events[-1]["event"] != "loaded":
+            events.append(worker.next_event())
+        progress = [e for e in events if e["event"] == "download_progress"]
+        assert progress and progress[-1]["bytes"] == progress[-1]["total"] == 5_902_988_435
+        assert all(a["bytes"] <= b["bytes"] for a, b in zip(progress, progress[1:]))
+        loaded = events[-1]
+        assert (loaded["id"], loaded["model"], loaded["bits"]) == (request_id, "z-image-turbo", 4)
+        stats = worker.wait_for("stats")
+        assert stats["id"] is None and stats["model"] == "z-image-turbo"
+
+    def test_download_marks_the_checkpoint_cached(self, worker):
+        request_id = worker.send("download", model="qwen-image-2.1-turbo")
+        done = worker.wait_for("downloaded", request_id)
+        assert done["checkpoint"] == "mflux-community/qwen-image-2-1-turbo-mflux-q4"
+        models = {m["key"]: m for m in worker.wait_for("models", worker.send("models"))["models"]}
+        assert models["qwen-image-2.1-turbo"]["checkpoints"][0]["cached"] is True
+
+    def test_unload(self, worker, out):
+        worker.load()
+        assert worker.wait_for("unloaded", worker.send("unload"))
+        request_id = worker.send("generate", **gen_args(out))
+        assert worker.wait_for("error", request_id)["code"] == "not_loaded"
+
+
+class TestGenerate:
+    def test_progress_is_ordered_and_done_points_at_real_files(self, worker, out):
+        worker.load()
+        request_id = worker.send("generate", **gen_args(out, steps=5))
+        events = worker.until_terminal(request_id)
+        assert [e["step"] for e in events if e["event"] == "progress"] == [1, 2, 3, 4, 5]
+        assert all(e["of"] == 5 for e in events if e["event"] == "progress")
+        done = events[-1]
+        assert done["event"] == "done" and done["seed"] == 42
+        with Image.open(done["path"]) as image:
+            assert image.size == (256, 192) and image.mode == "RGB"
+        metadata = json.loads(Path(done["metadata_path"]).read_text())
+        assert metadata["model"] == "z-image-turbo" and metadata["prompt"] == "a lighthouse at dusk"
+        assert done["metadata_path"].endswith("a.metadata.json")
+
+    def test_default_steps_come_from_the_model(self, worker, out):
+        worker.load("z-image-turbo")
+        events = worker.until_terminal(worker.send("generate", **gen_args(out)))
+        assert events[0]["of"] == 9
+
+    def test_same_seed_same_image(self, worker, out):
+        worker.load()
+        first = worker.until_terminal(worker.send("generate", **gen_args(out, "one.png")))[-1]
+        second = worker.until_terminal(worker.send("generate", **gen_args(out, "two.png")))[-1]
+        with Image.open(first["path"]) as a, Image.open(second["path"]) as b:
+            assert np.array_equal(np.asarray(a), np.asarray(b))
+
+    def test_qwen_output_is_rgba(self, worker, out):
+        worker.load("qwen-image-2.1-turbo")
+        done = worker.until_terminal(worker.send("generate", **gen_args(out, width=256, height=256)))[-1]
+        with Image.open(done["path"]) as image:
+            assert image.mode == "RGBA"
+
+    def test_previews(self, worker, out):
+        worker.load()
+        events = worker.until_terminal(worker.send("generate", **gen_args(out, steps=6, preview_every=2)))
+        previews = [e["preview_path"] for e in events if e["event"] == "progress" and e["preview_path"]]
+        assert [Path(p).name for p in previews] == ["a_step2.png", "a_step4.png"]
+        assert all(Path(p).is_file() for p in previews)
+
+    def test_img2img(self, worker, out, reference):
+        worker.load()
+        args = gen_args(out, init_image=reference, image_strength=0.7)
+        assert worker.until_terminal(worker.send("generate", **args))[-1]["event"] == "done"
+
+    def test_output_folder_is_created(self, worker, out):
+        worker.load()
+        done = worker.until_terminal(worker.send("generate", **gen_args(out, "nested/deeper/a.png")))[-1]
+        assert Path(done["path"]).is_file()
+
+
+class TestEdit:
+    def test_size_follows_the_last_reference(self, worker, out, reference):
+        worker.load("qwen-image-2.1-turbo")
+        args = {"prompt": "make it blue", "seed": 3, "references": [reference], "output_resolution": 512, "output_path": str(out / "e.png")}
+        done = worker.until_terminal(worker.send("edit", **args))[-1]
+        assert done["event"] == "done"
+        assert (done["width"], done["height"]) == (640, 416)  # 3:2 at a 512² budget, multiples of 32
+
+    def test_z_image_cannot_edit(self, worker, out, reference):
+        worker.load("z-image-turbo")
+        args = {"prompt": "x", "seed": 3, "references": [reference], "output_path": str(out / "e.png")}
+        error = worker.until_terminal(worker.send("edit", **args))[-1]
+        assert error["event"] == "error" and "cannot edit" in error["message"]
+
+
+class TestConcurrency:
+    def test_second_job_while_busy_is_rejected_and_the_first_finishes(self, slow_worker, out):
+        slow_worker.load()
+        first = slow_worker.send("generate", **gen_args(out, "one.png", steps=4))
+        slow_worker.wait_for("progress", first)
+        second = slow_worker.send("generate", **gen_args(out, "two.png"))
+        busy = slow_worker.wait_for("error", second)
+        assert busy["code"] == "busy" and first in busy["message"]
+        assert slow_worker.until_terminal(first)[-1]["event"] == "done"
+
+    def test_stats_and_hello_are_answered_while_busy(self, slow_worker, out):
+        slow_worker.load()
+        job = slow_worker.send("generate", **gen_args(out, steps=6))
+        slow_worker.wait_for("progress", job)
+        stats_id = slow_worker.send("stats")
+        events = []
+        while True:
+            message = slow_worker.next_event()
+            events.append(message)
+            if message["id"] == stats_id:
+                break
+        assert not any(e["id"] == job and e["event"] == "done" for e in events), "stats waited for the job"
+        assert message["mlx_active_gb"] > 0
+        assert slow_worker.until_terminal(job)[-1]["event"] == "done"
+
+    def test_cancel_stops_between_steps_and_keeps_the_model(self, slow_worker, out):
+        slow_worker.load()
+        job = slow_worker.send("generate", **gen_args(out, steps=20))
+        slow_worker.wait_for("progress", job)
+        slow_worker.send("cancel", target=job)
+        events = slow_worker.until_terminal(job)
+        cancelled = events[-1]
+        assert cancelled["event"] == "cancelled" and 1 <= cancelled["at_step"] < 20
+        assert not (out / "a.png").exists()
+        after = slow_worker.until_terminal(slow_worker.send("generate", **gen_args(out, "after.png", steps=2)))
+        assert after[-1]["event"] == "done"
+
+    def test_cancel_during_download(self, slow_worker):
+        job = slow_worker.send("download", model="qwen-image-2.1-turbo")
+        slow_worker.wait_for("download_progress", job)
+        slow_worker.send("cancel", target=job)
+        assert slow_worker.until_terminal(job)[-1]["event"] == "cancelled"
+
+    def test_cancel_for_another_or_finished_job_is_ignored(self, worker):
+        worker.send("cancel", target="nope")
+        assert worker.wait_for("ready", worker.send("hello"))
+
+
+class TestShutdown:
+    def test_shutdown_says_bye_and_returns_zero(self, worker):
+        request_id = worker.send("shutdown")
+        assert worker.wait_for("bye", request_id)
+        worker.join()
+        assert worker.finished and worker.exit_code == 0
+
+    def test_shutdown_cancels_the_running_job(self, slow_worker, out):
+        slow_worker.load()
+        job = slow_worker.send("generate", **gen_args(out, steps=50))
+        slow_worker.wait_for("progress", job)
+        bye_id = slow_worker.send("shutdown")
+        assert slow_worker.until_terminal(job)[-1]["event"] == "cancelled"
+        assert slow_worker.wait_for("bye", bye_id)
+
+    def test_stdin_closing_ends_the_worker(self, worker):
+        worker.close()
+        assert worker.finished and worker.exit_code == 0
