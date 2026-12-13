@@ -154,43 +154,41 @@ final class HistoryStore {
     }
 
     /// Adds images under `folder` that have a `.metadata.json` sidecar and no row yet. Sidecars that can't
-    /// be read, that have no image next to them or no prompt are skipped. Returns how many were added.
+    /// be read, that have no image next to them or no prompt are skipped, and so are hidden folders and
+    /// packages (a Photos library, an app). The walk and the parsing run off the main actor; only the inserts
+    /// run on it. Returns how many were added.
     @discardableResult
-    func importFolder(_ folder: URL) -> Int {
-        // Paths relative to `folder` keep the caller's spelling (a URL enumerator may answer with
-        // /private/var/… for /var/…); rows are matched by their symlink-resolved path.
-        guard let walker = FileManager.default.enumerator(atPath: folder.path) else { return 0 }
-        var known = Set(items().map { Self.canonical($0.imagePath) })
+    func importFolder(_ folder: URL) async -> Int {
+        let known = items().map(\.imagePath)
+        let found = await Task.detached(priority: .utility) { Self.scan(folder, known: known) }.value
+        // Rows recorded while the scan ran win over their sidecars.
+        let current = Set(items().map(\.imagePath))
         var added = 0
-        while let relative = walker.nextObject() as? String {
-            let name = (relative as NSString).lastPathComponent
-            if name.hasPrefix(".") {
-                if walker.fileAttributes?[.type] as? FileAttributeType == .typeDirectory { walker.skipDescendants() }
-                continue
-            }
-            guard name.hasSuffix(".metadata.json") else { continue }
-            let sidecar = folder.appending(path: relative)
-            let image = sidecar.deletingLastPathComponent().appending(path: String(name.dropLast(".metadata.json".count)) + ".png")
-            let key = Self.canonical(image.path)
-            guard !known.contains(key), FileManager.default.fileExists(atPath: image.path),
-                let row = Self.row(sidecar: sidecar, image: image)
-            else { continue }
-            context.insert(row)
-            known.insert(key)
+        for entry in found where !current.contains(entry.imagePath) {
+            context.insert(entry.makeRow())
             added += 1
         }
         if added > 0 { save() }
         return added
     }
 
-    /// Drops rows whose image is gone.
-    func removeMissing() {
-        var removed = false
-        for row in items() where !FileManager.default.fileExists(atPath: row.imagePath) {
+    /// Drops rows whose image is gone. Rows on a volume that isn't mounted (an unplugged drive) are kept.
+    func removeMissing() async {
+        let paths = items().map(\.imagePath)
+        let missing = await Task.detached(priority: .utility) { Set(paths.filter(Self.isGone)) }.value
+        guard !missing.isEmpty else { return }
+        for row in items() where missing.contains(row.imagePath) {
             context.delete(row)
-            removed = true
         }
-        if removed { save() }
+        save()
+    }
+
+    nonisolated private static func isGone(_ path: String) -> Bool {
+        let files = FileManager.default
+        if files.fileExists(atPath: path) { return false }
+        let parts = URL(filePath: path).pathComponents  // ["/", "Volumes", "Drive", …]
+        if parts.count > 2, parts[1] == "Volumes", !files.fileExists(atPath: "/Volumes/" + parts[2]) { return false }
+        return true
     }
 
     /// Moves the image, its sidecar and its mask to the Trash, then deletes the row. If the image can't be
@@ -218,58 +216,120 @@ final class HistoryStore {
 
     // MARK: Sidecars
 
-    private static func canonical(_ path: String) -> String {
+    /// What a sidecar holds, as a plain value so it can be read off the main actor.
+    struct Imported: Sendable {
+        var created: Date
+        var kind: String
+        var model: String
+        var prompt: String
+        var negativePrompt: String?
+        var seed: Int?
+        var steps: Int?
+        var guidance: Double?
+        var width: Int?
+        var height: Int?
+        var seconds: Double?
+        var imagePath: String
+        var metadataPath: String
+        var maskPath: String?
+        var references: [String]
+
+        func makeRow() -> HistoryItem {
+            let row = HistoryItem(
+                created: created, kind: kind, modelKey: model, modelLabel: model, prompt: prompt, imagePath: imagePath,
+                references: references)
+            row.negativePrompt = negativePrompt
+            row.seed = seed
+            row.steps = steps
+            row.guidance = guidance
+            row.width = width
+            row.height = height
+            row.seconds = seconds
+            row.metadataPath = metadataPath
+            row.maskPath = maskPath
+            return row
+        }
+    }
+
+    /// Walks `folder` for sidecars whose image isn't in `known` (compared by symlink-resolved path).
+    nonisolated static func scan(_ folder: URL, known: [String]) -> [Imported] {
+        // Paths relative to `folder` keep the caller's spelling (a URL enumerator may answer with
+        // /private/var/… for /var/…).
+        guard let walker = FileManager.default.enumerator(atPath: folder.path) else { return [] }
+        var seen = Set(known.map(canonical))
+        let dates = SidecarDates()
+        var found: [Imported] = []
+        while let relative = walker.nextObject() as? String {
+            let name = (relative as NSString).lastPathComponent
+            if walker.fileAttributes?[.type] as? FileAttributeType == .typeDirectory {
+                let isPackage = (try? folder.appending(path: relative).resourceValues(forKeys: [.isPackageKey]).isPackage) ?? false
+                if name.hasPrefix(".") || isPackage { walker.skipDescendants() }
+                continue
+            }
+            guard !name.hasPrefix("."), name.hasSuffix(".metadata.json") else { continue }
+            let sidecar = folder.appending(path: relative)
+            let image = sidecar.deletingLastPathComponent().appending(path: String(name.dropLast(".metadata.json".count)) + ".png")
+            let key = canonical(image.path)
+            guard !seen.contains(key), FileManager.default.fileExists(atPath: image.path),
+                let entry = imported(sidecar: sidecar, image: image, dates: dates)
+            else { continue }
+            found.append(entry)
+            seen.insert(key)
+        }
+        return found
+    }
+
+    nonisolated private static func canonical(_ path: String) -> String {
         URL(filePath: path).resolvingSymlinksInPath().path
     }
 
-    /// A row from a sidecar written by mflux (the real engine) or by the fake engine.
-    private static func row(sidecar: URL, image: URL) -> HistoryItem? {
+    /// A sidecar written by mflux (the real engine) or by the fake engine.
+    nonisolated private static func imported(sidecar: URL, image: URL, dates: SidecarDates) -> Imported? {
         guard let data = try? Data(contentsOf: sidecar),
             let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
             let prompt = json["prompt"] as? String
         else { return nil }
         let references = (json["references"] as? [String]) ?? (json["image_paths"] as? [String]) ?? []
         let isEdit = (json["mode"] as? String).map { $0 == "edit" } ?? !references.isEmpty
-        let model = json["model"] as? String ?? "unknown"
         let created =
-            date(json["created_at"]) ?? date(json["created"])
+            dates.parse(json["created_at"]) ?? dates.parse(json["created"])
             ?? (try? image.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .now
-        let row = HistoryItem(
-            created: created, kind: isEdit ? "edit" : "generate", modelKey: model, modelLabel: model, prompt: prompt,
-            imagePath: image.path, references: references)
-        row.negativePrompt = json["negative_prompt"] as? String
-        row.seed = json["seed"] as? Int
-        row.steps = json["steps"] as? Int
-        row.guidance = json["guidance"] as? Double
-        row.seconds = json["generation_time_seconds"] as? Double
-        row.metadataPath = sidecar.path
+        var entry = Imported(
+            created: created, kind: isEdit ? "edit" : "generate", model: json["model"] as? String ?? "unknown",
+            prompt: prompt, negativePrompt: json["negative_prompt"] as? String, seed: json["seed"] as? Int,
+            steps: json["steps"] as? Int, guidance: json["guidance"] as? Double, width: nil, height: nil,
+            seconds: json["generation_time_seconds"] as? Double, imagePath: image.path, metadataPath: sidecar.path,
+            maskPath: nil, references: references)
         if let width = json["width"] as? Int, let height = json["height"] as? Int {
-            row.width = width
-            row.height = height
-        } else if let size = EditModel.imageSize(at: image) {
-            row.width = Int(size.width)
-            row.height = Int(size.height)
+            entry.width = width
+            entry.height = height
+        } else if let size = WorkerImage.pixelSize(at: image) {
+            entry.width = Int(size.width)
+            entry.height = Int(size.height)
         }
         let mask = image.deletingPathExtension().appendingPathExtension("mask.png")
         if let path = json["mask_path"] as? String {
-            row.maskPath = path
+            entry.maskPath = path
         } else if FileManager.default.fileExists(atPath: mask.path) {
-            row.maskPath = mask.path
+            entry.maskPath = mask.path
         }
-        return row
+        return entry
     }
+}
 
-    /// mflux writes local time without a zone ("2026-12-13T05:34:23.334263"); the fake engine writes ISO 8601
-    /// with a zone.
-    private static func date(_ value: Any?) -> Date? {
-        guard let text = value as? String else { return nil }
-        if let date = ISO8601DateFormatter().date(from: text) { return date }
+/// mflux writes local time without a zone ("2026-12-13T05:34:23.334263"); the fake engine writes ISO 8601
+/// with a zone. One set of formatters per import, used on one thread.
+private final class SidecarDates {
+    private let iso = ISO8601DateFormatter()
+    private let local: [DateFormatter] = ["yyyy-MM-dd'T'HH:mm:ss.SSSSSS", "yyyy-MM-dd'T'HH:mm:ss"].map { format in
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        for format in ["yyyy-MM-dd'T'HH:mm:ss.SSSSSS", "yyyy-MM-dd'T'HH:mm:ss"] {
-            formatter.dateFormat = format
-            if let date = formatter.date(from: text) { return date }
-        }
-        return nil
+        formatter.dateFormat = format
+        return formatter
+    }
+
+    func parse(_ value: Any?) -> Date? {
+        guard let text = value as? String else { return nil }
+        return iso.date(from: text) ?? local.lazy.compactMap { $0.date(from: text) }.first
     }
 }

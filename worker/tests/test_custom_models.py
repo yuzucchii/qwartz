@@ -82,6 +82,8 @@ def test_custom_spec_copies_base_rules(models_dir):
         ("qwen-image-2.1-novae", {"components": ("transformer", "text_encoder")}, ["Missing weights in: vae"]),
         ("tomlfoo", {"files": {"qwartz.toml": 'base = "foo"\n'}}, ["isn't a model Qwartz knows", "z-image-turbo"]),
         ("tomlbad", {"files": {"qwartz.toml": "base = \n"}}, ["qwartz.toml"]),
+        ("tomllist", {"files": {"qwartz.toml": 'base = ["qwen-image-2.1"]\n'}}, ["qwartz.toml", 'base = "qwen-image-2.1"']),
+        ("tomltable", {"files": {"qwartz.toml": '[base]\nname = "qwen-image-2.1"\n'}}, ["qwartz.toml", 'base = "qwen-image-2.1"']),
     ],
 )
 def test_problems(models_dir, name, kwargs, expected):
@@ -140,3 +142,28 @@ def test_custom_checkpoint_rules(models_dir):
     assert spec.checkpoint_for(str(folder.resolve())).repo == str(folder.resolve())
     with pytest.raises(registry.ProtocolError, match="its own folder"):
         spec.checkpoint_for("someone/else")
+
+
+def test_odd_index_metadata_only_loses_the_bits(models_dir):
+    folder = make_model_folder(models_dir, "qwen-image-2.1-odd")
+    index = folder / "transformer" / "model.safetensors.index.json"
+    index.write_text('{"metadata": {"quantization_level": Infinity}, "weight_map": {}}')
+    spec = usable(models_dir)["custom:qwen-image-2.1-odd"]
+    assert spec.checkpoints[0].bits is None
+
+
+def test_an_unexpected_error_marks_only_that_folder_unusable(models_dir, monkeypatch):
+    make_model_folder(models_dir, "qwen-image-2.1-good")
+    make_model_folder(models_dir, "qwen-image-2.1-cursed")
+    real = registry._custom_spec
+
+    def flaky(entry):
+        if entry.name.endswith("cursed"):
+            raise RuntimeError("something nobody planned for")
+        return real(entry)
+
+    monkeypatch.setattr(registry, "_custom_spec", flaky)
+    specs, problems = scan_custom(models_dir)
+    assert [s.key for s in specs] == ["custom:qwen-image-2.1-good"]
+    (problem,) = problems
+    assert problem.name == "qwen-image-2.1-cursed" and "something nobody planned for" in problem.problem

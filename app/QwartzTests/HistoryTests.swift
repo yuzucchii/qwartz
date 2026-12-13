@@ -68,7 +68,7 @@ struct HistoryTests {
         #expect(store.items().first { $0.imagePath == generated.path }?.seed == 8)
     }
 
-    @Test func importReadsSidecarsOnce() throws {
+    @Test func importReadsSidecarsOnce() async throws {
         let store = HistoryStore.inMemory()
         let folder = try TestSupport.temporaryDirectory()
         let day = folder.appending(path: "2026-12-13")
@@ -100,9 +100,9 @@ struct HistoryTests {
         try json(["prompt": "a lighthouse", "seed": 7], to: folder.appending(path: "recorded.metadata.json"))
         store.record(generateResult(recorded))
 
-        #expect(store.importFolder(folder) == 2)
-        #expect(store.importFolder(folder) == 0)
-        #expect(store.importFolder(folder.appending(path: "missing")) == 0)
+        #expect(await store.importFolder(folder) == 2)
+        #expect(await store.importFolder(folder) == 0)
+        #expect(await store.importFolder(folder.appending(path: "missing")) == 0)
         #expect(store.items().count == 3)
 
         let fox = try #require(store.items().first { $0.prompt == "a fox" })
@@ -144,7 +144,7 @@ struct HistoryTests {
         #expect(store.items().count == 1)
     }
 
-    @Test func removeMissingDropsRows() throws {
+    @Test func removeMissingDropsRows() async throws {
         let store = HistoryStore.inMemory()
         let folder = try TestSupport.temporaryDirectory()
         let kept = try png(folder, "a.png")
@@ -152,11 +152,11 @@ struct HistoryTests {
         store.record(generateResult(kept))
         store.record(generateResult(gone))
         try FileManager.default.removeItem(at: gone)
-        store.removeMissing()
+        await store.removeMissing()
         #expect(store.items().map(\.imageURL) == [kept])
     }
 
-    @Test func reuseFillsTheRightForm() throws {
+    @Test func reuseFillsTheRightForm() async throws {
         let app = AppModel(settings: AppSettings(defaults: UserDefaults(suiteName: "QwartzTests-\(UUID())")!, environment: [:]))
         let folder = try TestSupport.temporaryDirectory()
 
@@ -185,13 +185,60 @@ struct HistoryTests {
         let imported = try TestSupport.temporaryDirectory()
         _ = try png(imported, "fox.png", 96, 64)
         try json(["prompt": "a fox", "seed": 1, "steps": 30, "model": "Tongyi-MAI/Z-Image-Turbo"], to: imported.appending(path: "fox.metadata.json"))
-        app.history.importFolder(imported)
+        await app.history.importFolder(imported)
         app.section = .edit
         app.generate.stepsOverride = nil
         app.reuse(try #require(app.history.items().first { $0.prompt == "a fox" }))
         #expect(app.section == .generate && app.generate.prompt == "a fox" && app.generate.fixedSeed == 1)
         #expect(app.generate.modelKey == "z-image-turbo", "an unknown model name leaves the model as it was")
         #expect(app.generate.stepsOverride == nil, "steps belong to the unknown model")
+    }
+
+    @Test func trashRequestsWaitForConfirmation() throws {
+        let log = TrashLog()
+        let store = HistoryStore(container: try HistoryStore.makeContainer(inMemory: true)) { url in
+            log.urls.append(url)
+            try FileManager.default.removeItem(at: url)
+        }
+        let app = AppModel(
+            settings: AppSettings(defaults: UserDefaults(suiteName: "QwartzTests-\(UUID())")!, environment: [:]), history: store)
+        let folder = try TestSupport.temporaryDirectory()
+        store.record(generateResult(try png(folder, "a.png")))
+        store.record(generateResult(try png(folder, "b.png")))
+        let first = try #require(store.items().first)
+        app.requestTrash(first)
+        #expect(app.pendingTrash?.imagePath == first.imagePath && log.urls.isEmpty, "nothing moves before confirming")
+        app.cancelTrash()
+        #expect(app.pendingTrash == nil && store.items().count == 2)
+        app.requestTrash(first)
+        app.confirmTrash()
+        #expect(app.pendingTrash == nil && store.items().count == 1 && log.urls.count == 1)
+    }
+
+    @Test func importSkipsPackagesAndHiddenFolders() async throws {
+        let store = HistoryStore.inMemory()
+        let folder = try TestSupport.temporaryDirectory()
+        for inside in ["Old.app/Contents/Resources", "Photos Library.photoslibrary/resources", ".thumbnails"] {
+            let place = folder.appending(path: inside)
+            try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)
+            _ = try png(place, "x.png")
+            try json(["prompt": "inside \(inside)"], to: place.appending(path: "x.metadata.json"))
+        }
+        _ = try png(folder, "mine.png")
+        try json(["prompt": "mine"], to: folder.appending(path: "mine.metadata.json"))
+        #expect(await store.importFolder(folder) == 1)
+        #expect(store.items().map(\.prompt) == ["mine"])
+    }
+
+    @Test func rowsOnAnUnmountedVolumeAreKept() async throws {
+        let store = HistoryStore.inMemory()
+        let unplugged = URL(filePath: "/Volumes/QwartzTests-unplugged-\(UUID().uuidString)/Qwartz/a.png")
+        store.record(generateResult(unplugged))
+        let gone = try png(try TestSupport.temporaryDirectory(), "b.png")
+        store.record(generateResult(gone))
+        try FileManager.default.removeItem(at: gone)
+        await store.removeMissing()
+        #expect(store.items().map(\.imageURL) == [unplugged], "a drive that isn't plugged in doesn't erase History")
     }
 
     @Test func finishedJobsReachHistory() async throws {

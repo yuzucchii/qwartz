@@ -59,6 +59,11 @@ enum TestSupport {
 
     /// A solid-colour PNG, for reference images.
     static func writePNG(width: Int, height: Int, to url: URL) throws {
+        try writeImage(width: width, height: height, to: url, type: .png)
+    }
+
+    /// A solid image of any type ImageIO can encode (HEIC included), with an optional EXIF orientation.
+    static func writeImage(width: Int, height: Int, to url: URL, type: UTType, orientation: Int? = nil) throws {
         let context = try #require(
             CGContext(
                 data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
@@ -66,8 +71,9 @@ enum TestSupport {
         context.setFillColor(CGColor(red: 0.8, green: 0.2, blue: 0.2, alpha: 1))
         context.fill(CGRect(x: 0, y: 0, width: width, height: height))
         let image = try #require(context.makeImage())
-        let destination = try #require(CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil))
-        CGImageDestinationAddImage(destination, image, nil)
+        let destination = try #require(CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil))
+        let properties = orientation.map { [kCGImagePropertyOrientation: $0] as CFDictionary }
+        CGImageDestinationAddImage(destination, image, properties)
         guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }
     }
 

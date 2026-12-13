@@ -177,7 +177,9 @@ final class JobQueue {
             running?.phase = .preparing
             try FileManager.default.createDirectory(
                 at: URL(filePath: job.outputPath).deletingLastPathComponent(), withIntermediateDirectories: true)
-            let request = try await client.send(job.command)
+            // HEIC and other formats the worker's Pillow can't open become PNG copies (off the main actor).
+            let command = try await Task.detached(priority: .userInitiated) { [job] in try job.workerCommand() }.value
+            let request = try await client.send(command)
             running?.workerRequest = request.id
             if cancelRequested { await client.cancelActiveWork() }
             for try await event in request.events {

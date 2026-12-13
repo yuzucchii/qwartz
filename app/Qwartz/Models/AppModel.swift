@@ -183,6 +183,25 @@ final class AppModel {
         }
     }
 
+    /// A History row waiting for the user to confirm Move to Trash. The dialog sits on HistoryView's root:
+    /// a dialog attached inside a context menu or `Menu` never appears.
+    private(set) var pendingTrash: HistoryItem?
+
+    func requestTrash(_ item: HistoryItem) { pendingTrash = item }
+
+    func cancelTrash() { pendingTrash = nil }
+
+    /// Moves `item` (or the pending row) to the Trash; a failure shows in the message banner.
+    func confirmTrash(_ item: HistoryItem? = nil) {
+        guard let item = item ?? pendingTrash else { return }
+        pendingTrash = nil
+        do {
+            try history.moveToTrash(item)
+        } catch {
+            queue.report(error)
+        }
+    }
+
     /// "Use as Init Image": Generate starts from this image.
     func useAsInitImage(_ url: URL) {
         generate.initImage = url

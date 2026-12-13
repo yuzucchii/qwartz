@@ -70,6 +70,35 @@ struct AppFlowTests {
         await app.stopWorker()
     }
 
+    @Test func heicReferencesAndInitImagesReachTheWorkerAsPNG() async throws {
+        let (app, output) = try makeApp()
+        await app.startWorker()
+        let photo = output.appending(path: "IMG_0001.HEIC")
+        try TestSupport.writeImage(width: 300, height: 200, to: photo, type: .heic, orientation: 6)
+        let model = try #require(app.model("qwen-image-2.1-turbo"))
+        let params = EditParams(
+            prompt: "make it green", negativePrompt: nil, seed: 7, steps: 2, guidance: nil, references: [photo.path],
+            maskPath: nil, autoMask: nil, strength: 0.6, outputResolution: 256, width: nil, height: nil,
+            outputPath: output.appending(path: "edit/out.png").path)
+        app.queue.enqueue([JobQueue.Job(model: model, lowRam: true, work: .edit(params))])
+        #expect(await TestSupport.eventually { !app.queue.isWorking })
+        #expect(app.queue.message == nil)
+        let result = try #require(app.queue.results.first)
+        #expect(result.job.editParams?.references == [photo.path], "History keeps the original photo")
+        let size = try #require(result.width.flatMap { w in result.height.map { (w, $0) } })
+        #expect(size.0 < size.1, "the photo is upright (EXIF orientation 6), so the output is portrait")
+
+        let generate = try jobs(app, steps: 2)
+        app.queue.enqueue(generate.map { job in
+            var job = job
+            if case .generate(var p) = job.work { p.initImage = photo.path; job.work = .generate(p) }
+            return job
+        })
+        #expect(await TestSupport.eventually { app.queue.results.count == 2 && !app.queue.isWorking })
+        #expect(app.queue.message == nil)
+        await app.stopWorker()
+    }
+
     @Test func useAsReferenceSwitchesToEdit() throws {
         let (app, output) = try makeApp()
         let older = output.appending(path: "older.png")

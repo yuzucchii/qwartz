@@ -51,7 +51,7 @@ struct HistoryView: View {
         }
         .toolbar {
             ToolbarItem {
-                Button { refresh() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
+                Button { Task { await refresh() } } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                     .help("Look for new images in the output folder")
             }
             ToolbarItem {
@@ -59,12 +59,22 @@ struct HistoryView: View {
                     .help("Show or hide the image details")
             }
         }
-        .task { refresh() }
+        .task { await refresh() }
+        .confirmationDialog(
+            "Move this image to the Trash?",
+            isPresented: Binding(get: { app.pendingTrash != nil }, set: { if !$0 { app.cancelTrash() } }),
+            presenting: app.pendingTrash
+        ) { item in
+            Button("Move to Trash", role: .destructive) { app.confirmTrash(item) }
+            Button("Cancel", role: .cancel) { app.cancelTrash() }
+        } message: { _ in
+            Text("The image, its .metadata.json and its mask go to the Trash, and it leaves History.")
+        }
     }
 
-    private func refresh() {
-        app.history.importFolder(app.settings.outputFolder)
-        app.history.removeMissing()
+    private func refresh() async {
+        await app.history.importFolder(app.settings.outputFolder)
+        await app.history.removeMissing()
     }
 }
 
@@ -96,7 +106,6 @@ private struct HistoryCell: View {
 private struct HistoryActions: View {
     @Environment(AppModel.self) private var app
     let item: HistoryItem
-    @State private var confirmTrash = false
 
     var body: some View {
         Button("Reuse Settings", systemImage: "arrow.uturn.backward") { app.reuse(item) }
@@ -106,12 +115,7 @@ private struct HistoryActions: View {
         Button("Copy Image", systemImage: "doc.on.doc") { copy() }
         Button("Reveal in Finder", systemImage: "folder") { NSWorkspace.shared.activateFileViewerSelecting([item.imageURL]) }
         Divider()
-        Button("Move to Trash…", systemImage: "trash", role: .destructive) { confirmTrash = true }
-            .confirmationDialog("Move this image to the Trash?", isPresented: $confirmTrash) {
-                Button("Move to Trash", role: .destructive) { trash() }
-            } message: {
-                Text("The image, its .metadata.json and its mask go to the Trash, and it leaves History.")
-            }
+        Button("Move to Trash…", systemImage: "trash", role: .destructive) { app.requestTrash(item) }
     }
 
     private func copy() {
@@ -120,14 +124,6 @@ private struct HistoryActions: View {
         var objects: [any NSPasteboardWriting] = [item.imageURL as NSURL]
         if let image = NSImage(contentsOf: item.imageURL) { objects.insert(image, at: 0) }
         board.writeObjects(objects)
-    }
-
-    private func trash() {
-        do {
-            try app.history.moveToTrash(item)
-        } catch {
-            app.queue.report(error)
-        }
     }
 }
 
@@ -187,7 +183,7 @@ private struct HistoryDetail: View {
     }
 }
 
-/// The actions as a menu button (the detail pane), so Move to Trash keeps its confirmation.
+/// The actions as buttons in the detail pane: Reuse Settings up front, the rest in a menu.
 private struct HistoryActionsMenu: View {
     @Environment(AppModel.self) private var app
     let item: HistoryItem

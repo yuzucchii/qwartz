@@ -7,6 +7,7 @@ real engine accepts too. Facts here come from docs/RECON.md (mflux 0.24.0).
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import tomllib
@@ -16,6 +17,8 @@ from pathlib import Path
 from typing import Callable
 
 from qwartz.protocol import EditParams, ErrorCode, GenerateParams, ProtocolError
+
+log = logging.getLogger(__name__)
 
 MAX_STEPS = 200
 RGBA_SUFFIXES = frozenset({".png", ".webp", ".tif", ".tiff"})
@@ -278,6 +281,9 @@ def scan_custom(models_dir: Path | None) -> tuple[list[ModelSpec], list[Unusable
             unusable.append(Unusable(entry.name, str(entry), str(e)))
         except OSError as e:
             unusable.append(Unusable(entry.name, str(entry), f"Qwartz can't read this folder: {e.strerror or e}."))
+        except Exception as e:  # one odd folder must never take the whole models list down
+            log.exception("scanning custom model %s", entry)
+            unusable.append(Unusable(entry.name, str(entry), f"Qwartz couldn't check this folder: {e}."))
     return specs, unusable
 
 
@@ -316,6 +322,8 @@ def _identify(folder: Path, name: str) -> tuple[str, str | None]:
         label = data.get("label") if isinstance(data.get("label"), str) else None
         base = data.get("base")
         if base is not None:
+            if not isinstance(base, str):
+                raise _NotUsable('qwartz.toml: base must be text, like base = "qwen-image-2.1".')
             if base not in MODELS:
                 known = ", ".join(sorted(MODELS))
                 raise _NotUsable(f'qwartz.toml: base "{base}" isn\'t a model Qwartz knows. Known: {known}.')
@@ -358,7 +366,7 @@ def _saved_bits(component: Path) -> int | None:
     try:
         level = json.loads((component / "model.safetensors.index.json").read_text())["metadata"]["quantization_level"]
         return int(level)
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
         return None
 
 

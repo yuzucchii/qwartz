@@ -41,7 +41,7 @@ struct ViewSmokeTests {
         host.display()
     }
 
-    @Test func historyRendersItsRows() throws {
+    @Test func historyRendersItsRows() async throws {
         let app = try makeApp()
         let folder = try TestSupport.temporaryDirectory()
         let image = folder.appending(path: "gen.png")
@@ -50,6 +50,29 @@ struct ViewSmokeTests {
         app.settings.outputFolderPath = folder.path
         app.section = .history
         render(app)
+        #expect(await TestSupport.eventually { app.history.items().count == 1 })
+    }
+
+    @Test func moveToTrashAsksFirst() async throws {
+        let app = try makeApp()
+        let image = try TestSupport.temporaryDirectory().appending(path: "gen.png")
+        try TestSupport.writePNG(width: 64, height: 64, to: image)
+        try JSONSerialization.data(withJSONObject: ["prompt": "a fox", "seed": 1])
+            .write(to: image.deletingPathExtension().appendingPathExtension("metadata.json"))
+        app.settings.outputFolderPath = image.deletingLastPathComponent().path
+        app.section = .history
+        // An off-screen window: a confirmation dialog presents as a sheet on it.
+        let window = NSWindow(
+            contentRect: NSRect(x: -20000, y: -20000, width: 1200, height: 800), styleMask: [.titled], backing: .buffered,
+            defer: false)
+        window.contentView = NSHostingView(rootView: ContentView().environment(app))
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+        #expect(await TestSupport.eventually { app.history.items().count == 1 })
+        app.requestTrash(app.history.items()[0])
+        #expect(await TestSupport.eventually(within: .seconds(5)) { window.attachedSheet != nil })
+        app.cancelTrash()
+        #expect(await TestSupport.eventually(within: .seconds(5)) { window.attachedSheet == nil })
         #expect(app.history.items().count == 1)
     }
 

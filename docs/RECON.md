@@ -358,6 +358,10 @@ These peaks match the 768² Turbo run in §8 (14.16 and 15.01 GB). Peak memory i
 - mflux converts `mask_image` to L and resizes it to the output's width and height. A mask painted on the first reference would therefore be stretched whenever the output's shape differed from it. With a painted mask, the app sends an explicit width and height: the first reference's shape at the chosen resolution, snapped to the model's multiple (`ImageSize.fitted(ratio:…)`). Without one, mflux's rule stands and the **last** reference sets the shape (§5).
 - The app writes the mask as an 8-bit grey PNG, `<output stem>.mask.png`, next to the output (white means repaint). Strokes are stored in 0…1 image coordinates from the top left, so window size doesn't matter. Reuse Settings on an edit can't rebuild strokes from the PNG, so the mask starts empty.
 
+### Image formats
+
+The worker opens references and init images with Pillow (mflux's `open_oriented`). Pillow 12 in the worker venv reads PNG, JPEG, WebP, AVIF, TIFF, BMP and GIF, but **not HEIC/HEIF**, the iPhone's default; `pillow-heif` isn't installed. ImageIO reads HEIC, so the app's own checks passed and the job failed in the worker. The queue now converts any image Pillow can't open into an upright PNG in `~/Library/Caches/Qwartz/converted` just before sending (`WorkerImage`). The job and History keep the original path.
+
 ## Appendix A: reproducing the API facts
 
 Run these from the repo root with the worker venv:
