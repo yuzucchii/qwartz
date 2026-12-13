@@ -11,7 +11,7 @@ struct AppFlowTests {
     private func makeApp(models: URL? = nil) throws -> (AppModel, URL) {
         let output = try TestSupport.temporaryDirectory()
         let modelsFolder = try models ?? TestSupport.temporaryDirectory()
-        let defaults = try #require(UserDefaults(suiteName: "QwartzTests-\(UUID().uuidString)"))
+        let defaults = try TestSupport.defaults()
         let settings = AppSettings(
             defaults: defaults,
             environment: [
@@ -330,7 +330,7 @@ struct AppFlowTests {
     }
 
     @Test func aMissingWorkerFolderIsExplained() async throws {
-        let defaults = try #require(UserDefaults(suiteName: "QwartzTests-\(UUID().uuidString)"))
+        let defaults = try TestSupport.defaults()
         let settings = AppSettings(defaults: defaults, environment: ["QWARTZ_WORKER_DIR": "/nonexistent/worker", "QWARTZ_NO_AUTOSTART": "1"])
         let app = AppModel(settings: settings)
         await app.startWorker()

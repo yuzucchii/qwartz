@@ -44,6 +44,9 @@ final class HistoryItem {
 
     var imageURL: URL { URL(filePath: imagePath) }
     var isEdit: Bool { kind == "edit" }
+    /// False once the row was deleted (History's refresh drops rows whose image is gone). A deleted row's
+    /// fields that weren't loaded yet can't be read: SwiftData traps.
+    var isLive: Bool { modelContext != nil && !isDeleted }
 
     /// The request that made this image, for Reuse Settings (nil for imported rows).
     var generateParams: GenerateParams? {
@@ -177,8 +180,8 @@ final class HistoryStore {
         return added
     }
 
-    /// Drops rows whose image is gone from a folder that's still there. When the folder itself is missing (an
-    /// unplugged drive, a link to one, a stale mount point) the rows are kept: Move to Trash removes them.
+    /// Drops rows whose image is gone. Rows whose image sits on a drive that isn't mounted, or behind a link
+    /// to one, are kept: they come back when the drive does.
     func removeMissing() async {
         let paths = items().map(\.imagePath)
         let missing = await Task.detached(priority: .utility) { Set(paths.filter(Self.isGone)) }.value
@@ -189,11 +192,20 @@ final class HistoryStore {
         save()
     }
 
-    nonisolated private static func isGone(_ path: String) -> Bool {
+    /// The image is missing and so is nothing that could come back: walking up from it, every missing
+    /// folder is an ordinary folder (deleted), not a volume under /Volumes or a link pointing nowhere.
+    nonisolated static func isGone(_ path: String) -> Bool {
         let files = FileManager.default
-        var isFolder: ObjCBool = false
-        let folder = URL(filePath: path).deletingLastPathComponent().path
-        return !files.fileExists(atPath: path) && files.fileExists(atPath: folder, isDirectory: &isFolder) && isFolder.boolValue
+        if files.fileExists(atPath: path) { return false }
+        var url = URL(filePath: path)
+        while !files.fileExists(atPath: url.path) {
+            if (try? files.destinationOfSymbolicLink(atPath: url.path)) != nil { return false }  // a link to nowhere
+            let parent = url.deletingLastPathComponent()
+            if parent.path == "/Volumes" { return false }  // a drive that isn't mounted
+            if parent.path == url.path { break }
+            url = parent
+        }
+        return true
     }
 
     /// Moves the image, its sidecar and its mask to the Trash, then deletes the row. If the image can't be

@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -20,6 +21,25 @@ enum TestSupport {
         let url = FileManager.default.temporaryDirectory.appending(path: "QwartzTests-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
+    }
+
+    /// A window that stays where it's put, off every screen (AppKit moves a titled window onto a screen when it
+    /// is created and again when it's ordered front, unless the frame isn't constrained).
+    final class OffscreenWindow: NSWindow {
+        convenience init(size: NSSize) {
+            self.init(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+            isReleasedWhenClosed = false
+            setFrameOrigin(NSPoint(x: -20000, y: -20000))
+        }
+
+        override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+    }
+
+    /// A settings suite stored in a temporary folder (a suite named by a path is kept at that path), so tests
+    /// leave nothing in ~/Library/Preferences. Pass the same `name` to reopen it, as after a relaunch.
+    static func defaults(_ name: String? = nil) throws -> UserDefaults {
+        let path = try name ?? temporaryDirectory().appending(path: "settings").path
+        return try #require(UserDefaults(suiteName: path))
     }
 
     static func fakeConfiguration(stepDelay: Double = 0.02, logFile: URL? = nil) -> WorkerConfiguration {

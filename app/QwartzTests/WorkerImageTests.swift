@@ -44,4 +44,19 @@ struct WorkerImageTests {
         #expect(!FileManager.default.fileExists(atPath: stale.path))
         #expect(FileManager.default.fileExists(atPath: recent.path))
     }
+
+    @Test func aCopyInUseIsntPruned() throws {
+        let folder = try TestSupport.temporaryDirectory()
+        let converted = folder.appending(path: "converted")
+        let first = folder.appending(path: "A.HEIC")
+        let second = folder.appending(path: "B.HEIC")
+        try TestSupport.writeImage(width: 32, height: 32, to: first, type: .heic)
+        try TestSupport.writeImage(width: 32, height: 32, to: second, type: .heic)
+        let old = try WorkerImage.readable(first.path, folder: converted)
+        try FileManager.default.setAttributes([.modificationDate: Date.now.addingTimeInterval(-31 * 86_400)], ofItemAtPath: old)
+        // One edit with both: A's month-old copy is reused, then B's conversion prunes the folder.
+        let reused = try WorkerImage.readable(first.path, folder: converted)
+        _ = try WorkerImage.readable(second.path, folder: converted)
+        #expect(reused == old && FileManager.default.fileExists(atPath: reused))
+    }
 }

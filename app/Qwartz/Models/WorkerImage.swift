@@ -38,7 +38,11 @@ enum WorkerImage {
         let key = SHA256.hash(data: Data("\(url.path)|\(modified.timeIntervalSince1970)".utf8))
             .prefix(6).map { String(format: "%02x", $0) }.joined()
         let target = folder.appending(path: "\(url.deletingPathExtension().lastPathComponent)-\(key).png")
-        if pixelSize(at: target) != nil { return target.path }  // a damaged copy is made again
+        if pixelSize(at: target) != nil {  // a damaged copy is made again
+            // Marked as used, so pruning (after another reference's conversion) keeps it for this job.
+            try? FileManager.default.setAttributes([.modificationDate: Date.now], ofItemAtPath: target.path)
+            return target.path
+        }
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
             let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
             let width = properties[kCGImagePropertyPixelWidth] as? Int,

@@ -157,7 +157,7 @@ struct HistoryTests {
     }
 
     @Test func reuseFillsTheRightForm() async throws {
-        let app = AppModel(settings: AppSettings(defaults: UserDefaults(suiteName: "QwartzTests-\(UUID())")!, environment: [:]))
+        let app = AppModel(settings: AppSettings(defaults: try TestSupport.defaults(), environment: [:]))
         let folder = try TestSupport.temporaryDirectory()
 
         let reference = try png(folder, "ref.png")
@@ -201,7 +201,7 @@ struct HistoryTests {
             try FileManager.default.removeItem(at: url)
         }
         let app = AppModel(
-            settings: AppSettings(defaults: UserDefaults(suiteName: "QwartzTests-\(UUID())")!, environment: [:]), history: store)
+            settings: AppSettings(defaults: try TestSupport.defaults(), environment: [:]), history: store)
         let folder = try TestSupport.temporaryDirectory()
         store.record(generateResult(try png(folder, "a.png")))
         store.record(generateResult(try png(folder, "b.png")))
@@ -267,7 +267,7 @@ struct HistoryTests {
     @Test func trashingARowRemovedMeanwhileDoesNothing() async throws {
         let store = HistoryStore(container: try HistoryStore.makeContainer(inMemory: true)) { _ in }
         let app = AppModel(
-            settings: AppSettings(defaults: UserDefaults(suiteName: "QwartzTests-\(UUID())")!, environment: [:]), history: store)
+            settings: AppSettings(defaults: try TestSupport.defaults(), environment: [:]), history: store)
         let image = try png(try TestSupport.temporaryDirectory(), "a.png")
         store.record(generateResult(image))
         app.requestTrash(try #require(store.items().first))
@@ -277,8 +277,42 @@ struct HistoryTests {
         #expect(app.pendingTrash == nil && store.items().isEmpty && app.queue.message == nil)
     }
 
+    @Test func rowsOfADeletedDayFolderAreDropped() async throws {
+        let store = HistoryStore.inMemory()
+        let output = try TestSupport.temporaryDirectory()
+        let day = output.appending(path: "2026-12-13")
+        try FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
+        store.record(generateResult(try png(day, "a.png")))
+        try FileManager.default.removeItem(at: day)  // a day's images deleted in Finder
+        await store.removeMissing()
+        #expect(store.items().isEmpty)
+    }
+
+    /// After a relaunch rows come back with their fields unloaded; one removed while its menu is open must not
+    /// be read (SwiftData traps on a deleted row's unloaded fields).
+    @Test func aRowRemovedMeanwhileIsLeftAlone() async throws {
+        let support = try TestSupport.temporaryDirectory()
+        let folder = try TestSupport.temporaryDirectory()
+        let image = try png(folder, "edit.png")
+        try json(["prompt": "make it blue", "seed": 5, "image_paths": ["/x/ref.png"]], to: folder.appending(path: "edit.metadata.json"))
+        do {
+            let first = HistoryStore.forApp(environment: [:], folder: support)
+            #expect(await first.importFolder(folder) == 1)
+        }
+        let store = HistoryStore.forApp(environment: [:], folder: support)
+        let app = AppModel(settings: AppSettings(defaults: try TestSupport.defaults(), environment: [:]), history: store)
+        let row = try #require(store.items().first)
+        app.requestTrash(row)
+        try FileManager.default.removeItem(at: image)
+        await store.removeMissing()
+        app.section = .history
+        app.reuse(row)
+        app.confirmTrash()
+        #expect(app.section == .history && app.pendingTrash == nil && store.items().isEmpty)
+    }
+
     @Test func finishedJobsReachHistory() async throws {
-        let app = AppModel(settings: AppSettings(defaults: UserDefaults(suiteName: "QwartzTests-\(UUID())")!, environment: [:]))
+        let app = AppModel(settings: AppSettings(defaults: try TestSupport.defaults(), environment: [:]))
         let image = try png(try TestSupport.temporaryDirectory(), "gen.png")
         app.queue.onFinished?(generateResult(image))
         #expect(app.history.items().map(\.imageURL) == [image])

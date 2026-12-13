@@ -7,7 +7,7 @@ import Testing
 @MainActor
 struct SettingsTests {
     private func settings(_ memoryGB: Double, defaults: UserDefaults? = nil) throws -> AppSettings {
-        let defaults = try defaults ?? #require(UserDefaults(suiteName: "QwartzTests-\(UUID().uuidString)"))
+        let defaults = try defaults ?? TestSupport.defaults()
         return AppSettings(defaults: defaults, environment: [:], physicalMemoryGB: memoryGB)
     }
 
@@ -36,7 +36,7 @@ struct SettingsTests {
     }
 
     @Test func savedChoicesWin() throws {
-        let defaults = try #require(UserDefaults(suiteName: "QwartzTests-\(UUID().uuidString)"))
+        let defaults = try TestSupport.defaults()
         let first = try settings(16, defaults: defaults)
         first.lowRam = false
         first.defaultGenerateModel = "custom:mine"

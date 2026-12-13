@@ -89,6 +89,22 @@ struct EditModelTests {
         #expect(form.size(of: url) == CGSize(width: 30, height: 40))
     }
 
+    @Test func symlinkedReferencesFollowTheirTarget() throws {
+        let folder = try TestSupport.temporaryDirectory()
+        let target = try reference(64, 48, in: folder, name: "target.png")
+        let link = folder.appending(path: "link.png")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        let form = EditModel()
+        form.add([link])
+        form.prompt = "make it green"
+        #expect(form.size(of: link) == CGSize(width: 64, height: 48))
+        try TestSupport.writePNG(width: 30, height: 40, to: target)
+        try FileManager.default.setAttributes([.modificationDate: Date.now.addingTimeInterval(5)], ofItemAtPath: target.path)
+        #expect(form.size(of: link) == CGSize(width: 30, height: 40))
+        try FileManager.default.removeItem(at: target)
+        #expect(form.problem(for: qwen())?.contains("can't be read") == true)
+    }
+
     @Test func maskRender() throws {
         let line = MaskStroke(points: [CGPoint(x: 0.1, y: 0.5), CGPoint(x: 0.9, y: 0.5)], width: 0.2, erases: false)
         let image = try #require(EditModel.renderMask([line], pixelSize: CGSize(width: 100, height: 50)))

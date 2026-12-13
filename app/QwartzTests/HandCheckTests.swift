@@ -5,7 +5,7 @@ import Testing
 @testable import Qwartz
 
 /// The plan's hand checks (Task 5 step 3, Task 10 step 1), as far as they can run inside the test process:
-/// the real screens in an off-screen window, driven through the right-click menu path, the dialog's buttons and
+/// the real screens in an off-screen window (it never appears on a display), driven through the right-click menu path, the dialog's buttons and
 /// Settings' switches. SwiftUI only takes clicks and drags in an active key window, which would take the user's
 /// focus, so these still need a person: selecting a grid cell, the detail pane's More menu and Reuse Settings
 /// button, the Settings pickers, and painting a mask with the mouse. Nothing here touches the user's screen,
@@ -15,7 +15,7 @@ struct HandCheckTests {
     // MARK: Harness
 
     private func makeApp(defaults: UserDefaults? = nil, history: HistoryStore? = nil, output: URL) throws -> AppModel {
-        let defaults = try defaults ?? #require(UserDefaults(suiteName: "QwartzTests-\(UUID().uuidString)"))
+        let defaults = try defaults ?? TestSupport.defaults()
         let settings = AppSettings(
             defaults: defaults,
             environment: [
@@ -41,13 +41,11 @@ struct HandCheckTests {
 
     /// An off-screen window showing `view`. Close it when done.
     private func window(_ view: some View, app: AppModel, size: NSSize = NSSize(width: 1200, height: 800)) -> NSWindow {
-        let window = NSWindow(
-            contentRect: NSRect(origin: NSPoint(x: -20000, y: -20000), size: size), styleMask: [.titled, .resizable],
-            backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
+        let window = TestSupport.OffscreenWindow(size: size)
         window.contentView = NSHostingView(rootView: view.environment(app).modelContainer(app.history.container))
         window.orderFrontRegardless()
         window.layoutIfNeeded()
+        #expect(window.frame.maxX < 0 && window.frame.maxY < 0, "the window stays off every screen: \(window.frame)")
         return window
     }
 
@@ -181,10 +179,10 @@ struct HandCheckTests {
     @Test func settingsAndHistorySurviveARelaunch() async throws {
         let output = try TestSupport.temporaryDirectory()
         let support = try TestSupport.temporaryDirectory()
-        let suite = "QwartzTests-\(UUID().uuidString)"
+        let suite = try TestSupport.temporaryDirectory().appending(path: "settings").path
         do {
             let app = try makeApp(
-                defaults: try #require(UserDefaults(suiteName: suite)),
+                defaults: try TestSupport.defaults(suite),
                 history: .forApp(environment: [:], folder: support), output: output)
             #expect(app.history.problem == nil)
             #expect(!app.settings.previewsByDefault && app.settings.lowRam, "16 GB defaults")
@@ -209,7 +207,7 @@ struct HandCheckTests {
         }
 
         let relaunched = try makeApp(
-            defaults: try #require(UserDefaults(suiteName: suite)),
+            defaults: try TestSupport.defaults(suite),
             history: .forApp(environment: [:], folder: support), output: output)
         #expect(relaunched.settings.previewsByDefault && !relaunched.settings.lowRam)
         #expect(relaunched.settings.idleUnloadMinutes == 30)

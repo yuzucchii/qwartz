@@ -16,7 +16,7 @@ struct ViewSmokeTests {
     }
 
     private func makeApp() throws -> AppModel {
-        let defaults = try #require(UserDefaults(suiteName: "QwartzTests-\(UUID().uuidString)"))
+        let defaults = try TestSupport.defaults()
         let settings = AppSettings(
             defaults: defaults,
             environment: ["QWARTZ_NO_AUTOSTART": "1", "QWARTZ_MODELS_DIR": "/nonexistent/models"])
@@ -62,10 +62,7 @@ struct ViewSmokeTests {
         app.settings.outputFolderPath = image.deletingLastPathComponent().path
         app.section = .history
         // An off-screen window: a confirmation dialog presents as a sheet on it.
-        let window = NSWindow(
-            contentRect: NSRect(x: -20000, y: -20000, width: 1200, height: 800), styleMask: [.titled], backing: .buffered,
-            defer: false)
-        window.isReleasedWhenClosed = false
+        let window = TestSupport.OffscreenWindow(size: NSSize(width: 1200, height: 800))
         window.contentView = NSHostingView(rootView: ContentView().environment(app))
         window.orderFrontRegardless()
         defer { window.close() }

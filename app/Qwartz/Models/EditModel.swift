@@ -66,7 +66,8 @@ final class EditModel {
     /// The pixel size as mflux sees it (EXIF orientation applied), or nil if the file can't be read.
     func size(of url: URL) -> CGSize? {
         // A fresh stat each time (URL resource values are cached per URL and would miss a change).
-        guard let modified = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        let file = url.resolvingSymlinksInPath().path  // a link's own date and existence say nothing of its image
+        guard let modified = (try? FileManager.default.attributesOfItem(atPath: file))?[.modificationDate] as? Date
         else { return nil }
         if let known = sizes[url], known.modified == modified { return known.size }
         let size = readSize(url)

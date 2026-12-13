@@ -157,6 +157,7 @@ final class AppModel {
     /// recorded carry their exact request; imported rows give what their sidecar had, and their model and
     /// steps only when the model is one Qwartz knows.
     func reuse(_ item: HistoryItem) {
+        guard item.isLive else { return }
         if let params = item.editParams {
             edit.apply(params, modelKey: item.modelKey)
             section = .edit
@@ -189,7 +190,9 @@ final class AppModel {
     /// a dialog attached inside a context menu or `Menu` never appears.
     private(set) var pendingTrash: HistoryItem?
 
-    func requestTrash(_ item: HistoryItem) { pendingTrash = item }
+    func requestTrash(_ item: HistoryItem) {
+        if item.isLive { pendingTrash = item }
+    }
 
     func cancelTrash() { pendingTrash = nil }
 
@@ -197,6 +200,7 @@ final class AppModel {
     func confirmTrash(_ item: HistoryItem? = nil) {
         guard let item = item ?? pendingTrash else { return }
         pendingTrash = nil
+        guard item.isLive else { return }  // already gone from History
         do {
             try history.moveToTrash(item)
         } catch {
