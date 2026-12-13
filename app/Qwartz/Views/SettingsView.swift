@@ -1,10 +1,12 @@
 import SwiftUI
 
-/// Settings: defaults for new forms, memory, the worker, custom models and the output folder.
+/// Settings: defaults for new forms, memory, the worker, Hugging Face, custom models and the output folder.
 struct SettingsView: View {
     @Environment(AppModel.self) private var app
     @State private var choosingWorker = false
     @State private var choosingOutput = false
+    @State private var token = ""
+    @State private var tokenProblem: String?
 
     var body: some View {
         @Bindable var settings = app.settings
@@ -61,6 +63,28 @@ struct SettingsView: View {
                 }
                 Button("Restart Worker to Apply") { Task { await app.restartWorker() } }
             }
+            Section("Hugging Face") {
+                LabeledContent("Account") {
+                    HStack {
+                        if app.library.checkingAccount { ProgressView().controlSize(.small) }
+                        Text(accountText).multilineTextAlignment(.trailing)
+                    }
+                }
+                Button("Check Account") { Task { await app.library.refreshWhoami() } }
+                    .disabled(app.library.checkingAccount)
+                SecureField("Token", text: $token, prompt: Text(app.library.hasToken ? "A token is saved" : "hf_…"))
+                HStack {
+                    Button("Save Token") { saveToken(token) }
+                        .disabled(token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("Clear Token") { saveToken(nil) }
+                        .disabled(!app.library.hasToken)
+                }
+                if let tokenProblem {
+                    Text(tokenProblem).font(.caption).foregroundStyle(.red)
+                }
+                Text("A token here overrides your `hf auth login`. It is stored in a private file until Qwartz is signed (Keychain then).")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section("Custom Models") {
                 LabeledContent("Folder") {
                     VStack(alignment: .trailing, spacing: 4) {
@@ -69,7 +93,7 @@ struct SettingsView: View {
                         Button("Open in Finder") { app.openModelsFolder() }
                     }
                 }
-                Text("Put a saved mflux model folder here, or a symlink to one. Qwartz finds the model it's based on from its name, its mflux_model.json, or a qwartz.toml with base = \"qwen-image-2.1\". It never changes anything in this folder.")
+                Text("Qwartz adds and removes only the folders it installed. Your own folders and links are never changed.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Output") {
@@ -90,9 +114,42 @@ struct SettingsView: View {
             if case .success(let url) = result { settings.workerDirectoryOverride = url.path }
         }
         .fileDialogMessage(Text("Choose the worker folder (the one with pyproject.toml and .venv)."))
+        .onAppear { app.library.readTokenState() }
+        .task {
+            // Asking who is signed in needs the network: not from a test host (QWARTZ_NO_AUTOSTART).
+            if app.autostartAllowed, app.library.whoami == nil { await app.library.refreshWhoami() }
+        }
         .background {
             Color.clear.fileImporter(isPresented: $choosingOutput, allowedContentTypes: [.folder]) { result in
                 if case .success(let url) = result { settings.outputFolderPath = url.path }
+            }
+        }
+    }
+
+    private var accountText: String {
+        let library = app.library
+        if let error = library.whoamiError { return error }
+        guard let whoami = library.whoami else {
+            return library.checkingAccount ? "Checking…" : (library.hasToken ? "A token is saved" : "Not checked yet")
+        }
+        switch (whoami.source, whoami.user) {
+        case ("settings", let user?): return "Signed in as \(user) (token from Settings)"
+        case ("settings", nil): return "Hugging Face rejected the token from Settings."
+        case ("login", let user?): return "Signed in as \(user) (from hf auth login)"
+        case ("login", nil): return "Hugging Face rejected the hf auth login token. Run hf auth login again."
+        default: return "Not signed in"
+        }
+    }
+
+    /// Saves (or, with nil, clears) the token, then checks the account with it.
+    private func saveToken(_ value: String?) {
+        tokenProblem = nil
+        Task {
+            do {
+                try await app.library.saveToken(value)
+                token = ""
+            } catch {
+                tokenProblem = "The token couldn't be saved: \(error.localizedDescription)"
             }
         }
     }

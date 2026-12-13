@@ -20,6 +20,12 @@ struct ContentView: View {
                 case .history:
                     HistoryView()
                         .modelContainer(app.history.container)
+                case .chat:
+                    ContentUnavailableView(
+                        "Chat", systemImage: AppSection.chat.icon,
+                        description: Text("Chat with a local model is coming in a later step of this build."))
+                case .models:
+                    ModelsView()
                 }
                 Divider()
                 StatusBar()

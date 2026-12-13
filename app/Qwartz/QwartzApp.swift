@@ -47,14 +47,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         app.autostartAllowed  // hosting tests, there's no main window and test windows come and go
     }
 
-    /// Give the worker a chance to finish cleanly (it cancels running work and frees the model).
+    /// Asks before quitting during an install (it pauses, and Resume picks it up), then gives the worker a chance to
+    /// finish cleanly (it cancels running work and frees the model).
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard app.client != nil else { return .terminateNow }
+        var pauseInstall = false
+        if let install = app.library.runningInstall {
+            let alert = NSAlert()
+            alert.messageText = "An install is running (\(Self.progress(of: install))). Quit and pause it?"
+            alert.informativeText = "Resume it from the Models screen. Files already downloaded are kept."
+            alert.addButton(withTitle: "Quit")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+            pauseInstall = true
+        }
+        guard pauseInstall || app.client != nil else { return .terminateNow }
         Task {
+            if pauseInstall { await app.library.pauseAll() }
             await app.stopWorker()
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
+    }
+
+    /// "4.1 of 6.0 GB".
+    private static func progress(of install: ModelLibrary.Install) -> String {
+        if case .running(let done, let total, _) = install.state, total > 0 {
+            return MemoryText.disk(done, of: total)
+        }
+        return MemoryText.disk(0, of: install.expectedBytes)
     }
 }
 

@@ -3,7 +3,7 @@ import Foundation
 import Observation
 
 /// The app owns the job queue (PROTOCOL.md): jobs run one at a time, each after making sure its model
-/// is loaded. Generate and Edit both add jobs here.
+/// is loaded. Generate and Edit both add jobs here, and the Models screen adds downloads of built-in models.
 @MainActor
 @Observable
 final class JobQueue {
@@ -11,6 +11,8 @@ final class JobQueue {
         enum Work: Sendable, Equatable {
             case generate(GenerateParams)
             case edit(EditParams)
+            /// The image worker's `download` of a built-in model into the Hugging Face cache: no load, no image.
+            case download(model: ModelInfo)
         }
 
         let id = UUID()
@@ -30,10 +32,17 @@ final class JobQueue {
 
         var isEdit: Bool { editParams != nil }
 
+        var isDownload: Bool {
+            if case .download = work { return true }
+            return false
+        }
+
+        /// The prompt; empty for a download.
         var prompt: String {
             switch work {
             case .generate(let p): p.prompt
             case .edit(let p): p.prompt
+            case .download: ""
             }
         }
 
@@ -41,20 +50,16 @@ final class JobQueue {
             switch work {
             case .generate(let p): p.seed
             case .edit(let p): p.seed
+            case .download: 0
             }
         }
 
+        /// Where the image goes; empty for a download.
         var outputPath: String {
             switch work {
             case .generate(let p): p.outputPath
             case .edit(let p): p.outputPath
-            }
-        }
-
-        fileprivate var command: WorkerCommand {
-            switch work {
-            case .generate(let p): .generate(p)
-            case .edit(let p): .edit(p)
+            case .download: ""
             }
         }
     }
@@ -108,7 +113,17 @@ final class JobQueue {
     var isWorking: Bool { running != nil || !pending.isEmpty }
 
     /// Output paths of queued and running jobs: their files don't exist yet, so new jobs must not reuse them.
-    var outputPaths: Set<String> { Set(pending.map(\.outputPath) + [running?.job.outputPath].compactMap { $0 }) }
+    var outputPaths: Set<String> {
+        Set((pending.map(\.outputPath) + [running?.job.outputPath].compactMap { $0 }).filter { !$0.isEmpty })
+    }
+
+    /// Whether a download of `key` is queued or running.
+    func isDownloading(_ key: String) -> Bool {
+        ([running?.job].compactMap { $0 } + pending).contains { job in
+            if case .download(let model) = job.work { return model.key == key }
+            return false
+        }
+    }
 
     var selectedResult: Result? {
         results.first { $0.id == selectedResultID } ?? results.first
@@ -174,6 +189,10 @@ final class JobQueue {
         do {
             let client = try await app.ensureWorker()
             try checkCancelled()
+            if case .download(let model) = job.work {
+                try await download(model, with: client, app: app)
+                return true
+            }
             running?.phase = .loadingModel
             // An idle unload may be running: wait for it, and honour a Cancel pressed meanwhile before loading.
             await app.finishUnloading()
@@ -214,7 +233,8 @@ final class JobQueue {
         } catch is JobCancelled {
             return true
         } catch WorkerError.exited(let exit) {
-            message = "\(exit.summary) The image wasn't finished. Restart the worker to continue."
+            let what = job.isDownload ? "The download wasn't finished." : "The image wasn't finished."
+            message = "\(exit.summary) \(what) Restart the worker to continue."
             return false
         } catch WorkerError.launchFailed(let why) {
             message = why
@@ -223,6 +243,21 @@ final class JobQueue {
             message = error.localizedDescription
             return true
         }
+    }
+
+    /// The image worker's `download`: progress shows as the job's phase. Afterwards the model list is read again,
+    /// so the model shows as cached (or, after a cancel, still not).
+    private func download(_ model: ModelInfo, with client: WorkerClient, app: AppModel) async throws {
+        running?.phase = .downloading(bytes: 0, total: model.defaultCheckpoint?.bytes ?? 0)
+        let request = try await client.send(.download(DownloadParams(model: model.key)))
+        running?.workerRequest = request.id
+        if cancelRequested { await client.cancelActiveWork() }
+        for try await event in request.events {
+            if case .downloadProgress(let bytes, let total) = event {
+                running?.phase = .downloading(bytes: bytes, total: total)
+            }
+        }
+        await app.downloadEnded()
     }
 
     /// Queued jobs that won't run: their painted masks go too.

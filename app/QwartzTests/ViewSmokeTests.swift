@@ -19,7 +19,8 @@ struct ViewSmokeTests {
         let defaults = try TestSupport.defaults()
         let settings = AppSettings(
             defaults: defaults,
-            environment: ["QWARTZ_NO_AUTOSTART": "1", "QWARTZ_MODELS_DIR": "/nonexistent/models"])
+            environment: ["QWARTZ_NO_AUTOSTART": "1", "QWARTZ_MODELS_DIR": "/nonexistent/models"],
+            tokenStore: MemoryTokenStore())
         // History imports from the output folder when it appears: never the real ~/Pictures/Qwartz.
         settings.outputFolderPath = try TestSupport.temporaryDirectory().path
         return AppModel(settings: settings)
@@ -31,6 +32,52 @@ struct ViewSmokeTests {
             app.section = section
             render(app)
         }
+    }
+
+    /// The Models screen with nothing in it, then with results, a selection, installed folders (Qwartz's, the
+    /// user's and a link), a paused install and one running.
+    @Test func modelsRendersEmptyAndPopulated() async throws {
+        let empty = try makeApp()
+        empty.section = .models
+        render(empty)
+
+        let hub = try TestSupport.makeFakeHub(chunk: 65536, delay: 0.005)
+        let models = try TestSupport.temporaryDirectory()
+        let app = AppModel(settings: try TestSupport.hubSettings(models: models, hub: hub))
+        app.settings.outputFolderPath = try TestSupport.temporaryDirectory().path
+        let library = app.library
+        try TestSupport.makeModelFolder(in: models, name: "qwen-image-2.1-mine")
+        try FileManager.default.createSymbolicLink(
+            at: models.appending(path: "linked"), withDestinationURL: TestSupport.makeModelFolder(
+                in: try TestSupport.temporaryDirectory(), name: "z-image-turbo-elsewhere"))
+        await library.select(repo: TestSupport.FakeHub.repo)
+        library.install(try #require(library.selected))
+        #expect(await TestSupport.eventually(within: .seconds(40)) { library.installs.isEmpty })
+        library.query = "qwen"
+        library.onlyRunnable = false
+        await library.search()
+        await library.select(repo: "digiflow/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit")
+        #expect(library.results.count == 3 && library.selected != nil)
+        #expect((library.scan?.installed.count ?? 0) >= 3)
+        app.section = .models
+        render(app)
+
+        // An install under way, and one paused behind it.
+        try hub.setPlan(chunk: 4096, delay: 0.03)
+        await library.select(repo: TestSupport.FakeHub.repo)
+        var copy = try #require(library.selected)
+        copy.folderName = "\(TestSupport.FakeHub.name)-copy"
+        library.install(copy)
+        #expect(await TestSupport.eventually {
+            if case .running(let done, _, _) = library.runningInstall?.state { return done > 0 }
+            return false
+        })
+        await library.refresh()
+        render(app)
+        await library.pauseAll()
+        await library.refresh()
+        #expect(library.scan?.paused.count == 1)
+        render(app)
     }
 
     @Test func settingsRenders() throws {

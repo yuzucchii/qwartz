@@ -4,7 +4,7 @@ import Observation
 
 /// The sidebar's sections. Kept in the app model so actions ("Use as Reference") can switch screens.
 enum AppSection: String, CaseIterable, Identifiable {
-    case generate, edit, history
+    case generate, edit, history, chat, models
     var id: String { rawValue }
 
     var title: String {
@@ -12,6 +12,8 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .generate: "Generate"
         case .edit: "Edit"
         case .history: "History"
+        case .chat: "Chat"
+        case .models: "Models"
         }
     }
 
@@ -20,6 +22,8 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .generate: "sparkles"
         case .edit: "paintbrush"
         case .history: "clock"
+        case .chat: "bubble.left.and.text.bubble.right"
+        case .models: "shippingbox"
         }
     }
 }
@@ -38,6 +42,8 @@ final class AppModel {
     let settings: AppSettings
     let queue: JobQueue
     let history: HistoryStore
+    /// The Models screen: search, installs and what the models folder holds (through the hub helper).
+    let library: ModelLibrary
     let generate = GenerateModel()
     let edit = EditModel()
 
@@ -66,13 +72,24 @@ final class AppModel {
     @ObservationIgnored private var sampler = SystemSampler()
     @ObservationIgnored private var starting = false
 
-    /// `history` defaults to an in-memory store (tests); the app passes `HistoryStore.forApp`.
-    init(settings: AppSettings, history: HistoryStore? = nil) {
+    /// `history` defaults to an in-memory store (tests); the app passes `HistoryStore.forApp`. `library` defaults to
+    /// one that moves removed models to the Trash.
+    init(settings: AppSettings, history: HistoryStore? = nil, library: ModelLibrary? = nil) {
         self.settings = settings
         self.history = history ?? .inMemory()
+        self.library = library ?? ModelLibrary(settings: settings)
         queue = JobQueue()
         queue.app = self
         queue.onFinished = { [weak self] result in self?.history.record(result) }
+        self.library.onChange = { [weak self] in
+            Task { await self?.modelsFolderChanged() }
+        }
+        self.library.onDownloadBuiltinImage = { [weak self] key in
+            Task { await self?.downloadBuiltinImage(key) }
+        }
+        self.library.workingSetBytes = { [weak self] in
+            self?.ready?.gpuWorkingSetGb.map { Int64($0 * 1e9) }
+        }
         generate.modelKey = settings.defaultGenerateModel
         generate.showPreviews = settings.previewsByDefault
         edit.modelKey = settings.defaultEditModel
@@ -145,6 +162,42 @@ final class AppModel {
             models = list
             unusableModels = unusable
         }
+    }
+
+    /// The Models screen installed or removed a folder: the image worker lists its models again, if it runs.
+    func modelsFolderChanged() async {
+        guard client != nil, workerState.isRunning else { return }
+        do {
+            try await refreshModels()
+        } catch {
+            queue.report(error)
+        }
+    }
+
+    /// Queues the image worker's `download` of a built-in image model (Models → Download), starting the worker
+    /// if needed. It waits its turn behind image jobs.
+    func downloadBuiltinImage(_ key: String) async {
+        if model(key) == nil {
+            do {
+                _ = try await ensureWorker()
+            } catch {
+                queue.report(error)
+                return
+            }
+        }
+        guard let model = model(key) else {
+            queue.message = "The image worker doesn't offer the model \(key). Restart the worker and try again."
+            return
+        }
+        guard !queue.isDownloading(key) else { return }
+        queue.enqueue([JobQueue.Job(model: model, lowRam: settings.lowRam, work: .download(model: model))])
+    }
+
+    /// A download job ended: the worker's list says whether the model is cached now, and so does the Models
+    /// screen's, once it has been read.
+    func downloadEnded() async {
+        try? await refreshModels()
+        if library.scan != nil { await library.refresh() }
     }
 
     /// "Use as Reference": the image becomes the one being edited, and the Edit screen opens.

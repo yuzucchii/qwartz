@@ -112,6 +112,8 @@ extension JobQueue.Job {
         case .edit(var params):
             params.references = try params.references.map { try WorkerImage.readable($0, folder: folder) }
             return .edit(params)
+        case .download(let model):
+            return .download(DownloadParams(model: model.key))
         }
     }
 }

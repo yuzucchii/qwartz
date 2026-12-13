@@ -163,7 +163,9 @@ final class AppSettings {
 
     func workerConfiguration() -> WorkerConfiguration? {
         guard let workerDirectory else { return nil }
+        // The Settings token reaches the image worker too, for built-in downloads (spec H).
         return WorkerConfiguration(
-            workerDirectory: workerDirectory, engine: effectiveEngine, logFile: logFile, modelsDirectory: customModelsFolder)
+            workerDirectory: workerDirectory, engine: effectiveEngine, logFile: logFile, modelsDirectory: customModelsFolder,
+            token: tokenStore.read())
     }
 }

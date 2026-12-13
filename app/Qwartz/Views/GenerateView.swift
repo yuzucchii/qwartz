@@ -168,7 +168,8 @@ struct ProgressPanel: View {
                 } else {
                     ProgressView().progressViewStyle(.linear)
                 }
-                Text(running.job.prompt).lineLimit(1).font(.caption).foregroundStyle(.secondary)
+                Text(running.job.isDownload ? "\(running.job.model.label), into the Hugging Face cache" : running.job.prompt)
+                    .lineLimit(1).font(.caption).foregroundStyle(.secondary)
             }
             .padding(12)
             .frame(maxWidth: 520)

@@ -112,6 +112,19 @@ enum MemoryText {
 
     /// The worker's `*_gb` fields are decimal gigabytes (PROTOCOL.md).
     static func worker(gb: Double) -> String { bytes(gb * 1e9) }
+
+    /// A download or folder size in decimal units, as Hugging Face and Finder show them: "6.0 GB", "200 KB".
+    static func disk(_ bytes: Int64) -> String {
+        bytes.formatted(.byteCount(style: .file, spellsOutZero: false))
+    }
+
+    /// "4.1 of 6.0 GB": both in the larger number's unit, with one decimal.
+    static func disk(_ done: Int64, of total: Int64) -> String {
+        let gigabytes = Double(max(done, total)) >= 1e9
+        let scale = gigabytes ? 1e9 : 1e6
+        let format = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(gigabytes ? 1 : 0))
+        return "\((Double(done) / scale).formatted(format)) of \((Double(total) / scale).formatted(format)) \(gigabytes ? "GB" : "MB")"
+    }
 }
 
 extension ProcessInfo.ThermalState {

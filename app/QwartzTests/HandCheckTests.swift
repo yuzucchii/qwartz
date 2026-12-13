@@ -25,7 +25,7 @@ struct HandCheckTests {
                 "QWARTZ_LOG_FILE": output.appending(path: "worker.log").path,
                 "QWARTZ_MODELS_DIR": "/nonexistent/models",
             ],
-            physicalMemoryGB: 16)
+            physicalMemoryGB: 16, tokenStore: MemoryTokenStore())
         settings.outputFolderPath = output.path
         return AppModel(settings: settings, history: history)
     }

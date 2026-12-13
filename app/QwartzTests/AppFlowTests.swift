@@ -20,7 +20,8 @@ struct AppFlowTests {
                 "QWARTZ_NO_AUTOSTART": "1",
                 "QWARTZ_LOG_FILE": output.appending(path: "worker.log").path,
                 "QWARTZ_MODELS_DIR": modelsFolder.path,
-            ])
+            ],
+            tokenStore: MemoryTokenStore())
         settings.outputFolderPath = output.path
         settings.lowRam = true
         return (AppModel(settings: settings), output)
@@ -48,6 +49,23 @@ struct AppFlowTests {
         #expect(app.model("custom:qwen-image-2.1-mine")?.base == "qwen-image-2.1")
         #expect(app.unusableModels.map(\.name) == ["mystery"])
         #expect(app.ready?.modelsDir == models.path)
+        await app.stopWorker()
+    }
+
+    /// Models → Download for a built-in image model: the image worker's `download` waits its turn in the queue,
+    /// starting the worker if needed, and leaves nothing loaded and no image.
+    @Test func aBuiltinImageDownloadRunsThroughTheQueue() async throws {
+        let (app, _) = try makeApp()
+        app.library.downloadBuiltinImage("z-image-turbo")
+        #expect(await TestSupport.eventually { app.model("z-image-turbo")?.defaultCheckpoint?.cached == true })
+        #expect(await TestSupport.eventually { !app.queue.isWorking })
+        #expect(app.loaded == nil && app.queue.results.isEmpty && app.queue.message == nil)
+        #expect(app.history.items().isEmpty)
+
+        // A key the worker doesn't know says so.
+        app.library.downloadBuiltinImage("no-such-model")
+        #expect(await TestSupport.eventually { app.queue.message?.contains("no-such-model") == true })
+        #expect(!app.queue.isWorking)
         await app.stopWorker()
     }
 

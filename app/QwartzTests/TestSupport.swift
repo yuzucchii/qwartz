@@ -100,6 +100,30 @@ enum TestSupport {
             baseEnvironment: base)
     }
 
+    /// Settings for a Models screen (`ModelLibrary`) whose hub helper answers from `--fake` fixtures and installs
+    /// with the fake `hf`, as `hubConfiguration` sets them up, with `models` as the models folder and a token kept
+    /// in memory. Nothing reaches the network, the user's token or the user's models folder.
+    @MainActor
+    static func hubSettings(models: URL, hub: FakeHub? = nil) throws -> AppSettings {
+        let configuration = try hubConfiguration(fixtures: hub?.fixtures ?? hubFixtures, environment: hub?.environment ?? [:])
+        var environment = configuration.baseEnvironment
+        environment["QWARTZ_WORKER_DIR"] = workerDirectory.path
+        environment["QWARTZ_MODELS_DIR"] = models.path
+        environment["QWARTZ_HUB_FIXTURES"] = configuration.fixtures?.path
+        environment["QWARTZ_HF_COMMAND"] = configuration.hfCommand
+        environment["QWARTZ_NO_AUTOSTART"] = "1"
+        environment["QWARTZ_TOKEN_FILE"] = try temporaryDirectory().appending(path: "hf_token").path
+        return AppSettings(defaults: try defaults(), environment: environment, tokenStore: MemoryTokenStore())
+    }
+
+    /// Whether some process holds the install lock in `folder` (PROTOCOL, install, "The install lock").
+    static func installLockHeld(in folder: URL) -> Bool {
+        let descriptor = open(folder.appending(path: ".qwartz-install.lock").path, O_RDONLY)
+        guard descriptor >= 0 else { return false }
+        defer { close(descriptor) }
+        return flock(descriptor, LOCK_SH | LOCK_NB) != 0
+    }
+
     /// A synthetic chat repo for installs: `config.json`, an index and three 200 kB shards, recorded the way
     /// `--fake` reads repos, beside links to the recorded ones; and the plan the fake `hf` follows to "download" it.
     struct FakeHub {

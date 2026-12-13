@@ -137,6 +137,7 @@ final class HistoryStore {
     /// Adds a finished job. A row for the same image is replaced.
     func record(_ result: JobQueue.Result) {
         let job = result.job
+        guard !job.isDownload else { return }  // a download makes no image
         if let old = item(at: result.url.path) { context.delete(old) }
         let row = HistoryItem(
             created: result.finishedAt, kind: job.isEdit ? "edit" : "generate", modelKey: job.model.key,
@@ -160,6 +161,8 @@ final class HistoryStore {
             row.references = params.references
             row.maskPath = params.maskPath
             row.paramsJSON = try? JSONEncoder().encode(params)
+        case .download:
+            return
         }
         context.insert(row)
         save()
