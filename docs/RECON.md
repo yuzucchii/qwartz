@@ -1,0 +1,266 @@
+# Recon (Milestone 0)
+
+Findings from reading the installed mflux source, run on 2026-12-13. Every API named here was checked against the installed package (`worker/.venv/lib/python3.13/site-packages/mflux`) with `inspect.signature` or by reading the code. Repo sizes come from the Hugging Face API at the revisions mflux pins.
+
+Anything marked **verify in M2** was read in code but not yet run with real weights.
+
+## 1. Machine
+
+| | |
+|---|---|
+| Model | MacBook Pro (Mac17,2), Apple M5 (4 performance and 6 efficiency cores) |
+| RAM | **16 GB** (`hw.memsize` = 17179869184) |
+| GPU working set | `mx.device_info()["max_recommended_working_set_size"]` = **12.7 GB** |
+| macOS | 27.2.1 (26B131), so the macOS 15 deployment target stands |
+| Xcode / Swift | Xcode 27.2 (27B52), Swift 6.4.2 |
+| Tools | `uv` 0.13.8 present, `git` present, Homebrew present. **`xcodegen` is missing** (needed in M3; installing it via Homebrew is system-wide, so it needs approval) |
+| Disk | 94 GB free of 926 GB (90% used) |
+| State at recon time | on battery (28%), 5.7 GB of swap in use, GPU 94% busy from another process |
+
+16 GB puts this Mac in the lowest tier. Model choice and memory policy are driven by that.
+
+## 2. Installed stack
+
+`worker/` is a uv project (`qwartz` package, `src/` layout) pinned to **Python 3.13.18** (uv-managed, which is python-build-standalone; this helps M6 packaging). mflux needs Python ≥ 3.11.
+
+| Package | Version | Note |
+|---|---|---|
+| mflux | **0.24.0** (latest; the brief assumed 0.21.0) | pinned `==0.24.0` |
+| mlx | 0.32.5 | mflux pins `>=0.32,<0.33` |
+| torch | 2.15.0 | hard dependency of mflux; 608 MB of the 1.2 GB venv |
+| huggingface-hub | 1.33.0 | `hf_xet` and `hf_transfer` both installed |
+| transformers | 5.24.1 | |
+
+Importing the Qwen-2.1 edit stack takes about 1.4 s warm.
+
+## 3. Scope: brief versus the user's direction
+
+The brief is Qwen-Image-2.1 only ("other models" are out of scope). The user's message (2026-12-13) supersedes that: Qwartz should cover the mflux families **z-image, qwen image, anima, iris, "dream lite", ming image and flux**, and it should **show the Mac's resources** in the GUI. Reliability matters more than looks for now.
+
+Consequences:
+- The "small model registry" in the brief becomes the core abstraction: a family adapter maps protocol requests to the right mflux class.
+- Qwen-Image-2.1 is still the first family to wire end to end (M2), because it has the richest feature set (text-to-image, edit, mask, RGBA).
+- **"dream lite" does not exist in mflux 0.24.0.** No module, alias, README or source text matches `dream.?lite`. The closest "lite" model in the registry is `fibo-lite` (`briaai/Fibo-lite`). See open question Q1.
+
+## 4. One API shape for every family
+
+None of the classes has separate `load` / `generate` functions (the brief's lead about Z-Image's `load`/`generate` does not hold in 0.24.0). Every family works the same way:
+
+```python
+model = SomeModel(quantize=None | 3..8, model_path="org/repo" | "/local/path" | None, model_config=ModelConfig.x(), ...)  # load (once)
+image = model.generate_image(seed=..., prompt=..., num_inference_steps=..., width=..., height=..., ...)                   # generate (many times)
+image.save(path=..., export_json_metadata=True)
+```
+
+- Construction resolves and downloads the weights, but **the parameters stay lazy** (`Qwen21Initializer.load_components`: "each one is read (and quantized) when a forward pass first needs it"). Real memory use appears on the first `generate_image`. `loaded` must therefore not report final memory.
+- `model_path` takes a Hugging Face `org/repo`, a local folder or `None` (meaning the registry repo). This is how pre-quantized community checkpoints load. Their bit depth comes from the saved metadata, so pass `quantize=None`.
+- `model_config` selects geometry, scheduler and defaults (for example the Turbo schedule). Always pass the factory for the entry the checkpoint was made from.
+
+### Families (Python entry points)
+
+All classes live under `mflux.models.<family>`. Default steps come from `mflux.cli.defaults.defaults.MODEL_INFERENCE_STEPS`. "img2img" means `image_path` and `image_strength` on `generate_image`.
+
+| Family | Class (module) | `ModelConfig` factory | Default steps | img2img | Edit / references | Mask | Output |
+|---|---|---|---|---|---|---|---|
+| Qwen-Image-2.1 | `QwenImage21` (`qwen21.variants.txt2img.qwen_image_21`) | `qwen_image_21()`, `qwen_image_21_turbo()` | 40 / Turbo 8 | yes | no | no | RGB |
+| Qwen-Image-2.1 edit | `QwenImage21Edit` (`qwen21.variants.edit.qwen_image_21_edit`) | same factories | 40 / Turbo 8 | via `strength` on the first reference | 1–10 `image_paths` | `mask_image`, `auto_mask` | **RGBA always** |
+| Qwen-Image 2512 | `QwenImage` (`qwen.variants.txt2img.qwen_image`) | `qwen_image()` | 20 | yes | `QwenImageEdit` (2509/2511) | no | RGB |
+| Z-Image | `ZImage` (`z_image.variants.z_image`) | `z_image_turbo()`, `z_image()` | Turbo 9 / base 50 | yes | no | no | RGB |
+| Anima | `Anima` (`anima.variants.txt2img.anima`) | `anima_turbo()`, `anima_aesthetic()`, `anima_base()` | 10 / 30 / 30 | no | no | no | RGB |
+| Iris 3B | `Iris` (`iris.variants.txt2img.iris`) | `iris_3b()` (turbo), `iris_3b_base()` | 4 / 100 | no | no | no | RGB (pixel-space, no VAE) |
+| Ming-Image 0.1 Design | `MingImage` (`ming_image.variants.ming_image`) | `ming_image_design()` | 12 | no | no | no | RGBA (`--flatten-alpha` in CLI) |
+| FLUX.1 | `Flux1`, `Flux1Kontext`, `Flux1Fill` (`flux.variants.*`) | `schnell()`, `dev()`, `krea_dev()`, `dev_kontext()`, `dev_fill()` | schnell 4 / dev 25 | yes | Kontext (1 image) | Fill | RGB |
+| FLUX.2 Klein | `Flux2Klein`, `Flux2KleinEdit` (`flux2.variants.*`) | `flux2_klein_4b()`, `flux2_klein_9b()`, … | 4 (base 50) | yes | `image_paths` | no | RGB |
+| FLUX.3 Klein | `Flux3Klein`, `Flux3KleinEdit` (`flux3.variants.*`) | `flux3_image_klein()`, `flux3_image_klein_base()` | 16 (base 50) | no | 1–10 `image_paths` | no | RGB |
+
+Exact constructor and `generate_image` signatures are reproducible with the snippet in Appendix A. Per-flag support across the CLIs is in `mflux-capabilities --format json` (schema 1), which is machine-readable and could drive the UI's per-family parameter panel.
+
+Constructor parameters that differ by family: `compute_precision` (Qwen-2.1, Z-Image, Anima, FLUX.2, FLUX.3), `small_text_encoder` (Qwen-2.1, FLUX.2), `lora_paths`/`lora_scales`/`bake_lora` (everything except Iris and Ming), `low_ram` and `text_encoder_quantize` (Ming only), `float32` (Z-Image).
+
+## 5. Qwen-Image-2.1 details
+
+### Weights and IDs
+
+| Registry key | Repo (pinned revision) | Aliases |
+|---|---|---|
+| `qwen-image-2.1` | `Qwen/Qwen-Image-2.1` @ `d26bb612…` | `qwen-2.1`, `qwen-image-21` |
+| `qwen-image-2.1-turbo` | `Qwen/Qwen-Image-2.1-Turbo` @ `fc13ba19…` | `qwen-2.1-turbo`, `qwen-image-21-turbo`, `qwen-image-turbo-21` |
+
+The brief's lead is confirmed: a `qwen-image-2.1-turbo` alias exists. Revisions come from `mflux.models.common.resolution.model_revisions.ModelRevisions.get(repo)` (the README cites `b3179ad`, but the code pins `d26bb61`).
+
+Original checkpoints (pinned revisions):
+- Base: 33.1 GB (text encoder 17.5, transformer 14.2, VAE 1.4).
+- Turbo: 32.4 GB (text encoder 17.5, transformer 14.2, VAE 0.7).
+- With `small_text_encoder=True`: the 17.5 GB `text_encoder` folder is skipped, but Qwen3.5-0.8B plus an adapter (about 2.1 GB) downloads instead.
+
+Pre-quantized checkpoints (sizes from the HF API):
+
+| Repo | Size | Text encoder | Vision tower + `lm_head` | Use |
+|---|---|---|---|---|
+| `mflux-community/qwen-image-2-1-turbo-mflux-q4` | **10.0 GB** | q4, 5.13 GB | **yes** (532 `visual.*`, 3 `lm_head`) | **default on 16 GB** |
+| `mflux-community/qwen-image-2-1-mflux-q4` | 10.6 GB | q4, 5.13 GB | yes | base (40 steps) on 16 GB |
+| `mflux-community/qwen-image-2-1-turbo-mflux-q8` | 17.8 GB | q8, 9.44 GB | yes (index pattern matches q4; not inspected) | 24–36 GB tier |
+| `mlx-community/Qwen-Image-2.1-mflux-q4` (the brief's lead) | 9.6 GB | q4, 4.26 GB | **no** (text-only export) | **text-to-image only**; cannot edit, auto-mask, enhance or verify |
+| `OsaurusAI/Qwen-Image-2.1-Turbo-mflux-4bit` | 10.6 GB | q4 | yes | alternative |
+
+The brief's leads are corrected here:
+- "Text encoder stays bf16 when you quantize" holds for `QwenImage21` (text-to-image) quantizing at load. `QwenImage21Edit` quantizes the text and vision encoder too, and the community q4/q8 repos above are edit exports with a quantized encoder.
+- "Prefer `mlx-community/Qwen-Image-2.1-mflux-q4` on low-RAM machines": prefer `mflux-community/qwen-image-2-1-turbo-mflux-q4` instead, because the mlx-community repo cannot run the edit pipeline.
+- "Dimensions probably multiples of 16": `QwenImage21LatentCreator.validate` (edit) requires **multiples of 32**. We use 32 for all of Qwen-2.1. Other families use `DIMENSION_STEP_PIXELS = 16`; check each in M2.
+- bf16 peak of about 46 GB at 1024² is confirmed by the README (text encoder resident). The README gives about 27 GB peak at q8 for the ControlNet; there is no published q4 number.
+
+### Which class for which screen
+
+`QwenImage21Edit` does text-to-image (no references), editing with 1–10 references, masks, auto-mask, strength, KV cache, step cache, enhance-prompt, verify, LoRA, and RGBA. `QwenImage21` adds only classic img2img (`image_path`, `image_strength`) and `step_cache_ratio`; its output is RGB.
+
+**Proposal:** run Qwen-2.1 through `QwenImage21Edit` for both Generate and Edit. On 16 GB only one model object fits, so using a single class avoids a reload when switching screens, and it gives transparency for free. Generate's "init image + strength" maps to `image_paths=[init]`, `strength=s`. That is not identical to `QwenImage21`'s img2img, because the reference also conditions the model (see Q4).
+
+### Edit parameters (`QwenImage21Edit.generate_image`)
+
+`seed, prompt, num_inference_steps=None, height=None, width=None, guidance=1.0, negative_prompt=None, image_paths=None, output_resolution=1024, use_kv_cache=True, mask_image=None, auto_mask=None, strength=1.0, use_step_cache=False, step_cache_threshold=0.12, enhance_prompt=False, verify=False, verify_retries=0, scheduler="linear"`
+
+- Up to 10 references; the first one is the one edited (mask, auto-mask and strength act on it). If width and height are omitted, the **last** reference sets the aspect ratio and `output_resolution` sets the pixel budget.
+- `auto_mask` is a text description ("the red shirt"), not a bool. The protocol field becomes a string or null.
+- `use_step_cache` needs `use_kv_cache` and skips nothing under 10 steps, so it does nothing for Turbo (8 steps) or viggle (6 steps). The UI should disable it there.
+- `enhance_prompt` and `verify` use the text encoder's own `lm_head` (1.2 GB bf16, 0.66 GB q8; about 0.3 GB at q4, an estimate). No extra download. The head is read lazily on first use. `model.rewrite_prompt(prompt, images)` shows the rewrite without generating.
+- Turbo rejects `guidance != 1` and any scheduler other than `"linear"` (`Qwen21TurboScheduler.check_generate`).
+
+### viggle_turbo
+
+`ViggleTurboScheduler` is registered as `"viggle_turbo"` when `mflux.models.qwen21.model.qwen21_scheduler` is imported. It requires exactly **6 steps**, is valid only on the **base** model (Turbo rejects it), and needs Viggle's distilled LoRA passed as `lora_paths=[...]`. **mflux does not name or download that LoRA anywhere**: no repo ID in the source. Without it, the scheduler runs the base model on 6 nodes, which looks bad. See Q5.
+
+### Small text encoder
+
+`small_text_encoder=True` replaces the 8B Qwen3-VL encoder with Qwen3.5-0.8B plus a 158M adapter (`AiArtLab/zen-image-edit`). It is English only, numerals in rendered text can come out wrong, and auto-mask, enhance-prompt and verify raise errors with it. It could be the escape hatch if the q4 encoder doesn't fit at 16 GB. Prompt embeddings are cached per prompt in `model.prompt_cache`.
+
+## 6. Progress, preview and cancel (all families)
+
+Every family's model has `model.callbacks` (a `CallbackRegistry`). `register(obj)` subscribes `obj` by duck typing (`mflux/callbacks/callback.py`):
+
+```python
+call_before_loop(seed, prompt, latents, config, canny_image=None, depth_image=None, control_images=None)
+call_in_loop(t, seed, prompt, latents, config, time_steps)      # may add a `denoised=` parameter to opt in
+call_after_loop(seed, prompt, latents, config)
+call_interrupt(t, seed, prompt, latents, config, time_steps)    # only on KeyboardInterrupt
+```
+
+I checked the loops of every family listed in §4 (FLUX.3 runs its loop in `flux3/variants/flux3_klein_core.py`). Each calls `ctx.before_loop` once and `ctx.in_loop(t, latents)` once per step, and catches only `KeyboardInterrupt`.
+
+- **Progress:** `call_in_loop` gives `t` (0-based) and `config.num_inference_steps`. In `in_loop`, `latents` is still lazy (the loop runs `mx.eval(latents)` after the callbacks). Our callback should call `mx.eval(latents)` itself so step timing and ETA are real; the loop's own eval then does nothing.
+- **Cancel between steps:** raise `mflux.utils.exceptions.StopImageGenerationException` from `call_in_loop` (or `call_before_loop`). It propagates out of `generate_image`, because nothing in the loops catches it (the edit model's `except Exception` only guards the optional prompt rewrite). Worst-case latency is one step. **Worker restart is not needed to cancel**, and the model stays loaded.
+- **Preview:** `StepwiseHandler` shows how: `latent_creator.unpack_latents(...)` followed by `vae.decode(...)` (or `vae.decode_packed_latents` for FLUX.2; Iris has no VAE). A full VAE decode every step costs time and memory, so previews should be opt-in, every N steps, and probably off on 16 GB (see §8).
+- `config.time_steps` is a tqdm bar; it writes to stderr, which the stdout guard covers.
+
+## 7. Downloads and loading
+
+- `PathResolution.resolve(path, patterns)` (in `mflux.models.common.resolution.path_resolution`) uses a local folder, then a **complete** HF-cached snapshot, then `snapshot_download(repo_id, allow_patterns=..., revision=ModelRevisions.get(repo))`. Patterns come from each family's weight definition (`Qwen21WeightDefinition.get_download_patterns()`, `ZImageWeightDefinition…` and so on). Saved mflux exports add `[0-9]*.safetensors` shard patterns.
+- **Plan:** `downloads.py` calls `huggingface_hub.snapshot_download` with the same patterns and revision **before** constructing the model. It uses `dry_run=True` first to get the file list and total bytes for the disk-space check, then `tqdm_class=` for byte progress. When `PathResolution` then runs during construction it finds the complete snapshot and does not download. Byte progress through `hf_xet` is to be **verified in M2**.
+- `ModelRevisions` pins only the official repos. For community repos (`mflux-community/…`), our registry should pin a revision itself for reproducibility.
+- The HF cache (`~/.cache/huggingface/hub`) has **no image weights yet**. The `Qwen--Qwen-Image-2.1` and `vanch007--…Heretic…` folders are empty 4 KB stubs.
+- mflux's own cache is `~/Library/Caches/mflux` (`MFLUX_CACHE_DIR`; LoRAs in `…/loras`). The small text encoder adapter goes there.
+
+## 8. Memory: quantization, low-RAM, reporting
+
+### Quantization
+
+`quantize=` (CLI `-q`) accepts 3, 4, 5, 6 or 8 (`QUANTIZE_CHOICES`) and quantizes at load: `WeightApplier.apply_and_quantize` with each weight definition's `quantization_predicate`. The original weights download in full first, so quantizing Qwen-2.1 at load means a 32–33 GB download. Pre-quantized repos avoid that and are what the 16 GB tier should use.
+
+### What `--low-ram` does in the CLI
+
+`CallbackManager._register_memory_saver` and `MemorySaver`:
+- set `mx.set_cache_limit(1 GB)`, clear the cache and reset the peak, and turn on tiled VAE decode (`model.tiling_config = TilingConfig()` from `mflux.models.common.vae.tiling_config`);
+- **delete the text encoder after encoding** (`model.text_encoder = None`, and so on);
+- delete the transformer after the loop unless there are several seeds.
+
+**Important for a long-lived worker:** even *without* `--low-ram`, the CLI registers a `MemorySaver` that drops the text encoders after every encode ("they are never needed post-encode"). A worker must **not** register `MemorySaver`. Otherwise the second prompt fails ("The text encoder was released by the memory saver; reload the model for a new prompt.").
+
+**Worker low-RAM policy (proposal):** apply the cheap parts ourselves, which are the cache limit (`mx.set_cache_limit`), tiled VAE (`model.tiling_config = TilingConfig(vae_decode_tile_size=512)`) and `gc.collect()` plus `mx.clear_cache()` after each job. Leave every module resident. Whether a q4 Qwen-2.1 (about 10 GB of weights) plus activations at 1024² fits under the 12.7 GB working set is **the M2 measurement**. If it doesn't, the options are: drop the text encoder after encoding and rebuild the model on the next new prompt (the prompt cache makes repeat seeds free; weights load lazily from an mmap'd SSD file), use `small_text_encoder`, or cap the resolution.
+
+### Memory reporting (MLX 0.32.5)
+
+Top-level functions: `mx.get_active_memory()`, `mx.get_peak_memory()`, `mx.get_cache_memory()`, `mx.reset_peak_memory()`, `mx.set_cache_limit()`, `mx.set_memory_limit()`, `mx.set_wired_limit()`, `mx.clear_cache()`, and `mx.device_info()` (`memory_size`, `max_recommended_working_set_size`, `architecture`, `device_name`). The deprecated `mx.metal.get_active_memory` still exists; we won't use it. All return bytes.
+
+### RGBA and metadata
+
+- RGBA comes only from `QwenImage21Edit` (always 4 channels; the prompt decides whether the alpha is transparent) and from Ming. `QwenImage21` decodes RGB (the VAE's alpha channel carries masks, not content). The output must be PNG, WebP or TIFF to keep alpha.
+- `GeneratedImage.save(path, export_json_metadata=True)` writes `<path minus extension>.metadata.json` next to the image, and also embeds the metadata in the file (EXIF and PNG text) unless `ImageUtil.embed_metadata_enabled` is false (the CLI's `--no-exif`). The metadata records seed, steps, guidance, quantization, LoRAs, step cache, scheduler, small encoder and so on, which is enough for "Reuse settings".
+
+## 9. Resource monitoring (Swift side, no root needed)
+
+Each of these was checked on this Mac:
+
+| Metric | Source |
+|---|---|
+| GPU utilization | IOKit `IOAccelerator` → `PerformanceStatistics` → `Device Utilization %`, `Renderer Utilization %`, `In use system memory` |
+| Memory used, wired, compressed | `host_statistics64(HOST_VM_INFO64)` (`vm_statistics64`; page size 16 KB) |
+| Memory pressure | `kern.memorystatus_vm_pressure_level` sysctl (1 normal, 2 warn, 4 critical), or `DispatchSource.makeMemoryPressureSource` |
+| Swap | `vm.swapusage` sysctl (`xsw_usage`) |
+| CPU per core | `host_processor_info(PROCESSOR_CPU_LOAD_INFO)` tick deltas |
+| Worker process memory | `proc_pid_rusage(pid, RUSAGE_INFO_V4)` → `ri_phys_footprint` (the worker is our child process) |
+| MLX active, cache, peak | from the worker over the protocol (`mx.get_*_memory`) |
+| Thermal | `ProcessInfo.thermalState` and its notification |
+| Battery, power source | `IOPSCopyPowerSourcesInfo` (IOKit power sources) |
+| Disk free | `URLResourceValues.volumeAvailableCapacityForImportantUsage` (output folder and HF cache volume) |
+
+Not available without root: `powermetrics` (GPU or package power, ANE), so it's out of scope.
+
+mflux's `BatterySaver` (stop below N% when on battery) is CLI-only. The app can apply its own battery policy from IOKit power sources instead.
+
+## 10. Proposed RAM-tier defaults
+
+Sizes are download sizes, roughly the resident weight size for pre-quantized repos. "Fits" is judged against the 12.7 GB GPU working set on a 16 GB machine and is **to be confirmed by measurement in M2**.
+
+| Tier | Default model | Other models that should work |
+|---|---|---|
+| **≤ 16 GB** (this Mac) | Qwen-2.1 **Turbo q4** (`mflux-community/qwen-image-2-1-turbo-mflux-q4`, 10.0 GB), low-RAM policy on, max 1024 px, no previews | Z-Image Turbo q4 (5.9 GB), Anima q4 or q8 (3.1 / 4.0 GB), Iris 3B Turbo q4 or q8 (5.0 / 8.0 GB), FLUX.2 Klein 4B q4 (4.6 GB), FLUX.3 Klein q4 (5.3 GB), FLUX.1 schnell q4 (9.6 GB, tight). **Not viable:** Ming q4 (13.5 GB), Qwen-Image 2512 q4 (27.6 GB) |
+| 24–36 GB | Qwen-2.1 Turbo or base **q8** (17.8 GB) | everything above at q8; Ming q4 or q8 |
+| ≥ 48 GB | bf16 allowed (Qwen-2.1 peak about 46 GB) | originals with quantize-at-load |
+
+On M1-family chips (`machdep.cpu.brand_string` contains "M1"), pass `compute_precision=mx.float16` to the classes that accept it. This Mac is an M5, so bf16 stays the default.
+
+## 11. How the brief's leads held up
+
+| Lead | Finding |
+|---|---|
+| `mflux-generate-qwen-2.1` with t2i, img2img and `-q 4/8` | Confirmed (`QwenImage21`). |
+| Text encoder stays bf16 when quantizing | True for `QwenImage21` quantizing at load. Not true for `QwenImage21Edit` or the community q4/q8 exports. |
+| `-edit` with 10 refs, RGBA, KV cache, mask, auto-mask, strength, enhance-prompt, verify, step cache | Confirmed (`QwenImage21Edit`). `auto_mask` is a text description, not a bool. |
+| `--scheduler viggle_turbo`, 6 steps | Confirmed: base model only, exactly 6 steps, LoRA not supplied by mflux. |
+| Z-Image `load`/`generate` for Python callers | Not in 0.24.0. All families use constructor plus `generate_image`. |
+| 7.1B DiT plus 8B Qwen3-VL; base 40 steps, Turbo 8 | Confirmed. |
+| Up to 2048×2048, multiples of 16 | 2048² works (README: q8 plus VAE tiling). Qwen-2.1 needs **multiples of 32**. |
+| `--low-ram`, `--compute-precision float16` | Exist. Low-RAM is CLI wiring (§8); compute precision is a constructor argument. |
+| Weights `mflux-community/qwen-image-2-1-mflux-bf16` | Not checked. The original `Qwen/Qwen-Image-2.1` is the bf16 source mflux uses. |
+| `mlx-community/Qwen-Image-2.1-mflux-q4` for low RAM | Exists (9.6 GB) but is **text-only**. Use `mflux-community/qwen-image-2-1-turbo-mflux-q4`. |
+| `qwen-image-2.1-turbo` alias | Confirmed. |
+| bf16 peak about 46 GB | Confirmed by README. |
+| Metadata JSON next to each image | Confirmed (`export_json_metadata=True` gives `*.metadata.json`). |
+
+## 12. Protocol changes this implies
+
+These are drafted in [PROTOCOL.md](PROTOCOL.md):
+- `load` takes `family`, `model` (registry key), `checkpoint` (repo or path), `quantize` and `low_ram`, instead of the bare `variant`.
+- `loaded` cannot report final memory, because weights are lazy. Memory goes in a separate `stats` event, which the worker also sends after each job.
+- `edit.auto_mask` becomes a string or null. Add `use_kv_cache`, `use_step_cache`, `enhance_prompt` and `verify`.
+- Cancel stays in the worker (exception between steps); no restart.
+
+## 13. Open questions
+
+1. **"dream lite":** it isn't in mflux 0.24.0. Which model do you mean? A Hugging Face link would settle it. Possibly `fibo-lite`, or something mflux doesn't support yet.
+2. **Default model on 16 GB:** Qwen-2.1 Turbo q4 (10 GB, tight; whether it fits is measured in M2) or Z-Image Turbo q4 (5.9 GB, comfortable) as the out-of-the-box default? Recommendation: Qwen-2.1 Turbo q4 if M2 shows it fits without heavy swapping, otherwise Z-Image Turbo q4.
+3. **xcodegen:** may I install it with `brew install xcodegen` (system-wide) before M3?
+4. **Qwen-2.1 single class:** OK to use `QwenImage21Edit` for both Generate and Edit (one resident model, RGBA available), with Generate's init image mapped to edit `strength`? The alternative is loading `QwenImage21` for classic img2img, which costs a full model swap on 16 GB.
+5. **viggle_turbo LoRA:** mflux doesn't ship or name it. Do you have the file (or the repo ID)? Without it, the "Base + viggle_turbo" variant should stay hidden.
+6. **Family order after Qwen-2.1:** proposed Z-Image, then FLUX.2/FLUX.3 Klein, then Anima, then Iris, then FLUX.1. Ming waits for a 24 GB+ Mac (its q4 is 13.5 GB).
+7. **Git:** the brief asks for a commit per milestone, and the folder isn't a repo yet. I'll `git init` and commit at the end of each milestone on `main`, local only, unless you say otherwise.
+
+## Appendix A: reproducing the API facts
+
+Run these from the repo root with the worker venv:
+
+```sh
+worker/.venv/bin/mflux-capabilities --format json > /tmp/caps.json         # flags each CLI honours
+worker/.venv/bin/python -c 'import inspect; from mflux.models.qwen21.variants.edit.qwen_image_21_edit import QwenImage21Edit as C; print(inspect.signature(C.generate_image))'
+worker/.venv/bin/python -c 'from mflux.models.common.config.model_config import AVAILABLE_MODELS as A; [print(k, v.model_name, v.aliases) for k, v in A.items()]'
+worker/.venv/bin/python -c 'import mlx.core as mx; print(mx.device_info())'
+```
