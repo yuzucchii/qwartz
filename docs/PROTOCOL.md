@@ -1,10 +1,16 @@
 # Worker protocol (v1)
 
-This file is the **single source of truth** for the app↔worker protocol. Change it first, then `worker/src/qwartz/protocol.py` (and `server.py`) and the Swift `WorkerClient`. The worker's tests (`worker/tests/`) exercise every rule below with the fake engine.
+This file is the **single source of truth** for how the app talks to its Python processes:
+- the **image worker** (`python -m qwartz --role image`, mflux), the sections from Transport to Commands;
+- the **chat worker** (`python -m qwartz --role chat`, mlx-lm), which uses the same envelope with its own commands ([Chat worker](#chat-worker));
+- the one-shot **hub helper** (`python -m qwartz.hub`), which searches Hugging Face and installs models ([Hub helper](#hub-helper-one-shot-python--m-qwartzhub)).
+
+Change this file first, then `worker/src/qwartz/protocol.py` (and `server.py`, `hub.py`) and the Swift `WorkerClient` and `HubClient`. The worker's tests (`worker/tests/`) exercise every rule below with the fake engines, the fake hub backend and a fake `hf`.
 
 ## Transport
 
-- The app launches `worker/.venv/bin/python -m qwartz [--engine mflux|fake]` directly, with no shell and no `uv`. `--engine fake` speaks the same protocol but draws placeholder images (`--fake-step-delay SECONDS`, default 0.05).
+- The app launches `worker/.venv/bin/python -m qwartz [--role image|chat] [--engine …]` directly, with no shell and no `uv`. `--role` defaults to `image`. `--engine` takes `mflux` or `fake` for the image role and `mlxlm` or `fake` for the chat role; any other pair exits with code 2 (an argparse error) before `ready`.
+- `--engine fake` speaks the same protocol without weights: the image role draws placeholder images and the chat role streams a fixed reply ([Fake chat engine](#fake-chat-engine---engine-fake)). `--fake-step-delay SECONDS` sets the pause per image step (default 0.05) or per chat word (default 0.02).
 - **stdin:** requests. **stdout:** events. Both are JSON Lines: one UTF-8 JSON object per line, `\n`-terminated. The worker flushes after every event.
 - Split lines on the `\n` byte only. The worker writes non-ASCII text unescaped (`ensure_ascii=False`), so a string can contain U+2028, U+2029 or U+0085, which line APIs such as Swift's `AsyncLineSequence` treat as line breaks.
 - **stderr:** human-readable logs only (Python logging, tqdm bars, `print`, tracebacks). The app writes it to a rolling log file and never parses it.
@@ -20,6 +26,8 @@ Every message has `"v": 1`.
 - Paths are absolute POSIX paths. The app chooses every output path, and the worker creates missing parent folders.
 
 ## Concurrency
+
+This is the image worker's table. The chat worker's is in [Chat worker](#chat-worker). A command that isn't in the worker's own table gets `unknown_command`: `chat` sent to the image worker, or `generate` sent to the chat worker.
 
 | Kind | Commands | Behaviour |
 |---|---|---|
@@ -38,12 +46,12 @@ Every message has `"v": 1`.
 
 ```json
 → {"v":1,"id":"1","cmd":"hello"}
-← {"v":1,"id":"1","event":"ready","protocol":1,"pid":4242,"families":["qwen21","z_image"],
+← {"v":1,"id":"1","event":"ready","protocol":1,"pid":4242,"role":"image","families":["qwen21","z_image"],
    "engine":"mflux","mflux":"0.24.0","mlx":"0.32.5","python":"3.13.18","chip":"Apple M5","ram_gb":16,"gpu_working_set_gb":12.7,
    "models_dir":"/Users/me/.config/qwartz/models"}
 ```
 
-`engine` is `"mflux"` or `"fake"`. With the fake engine, `mflux` and `mlx` are null. `models_dir` is the custom models folder the worker scans (see `models`), or null when it scans none. The worker gets it from `--models-dir PATH`; run by hand without that flag, it uses `$XDG_CONFIG_HOME/qwartz/models`, else `~/.config/qwartz/models`.
+`role` is `"image"` here and `"chat"` for the chat worker. `engine` is `"mflux"` or `"fake"`. With the fake engine, `mflux` and `mlx` are null. `models_dir` is the custom models folder the worker scans (see `models`), or null when it scans none. The worker gets it from `--models-dir PATH`; run by hand without that flag, it uses `$XDG_CONFIG_HOME/qwartz/models`, else `~/.config/qwartz/models`.
 
 ### models
 
@@ -54,10 +62,10 @@ Every message has `"v": 1`.
      "guidance":false,"guidance_range":null,"modes":["img2img","txt2img"],"size_multiple":16,
      "min_size":128,"max_size":2048,"max_references":0,"rgba":false,
      "checkpoints":[{"repo":"mflux-community/z-image-turbo-mflux-q4","revision":"f427e257…","bits":4,"bytes":5902988435,"cached":false}],
-     "custom":false,"base":null},
+     "custom":false,"base":null,"resident_gb":2.3,"peak_gb":6.6},
     {"key":"custom:Qwen-Image-2.1-Heretic-mlx-4bit","family":"qwen21","label":"Qwen-Image-2.1-Heretic-mlx-4bit","default_steps":40,…,
      "checkpoints":[{"repo":"/Users/me/models/Qwen-Image-2.1-Heretic-mlx-4bit","revision":null,"bits":4,"bytes":10282147581,"cached":true}],
-     "custom":true,"base":"qwen-image-2.1"},
+     "custom":true,"base":"qwen-image-2.1","resident_gb":10.3,"peak_gb":15.0},
     …],
    "unusable":[{"name":"my-flux-finetune","path":"/Users/me/.config/qwartz/models/my-flux-finetune",
                 "problem":"Based on FLUX, which Qwartz doesn't support yet."}]}
@@ -66,9 +74,13 @@ Every message has `"v": 1`.
 - `modes` is a subset of `txt2img`, `img2img` (generate with `init_image`), `edit` and `mask` (edit with `mask_path` or `auto_mask`).
 - `guidance: false` means the model runs without CFG. The app must then send `guidance: null` and no negative prompt.
 - The first checkpoint is the default. `cached` says whether its weights are complete on disk.
-- **Custom models** come from the folder in `ready.models_dir`, scanned again on every `models` request. Each folder in it, or symlink to a folder, is one candidate; hidden entries and files are ignored. A usable one is listed with key `custom:<folder name>`, `custom: true`, `base` (the built-in model it was made from) and that model's rules (sizes, steps, guidance, modes). Its one checkpoint is its own folder (resolved through symlinks), with `bits` from the saved quantization and `bytes` the size of its `.safetensors` files. Built-in models have `custom: false` and `base: null`.
-- How the base is found, first match wins: `qwartz.toml` in the folder (`base = "<registry key>"`, optional `label = "…"`); `mflux_model.json` (`base_model`, else `model_name` when it is a registry key or one of its aliases, compared without case and with spaces or underscores read as hyphens); then the folder name (a ControlNet name is unusable before this search), searched for mflux's names for each model (`qwen-image-2.1-turbo`, `qwen-image-2.1`, `z-image-turbo` and their aliases; turbo names win).
-- A candidate that can't run is listed in `unusable` with a `problem` written for the user: base unknown, a family Qwartz doesn't run yet (including ControlNet variants: "ControlNet" in the entry's name or, for a symlink, its target's name, however it's spelled; or an `mflux_model.json` whose `model_name` isn't a model Qwartz knows, in any of its spellings), missing weights (`transformer`, `vae` or `text_encoder` without `.safetensors`), a bad `qwartz.toml`, or a symlink to a missing folder. `unusable` is `[]` when there is nothing to report, including when the folder doesn't exist.
+- `resident_gb` and `peak_gb` are the model's measured MLX memory between jobs and at its peak, in GB (RECON §8), or null when unknown. A custom model has its base's figures. The app uses them for the memory rule and the hub helper for the fit label.
+- **Custom models** come from the folder in `ready.models_dir`, scanned again on every `models` request. Each folder in it, or symlink to a folder, is one candidate; hidden entries (such as `.installing-*` staging folders) and files are ignored. A folder that holds a **chat model** belongs to the chat worker and appears in neither list: a `config.json` whose `model_type` mlx-lm runs plus `model*.safetensors` files, or a complete `.qwartz-install.json` that says `"kind": "chat"`. A usable image folder is listed with key `custom:<folder name>`, `custom: true`, `base` (the built-in model it was made from) and that model's rules (sizes, steps, guidance, modes). Its one checkpoint is its own folder (resolved through symlinks), with `bits` from the saved quantization and `bytes` the size of its `.safetensors` files. Built-in models have `custom: false` and `base: null`.
+- How the base is found, first match wins: `qwartz.toml` in the folder (`base = "<registry key>"`, optional `label = "…"`); `mflux_model.json` (`base_model`, else `model_name` when it is a registry key or one of its aliases, compared without case and with spaces or underscores read as hyphens); a complete `.qwartz-install.json` with a non-null `base` (written by the hub helper's `install`); then the folder name (a ControlNet name is unusable before this search), searched for mflux's names for each model (`qwen-image-2.1-turbo`, `qwen-image-2.1`, `z-image-turbo` and their aliases; turbo names win).
+- A candidate that can't run is listed in `unusable` with a `problem` written for the user: base unknown, a family Qwartz doesn't run yet (including ControlNet variants: "ControlNet" in the entry's name or, for a symlink, its target's name, however it's spelled; or an `mflux_model.json` whose `model_name` isn't a model Qwartz knows, in any of its spellings), missing weights (`transformer`, `vae` or `text_encoder` without `.safetensors`), an incomplete download (below), a bad `qwartz.toml`, or a symlink to a missing folder. `unusable` is `[]` when there is nothing to report, including when the folder doesn't exist.
+- **Completeness** applies to every folder, whoever put it there, and the chat worker and the hub helper's `scan` use the same rules (`catalog.inspect_folder`):
+  - `*.incomplete` files under the folder's `.cache/huggingface/download/` mean an `hf download` is running or was interrupted: "Incomplete: 1 file still downloading or interrupted." ("2 files", and so on). An **empty** `.incomplete` file last modified more than an hour ago doesn't count. It is a leftover from an attempt that ended long ago (a working folder on this Mac holds eight of them, RECON §17), and the shard checks below still catch a file that never arrived.
+  - An image folder needs every shard named in each component's `model.safetensors.index.json`, where there is one. A chat folder needs every file named in `model.safetensors.index.json`'s `weight_map`, or a single `model.safetensors`. Otherwise: "Incomplete: 2 files missing (interrupted download?)" ("1 file missing", and so on). An index with an empty `weight_map` names nothing.
 
 ### download
 
@@ -189,26 +201,491 @@ These are the backend's memory figures only. The app measures system-wide metric
 ← {"v":1,"id":"10","event":"bye"}
 ```
 
+## Chat worker
+
+`worker/.venv/bin/python -m qwartz --role chat --engine mlxlm|fake [--models-dir PATH] [--fake-step-delay SECONDS]`
+
+The chat worker runs one local MLX language model at a time with mlx-lm. It is a second process next to the image worker, so a crash in one never takes down the other, and the app can free the chat model's memory with one `unload` while images generate. Transport, envelope, `cancel`, `shutdown`, the reader thread, `busy` and the stdin rule are the image worker's. It **never downloads**: models reach the disk through the hub helper's `install`.
+
+### Concurrency
+
+| Kind | Commands | Behaviour |
+|---|---|---|
+| Immediate | `hello`, `stats`, `cancel` | Answered at once by the reader thread, even while work runs. |
+| Work | `load`, `unload`, `chat` | One at a time; a work command sent while another is unfinished gets `busy`. |
+| Shutdown | `shutdown` | As for the image worker. |
+
+- Any other command, such as `models`, `download`, `generate` or `edit`, gets `unknown_command`.
+- `load` ends with `loaded`, `cancelled` or `error`; `unload` with `unloaded` or `error`. Every `chat` ends with exactly one terminal event, `chat_done` or `error`. **A cancelled `chat` ends with `chat_done` and `finish_reason: "cancelled"`, not with `cancelled`.**
+- After every `load`, `unload` and `chat`, whether it succeeded or not, the worker sends an unsolicited `stats` event.
+- As in the image worker, the next work command is accepted before the terminal event is sent.
+
+### hello, then ready (chat)
+
+```json
+→ {"v":1,"id":"1","cmd":"hello"}
+← {"v":1,"id":"1","event":"ready","protocol":1,"pid":4243,"role":"chat","engine":"mlxlm","mlx":"0.32.5","mlx_lm":"0.32.2",
+   "python":"3.13.18","chip":"Apple M5","ram_gb":16,"gpu_working_set_gb":12.7,"models_dir":"/Users/me/.config/qwartz/models"}
+```
+
+There is no `families` and no `mflux`. With the fake engine, `mlx` and `mlx_lm` are null. There is no `models` command either: the app gets the chat models from the hub helper's `scan` (`chat_models`), and the worker scans `models_dir` again on every `load`.
+
+### load (chat)
+
+```json
+→ {"v":1,"id":"2","cmd":"load","model":"deepseek-v4-qwen3.5-9b"}
+← {"v":1,"id":"2","event":"loaded","model":"deepseek-v4-qwen3.5-9b",
+   "checkpoint":"/Users/me/.config/qwartz/models/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit","bits":4,"lazy":false,"context_limit":32768}
+← {"v":1,"id":null,"event":"stats",…}
+```
+
+- `model` is a key from `scan`'s `chat_models` that is `installed`: `deepseek-v4-qwen3.5-9b`, `phi-3.5-mini` or `custom:<folder name>`. `checkpoint` is the model's folder.
+- The worker calls `mlx_lm.load` with that **folder only**, never a repo id, so a load can't start a download. `trust_remote_code` is always off.
+- Before any weights are read, the folder is checked:
+  - it is complete ([models](#models), Completeness);
+  - its `model_type` is one mlx-lm 0.32.2 runs;
+  - its `config.json` has no `model_file` key, since that needs custom Python code, which Qwartz never runs (`unsupported`);
+  - the model's `resident_gb` is not larger than `gpu_working_set_gb` (`too_big`: "DeepSeek-V4 Qwen3.5 9B needs about 6.1 GB; this Mac's GPU working set is 5.4 GB.").
+- A built-in model that isn't installed gets `model_missing`. An unknown key, or a custom folder that can't be used, gets `bad_request` with the problem.
+- `lazy: false` means the weights are read during `load` (seconds for a 5 GB model), so the `stats` after `loaded` shows the real memory.
+- `context_limit` is the model's default cap on prompt tokens (`chat_models[].context_limit`).
+- Loading replaces any model already loaded, as if `unload` came first.
+
+### chat
+
+```json
+→ {"v":1,"id":"3","cmd":"chat","model":"deepseek-v4-qwen3.5-9b",
+   "messages":[{"role":"system","content":"You are running locally in Qwartz…"},
+               {"role":"user","content":"make me a moody lighthouse at dusk"}],
+   "tools":[{"type":"function","function":{"name":"generate_image","description":"Make an image on the user's Mac…",
+             "parameters":{"type":"object","properties":{"prompt":{"type":"string"}},"required":["prompt"]}}}],
+   "think":true,"sampling":null,"max_tokens":8192,"context_limit":32768,"cache_key":"6F1C2D3E-…:deepseek-v4-qwen3.5-9b"}
+← {"v":1,"id":"3","event":"prompt_progress","done":0,"total":412}
+← {"v":1,"id":"3","event":"prompt_progress","done":412,"total":412}
+← {"v":1,"id":"3","event":"chat_delta","channel":"reasoning","text":"The user wants"}
+   …
+← {"v":1,"id":"3","event":"chat_delta","channel":"answer","text":"Making it now."}
+← {"v":1,"id":"3","event":"tool_call","call_id":"call_1","name":"generate_image","arguments":{"prompt":"a lone lighthouse on black rocks at dusk, …"}}
+← {"v":1,"id":"3","event":"chat_done","finish_reason":"tool_calls","prompt_tokens":412,"generation_tokens":187,
+   "prompt_tps":310.5,"generation_tps":21.4,"peak_memory":5.6}
+← {"v":1,"id":null,"event":"stats",…}
+```
+
+The next `chat` in that tool loop sends the whole transcript again, now ending with the assistant turn and the tool's result:
+
+```json
+{"role":"assistant","content":"Making it now.","reasoning_content":"The user wants …",
+ "tool_calls":[{"id":"call_1","name":"generate_image","arguments":{"prompt":"a lone lighthouse on black rocks at dusk, …"}}]},
+{"role":"tool","tool_call_id":"call_1","content":"{\"ok\":true,\"model\":\"z-image-turbo\",\"images\":[…],\"seconds\":6.1}"}
+```
+
+| field | type | meaning |
+|---|---|---|
+| `model` | string, required | the loaded model's key. With no model loaded, or another one: `not_loaded` |
+| `messages` | non-empty list, required | the whole transcript, oldest first (next table). The app owns it; between requests the worker keeps only the prompt cache |
+| `tools` | list or null | OpenAI-style function objects, passed to the chat template unchanged (keys included). Only for models with tool calling (`chat_models[].tools`); otherwise `unsupported` |
+| `think` | bool, default false | passed to the template as `enable_thinking` on every request. No effect on a model without thinking |
+| `sampling` | object or null | `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repetition_penalty`, each a number or null. A null or missing key takes the model's default for this `think` (`sampling_think` or `sampling_plain`) |
+| `max_tokens` | int 1 … 32768, required | cap on generated tokens, reasoning included |
+| `context_limit` | int 256 … 131072, required | cap on prompt tokens. A longer prompt gets `context_full` |
+| `cache_key` | string or null | names this conversation's prompt cache. The app sends `<chat id>:<model key>`. Null means no reuse |
+
+`sampling` ranges: `temperature` ≥ 0 (0 is greedy); `top_p` 0 … 1 (0 and 1 turn it off); `top_k` an int ≥ 0 (0 is off); `min_p` 0 … 1 (0 is off); `presence_penalty` any number (0 is off; mlx-lm looks at the last 20 tokens); `repetition_penalty` > 0 (1 is off).
+
+Each message:
+
+| field | type | meaning |
+|---|---|---|
+| `role` | `system`, `user`, `assistant` or `tool`, required | |
+| `content` | string, required | never null (Phi's template fails on null); `""` is allowed |
+| `reasoning_content` | string, optional | assistant only. The app sends it only for the assistant turns after the last user message (the current tool loop), the only place Qwen's template renders it |
+| `tool_calls` | list of `{"id","name","arguments"}`, optional | assistant only. `arguments` is always a JSON object, because the template renders past calls in the trained form only then |
+| `tool_call_id` | string | required for `tool` messages: the `id` of the call it answers |
+
+- A bad `role`, a `tool` message without `tool_call_id`, or `arguments` that isn't an object gets `bad_request`.
+- The worker hands the messages to the chat template as they are, only reshaped into the template's `tool_calls` form; it never drops or folds a message. The app converts the transcript before sending it to a model that can't take part of it. Qwen's template uses only the first two system messages; Phi's has no `tool` role, drops empty system messages and has nowhere for reasoning.
+
+Events, in order:
+
+| event | fields | meaning |
+|---|---|---|
+| `prompt_progress` | `done`, `total` | prefill progress in tokens, counting only the part of the prompt that isn't in the prompt cache. It starts at 0 and ends at `done == total`. mlx-lm reports every 2048 tokens |
+| `chat_delta` | `channel` (`reasoning` or `answer`), `text` | the reply as it is generated. A channel's texts, joined, are that channel's full text. The think markers and tool-call markup never appear in it |
+| `tool_call` | `call_id`, `name`, `arguments` (object) | a tool call that parsed. `call_id` is unique within the worker session; the app uses it as the call's `id` and as the result's `tool_call_id` |
+| `tool_call_error` | `raw`, `reason` | a tool call that didn't parse: `raw` is the model's text from the start marker on, `reason` is the parser's message |
+| `chat_done` | `finish_reason`, `prompt_tokens`, `generation_tokens`, `prompt_tps`, `generation_tps`, `peak_memory` | terminal. The counts are ints. The speeds (tokens per second) and `peak_memory` (GB, `mx.get_peak_memory()`) are numbers, or null when there is nothing to measure |
+
+`finish_reason`:
+- `stop`: the model ended its reply.
+- `length`: `max_tokens` ran out. A tool call cut off this way is dropped, with no `tool_call_error`; the app shows it as an error with Retry.
+- `tool_calls`: the turn ended with a `tool_call` or a `tool_call_error`. The worker stops generating at the end of the first call, so a `chat` carries at most one of them.
+- `cancelled`: a `cancel` arrived during the prefill or the reply. The model stays loaded.
+
+**Reasoning.** With `think` on a model that thinks, the prompt already opens the reasoning (Qwen's ends in `<think>\n`), so the reply starts on the `reasoning` channel and moves to `answer` at `</think>`. A `<think>` in the answer moves it back. Tool-call markers inside the reasoning are plain reasoning text. Without thinking, everything is `answer`.
+
+**Tools.** The calls are parsed with the model's own `tokenizer.tool_parser` (Qwen: `qwen3_coder` XML between `<tool_call>` and `</tool_call>`). A model without tool calling never gets `tools`; the app checks `chat_models[].tools` first.
+
+**Prompt cache.**
+- The worker keeps the prompt cache of the last conversation, under its `cache_key`. A request with that key whose prompt tokens start with the cached tokens prefills only the rest; anything else rebuilds the cache.
+- Qwen3.5's cache can't be trimmed, so the worker snapshots it at the end of the transcript, before the generation prompt and the thinking tail, as mlx-lm's server does.
+- On `unload`, the snapshot and its tokens are saved to `~/Library/Caches/qwartz/prompt-cache/<cache_key>.safetensors`, and the next `chat` with that key after a reload reads them back. *(Pending the real run: if re-prefilling a 4k-token chat takes under about 2 s, the file is dropped and this paragraph with it.)*
+
+**Context.** A prompt longer than `context_limit` gets `context_full`, and the error carries the counts:
+
+```json
+← {"v":1,"id":"3","event":"error","code":"context_full","message":"This chat is longer than the model's context (33012 of 32768 tokens).",
+   "prompt_tokens":33012,"limit":32768}
+```
+
+The app then leaves out the oldest turns in one chunk, down to about 75% of the cap, and retries once.
+
+### unload, stats, cancel, shutdown (chat)
+
+```json
+→ {"v":1,"id":"4","cmd":"unload"}
+← {"v":1,"id":"4","event":"unloaded"}
+```
+
+- `unloaded` is sent only after the prompt cache is saved and the model's memory is released, so the app can start an image job as soon as it reads it. With no model loaded, `unload` also answers `unloaded`.
+- `stats` has the image worker's fields: `model`, `checkpoint`, `mlx_active_gb`, `mlx_cache_gb` and `mlx_peak_gb`. `model` and `checkpoint` are null when nothing is loaded.
+- `cancel` with a `chat` as its target ends that chat with `chat_done` and `cancelled`. Cancel is checked on every token and between prefill chunks. A `load` target ends with `cancelled` (`at_step: null`).
+- `shutdown` answers `bye`, as for the image worker.
+
+### Fake chat engine (`--engine fake`)
+
+It is deterministic, and the app's tests rely on these rules:
+- **Tokens** are the whitespace-separated words of all messages. More than `context_limit` gets `context_full` with those counts.
+- **Prefill:** two `prompt_progress` events, half and then all.
+- **Reasoning:** with `think`, the reasoning "Thinking about it." comes first.
+- **Tool calls:** only when `tools` are given and the **last message is a `user` message**:
+  - `badcall` in it gives `tool_call_error` with `raw: "<tool_call>oops"` and `reason: "No function provided."`;
+  - otherwise `draw` or `image` in it (in any case) gives `tool_call` with `call_id` `"call_<n>"` (counting from 1 in each worker session), `name: "generate_image"` and `arguments: {"prompt": <the message text>}`;
+  - either way the turn ends with `finish_reason: "tool_calls"`. A tool result never triggers another call, so agent tests don't run to the 4-call limit.
+- **Answer:** after a `tool` message, "Here is what I made: <the first 60 characters of its content>"; otherwise "You said: <the last user message>".
+- **Streaming:** each word is one `chat_delta`, `--fake-step-delay` seconds apart. Cancel is checked between words.
+- **Memory:** `load` checks `resident_gb` against a working set of 12.7 GB.
+
 ## Errors
 
 ```json
 ← {"v":1,"id":"5","event":"error","code":"bad_request","message":"Qwen-Image-2.1 Turbo: width must be a multiple of 32, got 1000."}
 ```
 
-`message` is written for the user and can be shown as is. Tracebacks go to stderr.
+`message` is written for the user and can be shown as is. Tracebacks go to stderr. Some codes add fields of their own next to `code` and `message` (`context_full` below); the app ignores the ones it doesn't know.
+
+These codes apply to both workers. The hub helper has its own list ([Hub helper](#hub-helper-one-shot-python--m-qwartzhub), Errors).
 
 | code | meaning |
 |---|---|
 | `bad_request` | malformed line, missing or invalid parameter, or something the loaded model can't do |
-| `unknown_command` | unrecognised `cmd` |
+| `unknown_command` | a `cmd` this worker's role doesn't have |
 | `busy` | work command sent while other work is running |
-| `not_loaded` | `generate` or `edit` with no model loaded |
-| `model_missing` | checkpoint not found locally or on Hugging Face |
+| `not_loaded` | `generate` or `edit` with no model loaded; `chat` with no model loaded, or with another model's key |
+| `model_missing` | checkpoint not found locally or on Hugging Face; for the chat worker, a built-in chat model that isn't installed |
 | `download_failed` | network or Hugging Face error |
 | `disk_full` | not enough free space for a download |
 | `oom` | an allocation failure the worker caught. If macOS kills the process instead, the app sees the process exit |
+| `unsupported` | chat worker: `tools` sent for a model without tool calling, or a model folder that needs custom code (`model_file` in `config.json`) |
+| `too_big` | chat worker: the model can't fit this Mac's GPU working set, so `load` is refused rather than swapping for minutes |
+| `context_full` | chat worker: the prompt is longer than `context_limit`. The event also carries `prompt_tokens` and `limit` (ints) |
 | `internal` | anything else |
 
 ## Process lifecycle (app side)
 
-States: `stopped`, `starting` (spawned, waiting for `ready`), `idle`, `loading`, `busy`, `crashed`. If the process exits unexpectedly, any in-flight work counts as failed. The app shows the exit status and the tail of stderr, and the user can restart the worker. The model must then be loaded again.
+The app runs two workers, image and chat, each with its own `WorkerClient`, state, log file (`worker.log` and `chat-worker.log` in `~/Library/Logs/Qwartz`) and Restart. A crash in one doesn't touch the other: a chat worker crash never drops the image queue, and an image worker crash never touches a chat transcript. The app starts the chat worker when the Chat screen first opens, without loading a model. Chat and image generation never use the GPU at the same time: the app holds one lease, and before an image job runs it sends the chat worker `unload` (by default, or whenever the two wouldn't fit) and waits for `unloaded`.
+
+States, for each worker: `stopped`, `starting` (spawned, waiting for `ready`), `idle`, `loading`, `busy`, `crashed`. If the process exits unexpectedly, any in-flight work counts as failed. The app shows the exit status and the tail of stderr, and the user can restart the worker. The model must then be loaded again.
+
+## Hub helper (one-shot, `python -m qwartz.hub`)
+
+```
+worker/.venv/bin/python -m qwartz.hub [--fake FIXTURES_DIR] <command> [options]
+```
+
+The hub helper feeds the Models screen and the Chat screen's model list. It lists what is installed, searches Hugging Face, inspects a repo, and installs one into the models folder with `hf download`. It is one short-lived process per call, independent of both workers, so it works whether or not they run, and it never imports mlx or mflux.
+
+### Transport and rules
+
+- The app launches it like a worker: the venv's python directly, never a shell or `uv`.
+- **stdout:** one JSON object per line, `{"event": …, …}`, `\n`-terminated, flushed per line, written with `ensure_ascii=False`. There is no `v` and no `id`. The helper protects stdout the way the workers do, so only events reach it.
+- **stderr:** logs only. The helper never logs its environment, request headers or a token.
+- **Exit status:** 0 on success, a paused install included. 1 after an `error` event, which is then the last line. A usage error (an unknown command or option) exits 2 with argparse's message on stderr and no event. Any other exit is a crash.
+- **Process group:** run as a program, the helper makes itself a process-group leader at start (`setpgid(0, 0)`). The app stops a run with SIGTERM to that group, then SIGKILL after 3 s, which also reaches `hf`.
+- **Token:** huggingface_hub's own order applies: `HF_TOKEN`, else the token file from `hf auth login`. The app strips `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN` and `HUGGING_FACE_API` from the helper's environment and adds back only the Settings token, as `HF_TOKEN`. A token never appears in argv, stdout or stderr.
+- **`--fake FIXTURES_DIR`** answers `search`, `inspect` and `whoami` from recorded JSON instead of the network, for tests (`worker/tests/fixtures/hub/`, read by `hub.FixtureBackend`). Fixtures never hold a real name, email or token. `install` reaches a fake `hf` through `QWARTZ_HF_COMMAND` instead (see install).
+- **Units:** sizes are bytes (ints). `fit` is `"fits"`, `"tight"` or `"too_big"`:
+  - a chat model fits when its weights take at most half the RAM, is tight up to the GPU working set, and is too big beyond it;
+  - an image model compares its `peak_gb` with the working set (fits or too big).
+- `search` and `inspect` take `--ram-bytes N` and `--working-set-bytes N` for the fit label. The app always passes both: RAM from the system, and the working set from the image worker's `ready`, else 0.74 × RAM. Without them the helper uses the RAM it reads itself and 0.74 × that.
+
+### Errors (hub helper)
+
+```json
+{"event":"error","code":"gated","message":"Access denied. This repository requires approval."}
+```
+
+| code | meaning |
+|---|---|
+| `bad_request` | a bad argument, or pasted text that isn't a repo id, a Hugging Face link or an `hf download` line |
+| `not_found` | no such repo or revision (a private repo without access looks the same) |
+| `gated` | the repo needs approval, or a token with access (HTTP 401 or 403) |
+| `network` | Hugging Face couldn't be reached |
+| `disk_full` | not enough free space for an install: the missing bytes plus 2 GiB |
+| `already_installed` | the install's final folder already exists |
+| `unsupported` | `install` of a repo Qwartz can't run, or of a built-in image model (those go to the Hugging Face cache through the image worker's `download`) |
+| `download_failed` | `hf download` failed some other way. The staging folder is kept for Resume |
+| `internal` | anything else |
+
+### Object shapes
+
+**Classification** (`catalog.classify_repo`), whether and how Qwartz can run a repo:
+
+| field | type | meaning |
+|---|---|---|
+| `kind` | `chat`, `image`, `unsupported` or `check` | `check`: the search metadata can't settle it, and `inspect` will |
+| `reason` | string or null | why it can't run, for `unsupported`, written for the user |
+| `notes` | list of strings | caveats that don't block it: "Vision part unused", "Converted at load, untested in Qwartz", "Unquantized", "Image model Qwartz can't identify; after install add a qwartz.toml with base = …" |
+| `base` | string or null | chat: the mlx-lm `model_type` (`qwen3_5`). Image: the built-in model it was made from (`z-image-turbo`) |
+| `bits` | int or null | quantization bits, when known |
+| `builtin` | string or null | the built-in model this repo is: `deepseek-v4-qwen3.5-9b`, `phi-3.5-mini`, `z-image-turbo` and so on |
+
+The rules, first match wins:
+1. Any `*.gguf` file, a `gguf` field, or library `gguf`/`ggml`: unsupported, "GGUF needs llama.cpp; Qwartz runs MLX models."
+2. Library `mflux`, or mflux's component layout (`transformer/`, `vae/`, `text_encoder/` with an index carrying `mflux_version` or `quantization_level`): image. The base comes from the name, as for the folder scan.
+3. A `config.json` `model_type` that mlx-lm 0.32.2 implements (directly or through its `MODEL_REMAPPING`), with `model*.safetensors` weights: chat. Then, first match wins again:
+   - a top-level `"quantization"` means MLX-quantized, with its `bits`, whatever `quantization_config` says;
+   - a `quantization_config.quant_method` that mlx-lm converts at load (awq, gptq, compressed-tensors, mxfp4, mxfp8, fp8, modelopt or bitnet) gets the note "Converted at load, untested in Qwartz";
+   - `bitsandbytes` is unsupported, "bitsandbytes is CUDA-only.", and any other method too, "mlx-lm 0.32.2 can't load 'X' quantization.";
+   - no quantization (bf16 or fp16) gets "Unquantized", and usually a `too_big` fit.
+   
+   Separately, a `vision_tower` in the weights or a `*ForConditionalGeneration` architecture adds the note "Vision part unused".
+4. A `model_type` mlx-lm doesn't implement: unsupported, "mlx-lm 0.32.2 doesn't support model type 'X'."
+5. Only `.bin` or `.pth` weights: unsupported, "PyTorch-only weights."
+
+**Result**, one per search hit:
+
+| field | type | meaning |
+|---|---|---|
+| `repo` | string | `org/name` |
+| `downloads`, `likes` | int or null | |
+| `last_modified` | string or null | ISO 8601 |
+| `library` | string or null | as the Hub reports it, which is unreliable (some MLX repos say `transformers`) |
+| `pipeline_tag` | string or null | |
+| `gated` | `false`, `"auto"` or `"manual"` | |
+| `params` | int or null | the Hub's safetensors parameter count (for MLX-quantized repos it counts unpacked parameters) |
+| `bytes` | int or null | an estimate of the weights' size from `params` and the config's quantization (RECON §17); null when it can't be estimated |
+| `fit` | string or null | from `bytes`; null when `bytes` is |
+| `classification` | Classification | preliminary |
+
+**Inspection**:
+
+| field | type | meaning |
+|---|---|---|
+| `repo` | string | |
+| `sha` | string | the full commit sha the revision resolved to |
+| `classification` | Classification | definitive |
+| `files` | list of `{"path","size"}` | what `install` would fetch, after the patterns and the `*.py` exclusion |
+| `total_bytes` | int | their sum |
+| `folder_name` | string | the folder it would install to (see install) |
+| `fit` | string | for this Mac |
+| `license` | string or null | from the model card |
+| `gated` | `false`, `"auto"` or `"manual"` | |
+| `command` | string | the exact `hf download` line, with the final folder (see install) |
+
+**Installed**, one per entry of the models folder (hidden entries and files skipped):
+
+| field | type | meaning |
+|---|---|---|
+| `name` | string | the folder's (or link's) name |
+| `path` | string | the entry in the models folder, not resolved through a symlink |
+| `kind` | `image`, `chat` or `unknown` | |
+| `usable` | bool | |
+| `problem` | string or null | why it can't be used, as in [models](#models) (Completeness included) |
+| `size_bytes` | int | the size of its files, through a symlink, hidden entries such as `.cache` left out |
+| `symlink` | bool | |
+| `installed_by_qwartz` | bool | it holds a `.qwartz-install.json` whose `status` is `complete` |
+| `repo`, `sha` | string or null | from the record, or from the built-in it was matched to |
+| `builtin` | string or null | the built-in model this folder is |
+| `label` | string | the built-in's label, a `qwartz.toml` label, else the name |
+
+**Paused**, one per `.installing-*` folder:
+
+| field | type | meaning |
+|---|---|---|
+| `name` | string | the final name, without `.installing-` |
+| `path` | string | the staging folder |
+| `repo`, `sha` | string or null | from its record. Null when the record is missing or unreadable; then it can only be discarded |
+| `done_bytes` | int | the planned files already present at their full size (what Resume keeps) |
+| `total_bytes` | int | all planned files |
+| `pid_alive` | bool | the record's pid is a running process: a helper from that attempt may still be writing |
+
+**BuiltinImage**, one per built-in image model: `key`, `label`, `repo` (its default checkpoint), `bytes`, and `cached` (complete in the Hugging Face cache, by the worker's manifest, `downloads.is_complete`).
+
+**ChatEntry**, one per chat model (`registry.ChatModelSpec.to_json()`, plus `installed`):
+
+| field | type | meaning |
+|---|---|---|
+| `key` | string | `deepseek-v4-qwen3.5-9b`, `phi-3.5-mini` or `custom:<folder name>` |
+| `label` | string | |
+| `repo`, `revision` | string or null | the pinned repo and sha for built-ins; null for custom folders |
+| `bytes` | int | the download size for built-ins; the weights' size for custom folders |
+| `folder_name` | string | the folder it installs to, or is in |
+| `thinking`, `tools` | bool | whether it has a reasoning mode and tool calling |
+| `context_limit`, `max_tokens` | int | the default caps on prompt and reply tokens |
+| `sampling_think` | Sampling or null | defaults with thinking on; null for a model without thinking |
+| `sampling_plain` | Sampling | defaults with thinking off |
+| `resident_gb` | number | memory once loaded, in GB: weights plus the context at its cap for built-ins, weights plus 0.5 for custom folders |
+| `role` | `"quality"`, `"fast"` or null | for the two built-ins |
+| `custom` | bool | |
+| `path` | string or null | its folder when installed |
+| `installed` | bool | a complete folder for it is in the models folder |
+
+A **Sampling** object has `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty` and `repetition_penalty`, each a number or null (unset).
+
+### scan
+
+```
+python -m qwartz.hub scan --models-dir D
+```
+
+```json
+{"event":"scan",
+ "installed":[{"name":"DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit","path":"/Users/me/.config/qwartz/models/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit",
+               "kind":"chat","usable":true,"problem":null,"size_bytes":5975597502,"symlink":false,"installed_by_qwartz":true,
+               "repo":"digiflow/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit","sha":"6471ad9cbc5f4de34601d52380bfc0fabdfffc7f",
+               "builtin":"deepseek-v4-qwen3.5-9b","label":"DeepSeek-V4 Qwen3.5 9B"},
+              {"name":"Qwen-Image-2.1-Heretic-mlx-4bit","path":"/Users/me/.config/qwartz/models/Qwen-Image-2.1-Heretic-mlx-4bit",
+               "kind":"image","usable":true,"problem":null,"size_bytes":…,"symlink":true,"installed_by_qwartz":false,
+               "repo":null,"sha":null,"builtin":null,"label":"Qwen-Image-2.1-Heretic-mlx-4bit"}],
+ "paused":[{"name":"phi_3_5_mini_instruct_4bit","path":"/Users/me/.config/qwartz/models/.installing-phi_3_5_mini_instruct_4bit",
+            "repo":"tbhrc/phi_3_5_mini_instruct_4bit","sha":"ba906a71b6d19447f5fc3c9bfcf115ba2e0f6fe6",
+            "done_bytes":2387626,"total_bytes":2152083759,"pid_alive":false}],
+ "builtin_image":[{"key":"z-image-turbo","label":"Z-Image Turbo","repo":"mflux-community/z-image-turbo-mflux-q4","bytes":5902988435,"cached":true},…],
+ "chat_models":[{"key":"deepseek-v4-qwen3.5-9b",…,"installed":true,"path":"/Users/me/.config/qwartz/models/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit"},
+                {"key":"phi-3.5-mini",…,"installed":false,"path":null}],
+ "chat_unusable":[]}
+```
+
+- No network, and no mlx or mflux import.
+- `chat_models` always starts with the two built-in chat models, installed or not, followed by every usable custom chat folder (`registry.scan_chat`).
+- A built-in chat model counts as installed when a complete folder for its repo is in the models folder. That is a folder whose complete record names the repo, or else a folder named `folder_name` whose `.cache/huggingface/download/*.metadata` names the pinned sha.
+- `chat_unusable` lists the chat folders that can't load, as `{"name","path","problem"}`. They also appear in `installed` with `usable: false`.
+
+### search
+
+```
+python -m qwartz.hub search --query Q [--kind any|chat|image] [--sort downloads|likes|updated|trending] [--limit N]
+                                      [--ram-bytes N] [--working-set-bytes N]
+```
+
+```json
+{"event":"result","repo":"digiflow/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit","downloads":6850,"likes":…,"last_modified":"…",
+ "library":"mlx","pipeline_tag":"text-generation","gated":false,"params":9409813744,"bytes":5293020231,"fit":"fits",
+ "classification":{"kind":"chat","reason":null,"notes":["Vision part unused"],"base":"qwen3_5","bits":4,"builtin":"deepseek-v4-qwen3.5-9b"}}
+{"event":"done","count":1}
+```
+
+- One Hub call: `list_models(search=Q, filter="mlx", sort=…, limit=…, expand=[downloads, likes, lastModified, library_name, pipeline_tag, tags, gated, safetensors, config])`. It uses no pipeline filter, because `text-generation` hides the Qwen3.5 repos (tagged `image-text-to-text`). mflux repos are tagged `mlx` too, so one call covers both kinds.
+- The defaults are `--kind any`, `--sort downloads` and `--limit 30`, and `--limit` is 1 … 100. `updated` sorts by last modified.
+- The classification is preliminary: the list call has no file sizes, so anything it can't settle is `check`.
+- `--kind chat` leaves out `image` and `unsupported` results; `--kind image` leaves out `chat` and `unsupported`. `any` keeps everything; the app hides `unsupported` itself while "Only what Qwartz can run" is on.
+
+### inspect
+
+```
+python -m qwartz.hub inspect --repo R [--revision REV] [--include P]… [--exclude P]… [--models-dir D]
+                                      [--ram-bytes N] [--working-set-bytes N]
+```
+
+```json
+{"event":"inspection","repo":"digiflow/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit","sha":"6471ad9cbc5f4de34601d52380bfc0fabdfffc7f",
+ "classification":{"kind":"chat","reason":null,"notes":["Vision part unused"],"base":"qwen3_5","bits":4,"builtin":"deepseek-v4-qwen3.5-9b"},
+ "files":[{"path":"config.json","size":3874},…],"total_bytes":5975599072,
+ "folder_name":"DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit","fit":"fits","license":"apache-2.0","gated":false,
+ "command":"hf download digiflow/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit --revision 6471ad9cbc5f4de34601d52380bfc0fabdfffc7f --exclude '*.py' --local-dir '/Users/me/.config/qwartz/models/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit'"}
+```
+
+- `--revision` is a branch, tag or commit, `main` by default.
+- It makes one tree call (`/api/models/R/tree/<sha>?recursive=true`, which gives exact sizes and paginates) and fetches `config.json`, plus `model.safetensors.index.json` when there is one. These are small JSON files only, never written into the Hugging Face cache.
+- `--include` keeps only the files that match one of its globs; `--exclude` drops matches; `*.py` is always dropped, because mlx-lm never runs it.
+- `--models-dir` decides `folder_name` and the command's folder. Without it, the helper uses the workers' default (`$XDG_CONFIG_HOME/qwartz/models`, else `~/.config/qwartz/models`).
+
+### install
+
+```
+python -m qwartz.hub install --repo R --revision SHA --models-dir D [--name N] [--include P]… [--exclude P]…
+```
+
+```json
+{"event":"plan","repo":"tbhrc/phi_3_5_mini_instruct_4bit","sha":"ba906a71b6d19447f5fc3c9bfcf115ba2e0f6fe6","name":"phi_3_5_mini_instruct_4bit",
+ "path":"/Users/me/.config/qwartz/models/phi_3_5_mini_instruct_4bit","staging":"/Users/me/.config/qwartz/models/.installing-phi_3_5_mini_instruct_4bit",
+ "files":[{"path":"config.json","size":4149},…],"total_bytes":2152083759,"missing_bytes":2152083759,"command":"hf download tbhrc/phi_3_5_mini_instruct_4bit …"}
+{"event":"progress","done":104857600,"total":2152083759,"bytes_per_s":38200000.0}
+…
+{"event":"installed","path":"/Users/me/.config/qwartz/models/phi_3_5_mini_instruct_4bit","name":"phi_3_5_mini_instruct_4bit","bytes":2152083759}
+```
+
+or, when paused (exit 0):
+
+```json
+{"event":"paused","done":2387626,"total":2152083759}
+```
+
+- **Arguments.** `--revision` must be the full 40-character commit sha from `inspect`; anything else gets `bad_request`. `--name` defaults to the repo's name. If a folder of that name already holds **another** repo (by its record, or, without one, by a `.cache/huggingface` commit that isn't this sha), the name becomes `<name>--<author>`.
+- **The command that runs** is `<venv python> -m huggingface_hub.cli.hf download R --revision SHA [--include 'P']… [--exclude 'P']… --exclude '*.py' --local-dir '<D>/.installing-<name>' --format json`. `plan.command` and `inspect`'s `command` show the same line with `hf` for the interpreter, the final folder for the staging folder, and no `--format json`. Patterns and the folder are always single-quoted (POSIX shell quoting). `QWARTZ_HF_COMMAND` (a JSON list, tests only) replaces `<venv python> -m huggingface_hub.cli.hf`.
+- **The child's environment** is the helper's own plus `TQDM_POSITION=-1` (byte progress bars on a pipe), `HF_HUB_DISABLE_PROGRESS_BARS=0` and `HF_HUB_DISABLE_UPDATE_CHECK=1`, without `AI_AGENT`, `AGENT`, `CLAUDECODE` and `CLAUDE_CODE` (agent detection, RECON §17). Pinned to a full sha, `hf` writes nothing into the Hugging Face cache.
+- **Order:**
+  1. The repo is classified from its tree and `config.json`. A repo that is `unsupported`, or a built-in image model, gets `unsupported`.
+  2. If the final folder exists, the result is `already_installed`.
+  3. If the staging folder exists, its record must be for the same repo and sha. If not, the result is `bad_request` ("Another install is paused in .installing-<name>; resume or discard it first."). If its record's pid is a live process other than this one, that process group gets SIGTERM, then SIGKILL after 3 s, before going on, so two `hf` never share a folder.
+  4. The volume holding `D` needs the missing bytes plus 2 GiB free; otherwise the result is `disk_full`, and nothing has been written or started.
+  5. The record is written into the staging folder (`status: "installing"`, this helper's pid), then `plan` is sent, then `hf` starts.
+- **Progress.** `done` is the larger of the bytes `hf` reports on stderr (tqdm) and the bytes in the staging folder (finished files plus `*.incomplete`, without other `.cache` files). It never goes down, `total` is `total_bytes`, and the event comes at most every 0.25 s. `bytes_per_s` is the recent rate.
+- **Completion.** When every planned file is present at its tree size, the record becomes `complete` (with `finished`), the staging folder is renamed to `<D>/<name>`, and `installed` is sent. `hf` exiting 0 with files missing or the wrong size gets `download_failed`.
+- **Failure.** If `hf` exits non-zero, its last `Error: …` line on stderr becomes the message. The code is `gated` if the line says "Access denied", `not_found` if it says "not found", and `download_failed` otherwise. The staging folder is kept, and the helper exits 1.
+- **Pause.** SIGTERM to the helper, or **EOF on its stdin**, pauses the install. That happens when the app quits or dies, so the app keeps the helper's stdin open for the whole install. The helper then:
+  1. stops `hf` (SIGTERM, then SIGKILL after 3 s);
+  2. deletes this attempt's `*.incomplete` files and keeps the finished files and the record, since `hf` resumes per file;
+  3. sends `paused` with `done` (the bytes of finished files) and `total`, and exits 0.
+- **The install record**, `.qwartz-install.json` at the top of the staging and then the final folder:
+
+  ```json
+  {"status":"installing","repo":"tbhrc/phi_3_5_mini_instruct_4bit","sha":"ba906a71b6d19447f5fc3c9bfcf115ba2e0f6fe6","kind":"chat","base":"phi3",
+   "include":[],"exclude":[],"files":{"config.json":4149,"model.safetensors":2149696133,…},"pid":4321,
+   "started":"2026-12-13T10:00:00Z","finished":null}
+  ```
+
+  `files` maps each planned path to its size. `status` becomes `"complete"` and `finished` a time when the install completes. A complete record decides the folder's kind and base in every scan.
+- **What the app may delete.** It moves to the Trash only an `installed` entry with `installed_by_qwartz: true` and `symlink: false`, after a confirmation that names it and its size, and a paused install's staging folder (Discard), after stopping a live helper. It never changes the user's own folders or links.
+
+### whoami
+
+```
+python -m qwartz.hub whoami
+```
+
+```json
+{"event":"whoami","user":"someone","source":"login"}
+```
+
+- `source` is `"settings"` when `HF_TOKEN` is set in the helper's environment, which the app does only from Settings. It is `"login"` when huggingface_hub finds the `hf auth login` token file, and `"none"` otherwise, with `user` null.
+- `user` is the account name only, never an email or the token. A token the Hub rejects gives `user: null` with its `source`. No connection gives `network`.
+
+### parse
+
+```
+python -m qwartz.hub parse --text T
+```
+
+```json
+{"event":"parsed","repo":"a/b","revision":"abc","include":["*.json"],"exclude":["*.md"],"ignored":["--local-dir ~/x","--quiet"]}
+```
+
+- The text is split with shell rules. It may be:
+  - a repo id `org/name`;
+  - a link, `https://huggingface.co/org/name/…` or `hf.co/…`, where the path after `org/name` is ignored;
+  - an `hf download …` or `huggingface-cli download …` line.
+- From a line, `--revision`, `--include` and `--exclude` (repeatable, with `=` or a space) are honoured. File names after the repo become `include` patterns.
+- Every other flag goes to `ignored`, with its value when it takes one. `--local-dir` is one: Qwartz installs into the models folder.
+- A `--token` value is never echoed: it shows as `--token ***`. The app also removes `--token` and its value from the text before calling `parse`, so a pasted token never reaches argv.
+- Anything else gets `bad_request`: "Paste a repo id like org/name, a Hugging Face link, or an hf download line."

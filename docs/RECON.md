@@ -26,6 +26,7 @@ Anything marked **verify in M2** was read in code but not yet run with real weig
 | Package | Version | Note |
 |---|---|---|
 | mflux | **0.24.0** (latest; the brief assumed 0.21.0) | pinned `==0.24.0` |
+| mlx-lm | 0.32.2 (latest) | pinned `==0.32.2`, added 2026-12-13 for the chat worker (§17) |
 | mlx | 0.32.5 | mflux pins `>=0.32,<0.33` |
 | torch | 2.15.0 | hard dependency of mflux; 608 MB of the 1.2 GB venv |
 | huggingface-hub | 1.33.0 | `hf_xet` and `hf_transfer` both installed |
@@ -384,6 +385,168 @@ This used the Debug build, the fake engine and a scratch output folder, driven i
   - After stand-in folders were added, Refresh Models listed the FLUX and ControlNet folders as unusable with their reasons.
   - The same launch opened the user's History file with the fields added for image-to-image imports, a lightweight SwiftData migration. History opened without the "can't be saved" note, and the file was then restored.
   - The reference strip's right-click menu is driven in the test process (`HandCheckTests.theReferenceStripMenuReordersAndRemoves`).
+
+## 17. Chat and installer recon (2026-12-13)
+
+Facts behind Milestones 7 (installer) and 8 (chat), from the recon for `docs/superpowers/specs/2026-12-13-installer-chat-design.md`. Sources:
+- `mlx_lm/` is the mlx-lm 0.32.2 source, installed in `worker/.venv/lib/python3.13/site-packages/mlx_lm/` and identical to the PyPI wheel (sha256 `5c099124…dc04`);
+- `huggingface_hub/` is huggingface_hub 1.33.0 in the same venv;
+- the Hub API, called anonymously with curl;
+- the two chat repos' configs, templates, indexes and one safetensors header (a ranged request). No weights were downloaded or loaded, and no token was used.
+
+Anything marked **unverified** was read in code but not yet run.
+
+### mlx-lm 0.32.2, the chat backend
+
+- **Dependency.** It needs Python ≥ 3.11, `mlx>=0.32.2` on Darwin, `transformers>=5.7.0`, numpy, sentencepiece, protobuf, pyyaml and jinja2, all already in the venv. It also imports `regex` (the tool parsers) and `tqdm` without declaring them; both come with mflux. `uv add 'mlx-lm==0.32.2'` resolved 87 packages (86 before), and the lock gained only mlx-lm: mlx 0.32.5, mflux 0.24.0, transformers 5.24.1 and torch 2.15.0 didn't move. The wheel is 546 KB. Pinned exactly, like mflux. Check it again when mflux allows mlx 0.33.
+- **Load.** `load(path_or_hf_repo, tokenizer_config=None, model_config=None, adapter_path=None, lazy=False, return_config=False, revision=None, trust_remote_code=False)` returns `(model, TokenizerWrapper)` (`mlx_lm/utils.py:648`).
+  - A path that doesn't exist goes to `snapshot_download` (`_download`, `utils.py:265-293`). So the worker passes only an existing folder, never a repo id.
+  - `lazy=False` evaluates every parameter, so the weights are read at load (`utils.py:601-602`).
+  - Weights come only from `model*.safetensors` (`utils.py:449`).
+  - A `model_file` key in `config.json` needs `trust_remote_code=True` (`utils.py:458-470`). Without that key, no Python from the model folder runs, so the `.py` files some repos ship (Phi's `modeling_phi3.py`) are never executed.
+  - The class comes from `config["model_type"]` through `MODEL_REMAPPING` (`utils.py:48`, `:220`); `architectures` matters for one entry only. `models/` holds over 100 model modules (and some helpers), including `qwen3_5.py` and `phi3.py`. The list of supported types can be read from the package files without importing mlx.
+  - `load_model` converts these quantizations at load (`utils.py:518-580`): bitnet, mxfp4, mxfp8, fp8, compressed-tensors, modelopt, awq and gptq. bitsandbytes and unknown methods fall through. **Unverified:** whether those conversions produce good output.
+  - The tokenizer loads through `AutoTokenizer.from_pretrained(path)` without `trust_remote_code` (`tokenizer_utils.py:719`). `load` uses it that way; only `sharded_load` passes `trust_remote_code: True` (`utils.py:799`), and Qwartz doesn't use it.
+  - Stop tokens: `load_config` replaces `eos_token_id` with `generation_config.json`'s when there is one (`utils.py:363-377`), and `TokenizerWrapper` adds the tokenizer's own eos (`tokenizer_utils.py:359-361`).
+- **Generation.** `stream_generate(model, tokenizer, prompt, max_tokens=256, draft_model=None, stream=generation_stream, **kwargs)` (`generate.py:667`).
+  - The other kwargs go to `generate_step` (`generate.py:313-327`): `sampler`, `logits_processors`, `max_kv_size`, `prompt_cache` (updated in place), `prefill_step_size=2048`, `kv_bits` and `prompt_progress_callback(done, total)`.
+  - A string prompt is encoded as is, so the caller applies the chat template first. `max_tokens=0` raises; -1 means no limit.
+  - Each `GenerationResponse` has `text` (a segment), `token`, `logprobs`, `prompt_tokens`, `prompt_tps`, `generation_tokens`, `generation_tps`, `peak_memory` (GB, from the global `mx.get_peak_memory()`) and `finish_reason` (`"stop"`, `"length"` or None) (`generate.py:276-302`, `:746-771`). It stops only on eos ids; there is no stop-string argument.
+  - **Stopping early is clean.** Breaking out of the loop and closing the generator runs `wired_limit`'s `finally`, which synchronizes the stream (`generate.py:238-272`). An exception raised in `prompt_progress_callback` aborts the prefill between 2048-token chunks (`generate.py:436-463`).
+- **Sampling** (`sample_utils.py`).
+  - `make_sampler(temp=0.0, top_p=0.0, min_p=0.0, min_tokens_to_keep=1, top_k=0, …)` (`:13`): temp 0 is greedy, `top_p` applies only for 0 < p < 1, `top_k` only above 0, and `min_p` only when non-zero.
+  - `make_logits_processors(logit_bias, repetition_penalty, repetition_context_size=20, presence_penalty, presence_context_size=20, frequency_…)` (`:76`). The presence penalty looks only at the last 20 tokens by default.
+  - Sampling draws from the global `mx.random.categorical` (`:272-273`).
+- **Prompt caches** (`models/cache.py`).
+  - `make_prompt_cache(model, max_kv_size)` defers to `model.make_cache()` when it exists, which ignores `max_kv_size` (`:15-32`). `kv_bits` skips `ArraysCache`.
+  - `save_prompt_cache` and `load_prompt_cache` are at `:43` and `:82`; `can_trim_prompt_cache` and `trim_prompt_cache` at `:115-138`.
+  - `ArraysCache` (`:596`) keeps the base class's `is_trimmable() → False` (`:164`). Qwen3.5 uses it for its 24 linear-attention layers (`models/qwen3_5.py:347-348`), so **a Qwen3.5 cache can't be trimmed**: a prompt that differs anywhere before its end means prefilling again.
+  - The server keeps snapshots in `LRUPromptCache` (`cache.py:1599`) and splits each prompt into system, user and a short thinking tail, so it can cache at the end of the user part (`server.py:619-747`).
+- **Templates, thinking and tools** (`tokenizer_utils.py`).
+  - `apply_chat_template` passes extra kwargs (`tools`, `enable_thinking`) to the template and sets `enable_thinking` to `has_thinking` when the caller leaves it out (`:391-404`). So thinking is on by default for any model that has it, and the worker passes it explicitly.
+  - `has_thinking` is true when the vocabulary has `<think>` and `</think>` (`:265-304`, `:450`).
+  - `has_tool_calling`, `tool_call_start`, `tool_call_end` and `tool_parser` are at `:486-519`. The parser is inferred from the template (`:629-672`): `<tool_call>\n<function=` selects `qwen3_coder`, whose markers are `<tool_call>` and `</tool_call>` (`tool_parsers/qwen3_coder.py:122-124`).
+- **Process-wide side effects.** These are why chat runs in a second worker process:
+  - At import it lowers `RLIMIT_NOFILE` to (2048, 4096) for good (`utils.py:39`). Children inherit that.
+  - It sets `TRANSFORMERS_NO_ADVISORY_WARNINGS` (`__init__.py:7`) and creates `generation_stream` with `mx.new_thread_local_stream` (`generate.py:234`).
+  - It imports transformers (`tokenizer_utils.py`, `generate.py`), which loads torch: 1.28 s and 231 MB RSS in a fresh process. The image worker already loads both through mflux, so there it costs almost nothing, while a separate chat process pays about 0.23 GB before any weights.
+  - For the length of each `stream_generate`, `wired_limit` raises the wired limit to `max_recommended_working_set_size` (12.7 GB here) and restores it afterwards (`generate.py:238-272`, `utils.py:74-83`). In one process that limit would cover an image model's memory too. **Unverified:** how wired pages interact with swap.
+  - It calls `mx.clear_cache()` every 256 tokens (`generate.py:479`) and after each prefill chunk.
+  - Its warnings use `print()`, which the worker's stdout guard sends to the log.
+
+### The two default chat models
+
+| | DeepSeek-V4 Qwen3.5 9B (quality default) | Phi-3.5 mini (fast default) |
+|---|---|---|
+| Repo | `digiflow/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit` | `tbhrc/phi_3_5_mini_instruct_4bit` |
+| Pinned sha | `6471ad9cbc5f4de34601d52380bfc0fabdfffc7f` | `ba906a71b6d19447f5fc3c9bfcf115ba2e0f6fe6` |
+| License, gating | Apache-2.0, not gated | MIT, not gated |
+| Download | 5,975,599,072 B in 16 files; the first shard alone is 5,349,769,710 B | 2,152,174,857 B in 13 files (2,152,083,759 B without its three `.py` files) |
+| Format | MLX 4-bit affine, group 64: `"quantization"` in `config.json`, safetensors header `{"format":"mlx"}`. Converted by NovaMLX | MLX 4-bit, group 64. A byte-for-byte copy of `mlx-community/Phi-3.5-mini-instruct-4bit` (every blobId matches), converted with mlx-lm 0.17.0 |
+| mlx-lm module | `qwen3_5` (reads `text_config`; `models/qwen3_5.py:399-405`) | `phi3` (longrope), no `sanitize` |
+| Weights in memory | **5.04 GB**: `Model.sanitize` drops the 0.91 GB bf16 vision tower (333 tensors; `qwen3_5.py:429-443`). The card says about 4.8 GB wired | **2.15 GB** |
+| KV cache | **32 KiB per token** (8 full-attention layers × 4 KV heads × 256 × 2 × 2 B; 1 GiB at 32k) plus about 49 MiB of fixed linear-attention state (24 layers, fp32) | **384 KiB per token** (32 layers × 32 KV heads × 96 × 2 × 2 B; 1.5 GiB at 4k, 3 GiB at 8k) |
+| Cache can be trimmed | no (`ArraysCache`) | yes (`KVCache`) |
+| Thinking | yes, on by default | none |
+| Tools | `qwen3_coder` XML | none (`has_tool_calling` false) |
+| Stop tokens | {248044, 248046} | {32000, 32007}; Microsoft also lists 32001 `<|assistant|>` |
+| Sampling defaults in the repo | none | none (no `generation_config.json`) |
+
+- Statically, both load with stock `mlx_lm.load`. Emulating `load_model(strict=True)` from the headers and configs gave 927 of 927 parameters for Qwen (after `sanitize`) and 455 of 455 for Phi, with nothing missing, extra or misshapen. Qwen's `conv1d` is already in MLX layout (BF16 [8192, 4, 1]), so `TextModel.sanitize` adds no +1 to its norms (`qwen3_5.py:350-372`). **Unverified at runtime:** whether the converter baked that +1 in (if not, the output is garbage); tokenizer loading under transformers 5.24.1; speed on the M5 (bandwidth puts Qwen near 30 tok/s at most, Phi near 70).
+- **Qwen's template** (`chat_template.jinja` at the pinned sha):
+  - it renders `tools` as JSON at the very top of the system turn (`:55-67`);
+  - it merges only the first one or two system or developer messages and silently skips any later ones (`:42-54`, `:85`);
+  - the generation prompt is `<|im_start|>assistant\n<think>\n` with thinking on, and `…<think>\n\n</think>\n\n` with it off (`:164-171`). With thinking on, the output starts inside the reasoning with no opening tag;
+  - it renders `reasoning_content` only for assistant turns after the last user message, which is the agent's tool loop (`:73-83`, `:100-101`);
+  - it renders past tool calls in the trained `<function=…><parameter=…>` form only when `arguments` is an object (`:110-127`); a string falls back to a JSON form (`:128-144`);
+  - tool results become `<tool_response>` blocks inside a user turn (`:149-160`).
+- **Qwen's sampling**, from upstream Qwen3.5-9B: with thinking, temp 1.0, top_p 0.95, top_k 20, min_p 0, presence 1.5; without, temp 0.7, top_p 0.8, top_k 20, presence 1.5. Qwen says `/think` and `/nothink` aren't supported.
+- **Phi's template** has only system (when non-empty), user and assistant. A `tool` message is silently dropped, and `'<|assistant|>\n' + message['content']` fails on a null `content`. Microsoft's example decodes greedily (temp 0). `SuScaledRoPE` in mlx-lm always uses `long_factor` (`models/rope_utils.py:50`), where Hugging Face uses `short_factor` below 4096 tokens, so short-context numerics differ slightly. **Unverified:** the effect on quality.
+- Qwen is an "uncensored" finetune with no refusals (its card).
+
+**Memory budget on this Mac.** The working set is 12.7 GB. With the user's apps open and nothing generating, swap already sat at 5.9 of 7.2 GB, with about 0.33 GB of pages free.
+
+| Pair | Estimate | Verdict |
+|---|---|---|
+| Qwen chat (8k context) + Z-Image peak | 5.3 + 6.6 ≈ 11.9 GB | fits, barely |
+| Qwen chat + Qwen-Image (10 GB resident, 15 GB peak) | about 20 GB | doesn't fit |
+| Phi (4k context) + Z-Image peak | 3.6 + 6.6 ≈ 10.3 GB | fits |
+| Phi + Qwen-Image | about 18.7 GB | doesn't fit |
+
+The 12.7 GB working set is a per-process Metal figure, so a second process gains no physical memory, and pages one process wires can't be swapped out from under the other.
+
+### Hugging Face: the `hf` CLI, local folders and the API (huggingface_hub 1.33)
+
+- **`huggingface-cli` is a stub** that says to use `hf` and exits 1 (`huggingface_hub/cli/deprecated_cli.py:9-35`). There are two `hf` installs: the venv's 1.33.0 and the user's pipx 2.6.0 in `~/.local/bin`, whose `download --help` is identical. A GUI app has no PATH, and the venv's console script has an absolute shebang, so the helper runs `python -m huggingface_hub.cli.hf` (verified to work).
+- **`hf download REPO [FILES…]`** flags (`cli/download.py:40-93`): `--repo-type`, `--revision`, `--include` and `--exclude` (repeatable globs, one value each), `--cache-dir`, `--local-dir` (not with `--cache-dir`), `--force-download`, `--dry-run`, `--token` and `--max-workers` (default 8). The global `--format auto|human|agent|json|quiet` applies.
+- **Output.** `--format json` prints `{"path": "<local dir>"}` on stdout. With `auto`, the mode is agent mode when `is_agent()` matches the environment against a harness registry fetched from the Hub and cached for 24 h in `HF_HOME/.agent_harnesses.json` (`utils/_detect_agent.py:72-105`). The registry seen at recon had 40 harnesses; it reads the standard `AI_AGENT` and `AGENT`, and each harness's own variables (Claude Code: `CLAUDECODE` or `CLAUDE_CODE`). Non-human modes turn the progress bars off unless `HF_HUB_DISABLE_PROGRESS_BARS` is set, which wins (`cli/_output.py:65-76`). So with `--format json` and `HF_HUB_DISABLE_PROGRESS_BARS=0` the detection no longer changes what `hf` prints; the helper still removes `AI_AGENT`, `AGENT`, `CLAUDECODE` and `CLAUDE_CODE` from its environment as a precaution. The registry fetch itself happens at every start, even with `--format json`.
+- **Progress** goes to stderr through tqdm. The byte bars ("Downloading", "Reconstructing … X / Y") use `disable=None`, so tqdm hides them when stderr isn't a TTY; `TQDM_POSITION=-1` forces them on (`utils/tqdm.py:220-230`, `:324-343`). Verified: with `HF_HUB_DISABLE_PROGRESS_BARS=0 TQDM_POSITION=-1 --format json`, stdout carries only the JSON, and stderr carries `\r`- and `ESC[A`-laden lines such as `Reconstructing (incomplete total...): … 3.87kB / 20.0MB`, whose total grows as files start. The tqdm text can change between versions (1.33 here, 2.6 on the user's PATH).
+- **Errors.** Every known error exits 1 with `Error: …` on stderr (`cli/hf.py:172-184`, `cli/_errors.py:128-150`). A missing repo gives "Repository not found."; the gated `meta-llama/Llama-3.2-1B` gives "Access denied. This repository requires approval." An unknown exception prints a traceback and also exits 1.
+- **`--local-dir` layout.** The files are real files, not links. Next to them it writes `.cache/huggingface/download/<path>.metadata` (three lines: commit, etag, time), `.lock` files, `trees/<commit>.json` (the full listing with sizes and sha256), a `.gitignore` holding `*`, and `CACHEDIR.TAG` (`_local_folder.py:249`, `:445-471`). **The metadata doesn't record the repo id**, so Qwartz writes its own record.
+- **Resume is per file.** Each attempt writes `<short hash>.<etag>.<uuid8>.incomplete` and unlinks it only when Python unwinds (`file_download.py:2003`, `_local_folder.py:93-95`). A killed `hf` leaves those files behind, and an unfinished file starts over. A re-run with everything present takes 0.42 s and transfers nothing.
+- **Pinning to a full sha writes nothing into the Hugging Face cache.** `_cache_commit_hash_for_specific_revision` returns early when the revision is the commit (`file_download.py:725-743`). Unpinned, even `--local-dir` and `--dry-run` write `refs/main` stubs (`_snapshot_download.py:424-432`), and `hf cache ls` then reports inconsistencies. Verified both ways.
+- Other details:
+  - a file already in the Hugging Face cache is copied with `shutil.copyfile` (`file_download.py:1487`), which on macOS most likely duplicates the bytes rather than cloning them;
+  - `--dry-run` prints sizes as strings such as `"2.1G"` and still creates `.cache/huggingface/download/*.lock`;
+  - `hf` has no search command, but `hf models ls` and `hf cache verify --local-dir` exist.
+- **Search API** (`HfApi.list_models`, `hf_api.py:2410-2434`; sorts `created_at`, `downloads`, `last_modified`, `likes`, `trending_score`, always descending):
+  - `filter=mlx` lets GGUF repos tagged `mlx` through. `library=mlx` is silently ignored, and `apps=mlx-lm` still returns GGUF repos.
+  - `library_name` is unreliable: `lmstudio-community/Qwen3.5-9B-MLX-4bit` and `mlx-community/Qwen3.5-0.8B-4bit` say `transformers`.
+  - `pipeline_tag=text-generation` hides most MLX Qwen3.5 repos, which are tagged `image-text-to-text`.
+  - `expand[]=usedStorage` returns HTTP 400 in list calls; `safetensors`, `config` and `xetEnabled` work. `usedStorage` would mislead anyway, since it counts history and every variant.
+  - `filter=mflux` and `author=mflux-community` return the mflux repos (library `mflux`, tags `mflux` and `mlx`, API config `{}`).
+  - **The Hub's safetensors `parameters` count unpacked parameters for MLX-quantized repos:** digiflow reports `{"U32": 8952741888, "BF16": 457071856}` (total 9,409,813,744) and Phi `{"U32": 3820879872, "F16": 199680}`. So dtype sizes don't give bytes. `total × (bits / 8 + 4 / group size)` does: 2,149 MB for Phi (2,150 MB real), and 5.29 GB for Qwen, whose bf16 vision tower brings the real file to 5.95 GB. Search results use that estimate; `inspect` uses the tree.
+  - The tree API (`/api/models/<repo>/tree/<rev>?recursive=true`) gives exact per-file bytes in 0.12–0.34 s and paginates with a Link header. `?blobs=true` gives the same sizes plus every other field in 0.29–0.39 s.
+  - Signals for classifying a repo: mflux repos have `transformer/`, `text_encoder/` and `vae/` folders of `N.safetensors` with index metadata `{"quantization_level":"4","mflux_version":"0.18.0"}`; bitsandbytes has `quant_method: "bitsandbytes"` (U8); AWQ and GPTQ have `awq` or `gptq` (I32); FP8 has `compressed-tensors` (F8_E4M3); GGUF repos have config `{}` and a `gguf` field.
+  - Anonymous calls work and only log an "unauthenticated requests" warning.
+
+### Token
+
+- huggingface_hub's order is OIDC, then `HF_TOKEN`, then `HUGGING_FACE_HUB_TOKEN` (`utils/_auth.py:146-147`), then the token file at `$HF_HOME/token` (`:152`). It never reads `HUGGING_FACE_API`, the key in the user's `.env`.
+- The user is logged in with `hf auth login`: `~/.cache/huggingface/token` (mode 600) and `stored_tokens` exist. It is a browser OAuth token, refreshed automatically by 1.33, that expires on 2027-01-09. Only its shape was checked, never its value. An `HF_TOKEN` in a child's environment would override that login.
+- `--token` shows in `ps`, and the CLI itself warns about it. An environment variable is the right channel; same-user processes can read it, as they can the token file.
+- Builds are ad hoc signed, so a Keychain item would prompt after every rebuild, and a hosted test reading it would block (the same kind of problem as §14). The Settings token therefore lives in a 0600 file until M6 signs the app.
+
+### Folders already on this Mac
+
+- **The user's Heretic folder was made with `hf download --local-dir`** (`~/models/Qwen-Image-2.1-Heretic-mlx-4bit`, linked into the models folder). It still holds **eight empty `.incomplete` files from 11 Dec** in `.cache/huggingface/download/text_encoder/`.
+  - The original download's text-encoder shards 3–7 never finished (no `.metadata`).
+  - `text_encoder/3.safetensors` (8 KB) and the index were rewritten at 20:28 that day, so the index now names shards 0–3, and all four are present.
+  - The model generates and edits (§15).
+  - So the spec's first completeness rule, "any `*.incomplete` file means incomplete", would turn this working model Unusable. PROTOCOL.md therefore ignores an `.incomplete` file that is **empty and more than an hour old** (the same age as the leftover sweep in `downloads.py`); the shard checks still catch a file that never arrived. A fresh or non-empty `.incomplete` still makes a folder incomplete, which keeps the planned test (`test_incomplete_markers_make_a_folder_incomplete`).
+- The Hugging Face cache holds refs-only stubs for digiflow (10 Dec, 08:24, the minute the pipx `hf` was linked, so an earlier unpinned attempt), a lemuralabs Qwen3.6-27B and vanch007. The cache's blobs live in a shared store (`~/.cache/huggingface/hub/blobs/<xx>/<hash>`, 17 GB), so deleting a `models--…` folder wouldn't free them.
+- Disk: 202 GiB free at recon time.
+
+### Code that had to change (builder check, 2026-12-13)
+
+- **Image worker.**
+  - The command tables are module-global (`protocol.py:19-23`).
+  - `ready.families`, the work dispatch, `stats` and `JobContext.step`'s image `progress` are image-shaped.
+  - `ModelSpec` had no memory figures.
+- **`scan_custom`.**
+  - It called every folder it couldn't place Unusable, so both chat models would have shown as "Can't tell which model this is based on".
+  - It accepted one `.safetensors` per component, so a half-finished `hf download` showed as usable.
+  - `_identify` reads `qwartz.toml` and `mflux_model.json` before names, so it needs a folder.
+- **Swift.**
+  - `WorkerClient` hard-coded `-m qwartz --engine mflux|fake`, and `ReadyInfo.families` was required.
+  - A line that couldn't be decoded was dropped even when it answered a pending request. That request never ended, and a work command left `activeWork` set, so every later work command got `busy`. `request` had no timeout.
+  - `workerEnvironment` passed the whole app environment on, an inherited `HF_TOKEN` included.
+- **The app's single-worker assumptions.**
+  - `AppModel` held one client, state, stats, log and idle clock, and `unload()` silently did nothing while the queue had work.
+  - `JobQueue` had one `onFinished`, which took over Generate's result strip. It dropped the whole queue on any `WorkerError.exited` and couldn't report or cancel per owner.
+  - Quit stopped only the image worker, and `ensureLoaded` downloaded silently (Generate asks first).
+
+### Measured
+
+*Pending (Tasks 9 and 17).* To be recorded here:
+- the install of both defaults through the helper: smoothness of `progress` through the 5.3 GB xet shard, cancel and resume, and a SIGKILL mid-install then Resume;
+- load time, prefill and generation speed for each chat model;
+- the agent eval (at least 9 of 10 valid `generate_image` calls with thinking on);
+- the memory rule's timing (chat `unloaded` before the image job's first step, and the chat worker's footprint then);
+- Qwen-Image-2.1 Turbo with the big chat model;
+- the prompt-cache file decision;
+- both cross-worker SIGKILLs;
+- the grep for `hf_` in the logs.
 
 ## Appendix A: reproducing the API facts
 

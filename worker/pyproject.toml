@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.13"
 dependencies = [
     "mflux==0.24.0",
+    "mlx-lm==0.32.2",
 ]
 
 [project.scripts]
