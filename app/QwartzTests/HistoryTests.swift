@@ -316,6 +316,40 @@ struct HistoryTests {
         #expect(app.pendingTrash == nil && store.items().isEmpty && app.queue.message == nil)
     }
 
+    /// An image-to-image run from the mflux CLI: Reuse Settings brings back the init image and its strength.
+    @Test func anImageToImageSidecarKeepsItsInitImage() async throws {
+        let app = AppModel(settings: AppSettings(defaults: try TestSupport.defaults(), environment: [:]))
+        let folder = try TestSupport.temporaryDirectory()
+        let start = try png(folder, "start.png")
+        _ = try png(folder, "out.png")
+        try json(
+            ["prompt": "a fox at dusk", "seed": 3, "steps": 9, "model": "Tongyi-MAI/Z-Image-Turbo",
+             "image_path": start.path, "image_paths": NSNull(), "image_strength": 0.3],
+            to: folder.appending(path: "out.metadata.json"))
+        #expect(await app.history.importFolder(folder) == 1)
+        let row = try #require(app.history.items().first { $0.prompt == "a fox at dusk" })
+        #expect(row.kind == "generate")
+        app.reuse(row)
+        #expect(app.section == .generate)
+        #expect(app.generate.initImage?.path == start.path)
+        #expect(app.generate.imageStrength == 0.3)
+    }
+
+    /// History files written before the init-image fields existed still open, rows intact.
+    @Test func historyFromBeforeInitImagesStillOpens() throws {
+        let folder = try TestSupport.temporaryDirectory()
+        do {
+            let configuration = ModelConfiguration(url: folder.appending(path: "History.store"))
+            let old = try ModelContainer(for: HistoryV1.HistoryItem.self, configurations: configuration)
+            let context = ModelContext(old)
+            context.insert(HistoryV1.HistoryItem(prompt: "an old lighthouse", imagePath: "/x/old.png"))
+            try context.save()
+        }
+        let store = try HistoryStore.onDisk(folder: folder)
+        let row = try #require(store.items().first)
+        #expect(row.prompt == "an old lighthouse" && row.initImage == nil && row.imageStrength == nil)
+    }
+
     @Test func rowsOfADeletedDayFolderAreDropped() async throws {
         let store = HistoryStore.inMemory()
         let output = try TestSupport.temporaryDirectory()
@@ -355,5 +389,35 @@ struct HistoryTests {
         let image = try png(try TestSupport.temporaryDirectory(), "gen.png")
         app.queue.onFinished?(generateResult(image))
         #expect(app.history.items().map(\.imageURL) == [image])
+    }
+}
+
+/// HistoryItem as Milestone 5 shipped it, before `initImage` and `imageStrength`.
+enum HistoryV1 {
+    @Model final class HistoryItem {
+        var id = UUID()
+        var created = Date.now
+        var kind = "generate"
+        var modelKey = "z-image-turbo"
+        var modelLabel = "Z-Image Turbo"
+        var prompt: String
+        var negativePrompt: String?
+        var seed: Int?
+        var steps: Int?
+        var guidance: Double?
+        var width: Int?
+        var height: Int?
+        var seconds: Double?
+        var peakMemoryGB: Double?
+        @Attribute(.unique) var imagePath: String
+        var metadataPath: String?
+        var maskPath: String?
+        var references: [String] = []
+        var paramsJSON: Data?
+
+        init(prompt: String, imagePath: String) {
+            self.prompt = prompt
+            self.imagePath = imagePath
+        }
     }
 }

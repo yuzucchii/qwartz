@@ -379,6 +379,11 @@ This used the Debug build, the fake engine and a scratch output folder, driven i
   - **Right-click menu** on a History image: it lists Reuse Settings, Use as Reference, Use as Init Image, Copy Image, Reveal in Finder and Move to Trash…. Move to Trash… asks first, and Cancel keeps the image.
   - **More menu** in the detail pane: it lists the same actions. Move to Trash… then "Move to Trash" sent the test image and its sidecar to the Trash and removed the row.
   - **Settings pickers:** idle unload (Never to 60 minutes) and Generate model (built-in models plus the user's Heretic folder under Custom) both changed and saved their values (`idleUnloadMinutes`, `defaultGenerateModel`). Afterwards both were set back and the keys removed.
+- **Models folder:** this used a scratch folder set through `QWARTZ_MODELS_DIR`, and the user's own folder wasn't touched.
+  - Open Models Folder created the missing folder and opened it in Finder.
+  - After stand-in folders were added, Refresh Models listed the FLUX and ControlNet folders as unusable with their reasons.
+  - The same launch opened the user's History file with the fields added for image-to-image imports, a lightweight SwiftData migration. History opened without the "can't be saved" note, and the file was then restored.
+  - The reference strip's right-click menu is driven in the test process (`HandCheckTests.theReferenceStripMenuReordersAndRemoves`).
 
 ## Appendix A: reproducing the API facts
 

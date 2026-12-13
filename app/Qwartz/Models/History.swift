@@ -27,6 +27,10 @@ final class HistoryItem {
     var maskPath: String?
     var references: [String]
     var paramsJSON: Data?
+    /// Image-to-image: the starting image and how much of it is kept (imported sidecars; jobs keep theirs in
+    /// `paramsJSON`). Added after Milestone 5; SwiftData adds optional fields to existing files.
+    var initImage: String?
+    var imageStrength: Double?
 
     init(
         created: Date, kind: String, modelKey: String, modelLabel: String, prompt: String, imagePath: String,
@@ -288,6 +292,8 @@ final class HistoryStore {
         var metadataPath: String
         var maskPath: String?
         var references: [String]
+        var initImage: String?
+        var imageStrength: Double?
 
         func makeRow() -> HistoryItem {
             let row = HistoryItem(
@@ -302,6 +308,8 @@ final class HistoryStore {
             row.seconds = seconds
             row.metadataPath = metadataPath
             row.maskPath = maskPath
+            row.initImage = initImage
+            row.imageStrength = imageStrength
             return row
         }
     }
@@ -355,6 +363,10 @@ final class HistoryStore {
             steps: json["steps"] as? Int, guidance: json["guidance"] as? Double, width: nil, height: nil,
             seconds: json["generation_time_seconds"] as? Double, imagePath: image.path, metadataPath: sidecar.path,
             maskPath: nil, references: references)
+        if !isEdit, let start = json["image_path"] as? String {  // image-to-image (mflux's own keys)
+            entry.initImage = start
+            entry.imageStrength = json["image_strength"] as? Double
+        }
         if let width = json["width"] as? Int, let height = json["height"] as? Int {
             entry.width = width
             entry.height = height

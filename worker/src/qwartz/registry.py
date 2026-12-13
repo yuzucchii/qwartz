@@ -343,10 +343,16 @@ def _identify(folder: Path, name: str) -> tuple[str, str | None]:
                     return candidate, label
             if isinstance(info.get("base_model"), str):
                 raise _NotUsable(f"Based on {info['base_model']}, which Qwartz doesn't support yet.")
+            # A save of a built-in model records its registry key as model_name (a repo id has a "/").
+            if isinstance(info.get("model_name"), str) and "/" not in info["model_name"]:
+                raise _NotUsable(f"Based on {info['model_name']}, which Qwartz doesn't support yet.")
     # The entry's own name first, then (for a symlink) the name of the folder it points to.
     by_length = sorted(((alias, key) for key, aliases in ALIASES.items() for alias in aliases), key=lambda p: -len(p[0]))
     for candidate in dict.fromkeys((name, folder.name)):
         normalized = re.sub(r"[\s_]+", "-", candidate.lower())
+        # ControlNet variants share their base model's name ("qwen-image-2.1-turbo-controlnet-union").
+        if _contains(normalized, "controlnet"):
+            raise _NotUsable("Based on a ControlNet model, which Qwartz doesn't support yet.")
         for alias, key in by_length:
             if _contains(normalized, alias):
                 return key, label

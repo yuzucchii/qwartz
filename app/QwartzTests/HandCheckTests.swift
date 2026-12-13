@@ -7,8 +7,8 @@ import Testing
 /// The plan's hand checks (Task 5 step 3, Task 10 step 1), as far as they can run inside the test process:
 /// the real screens in an off-screen window (it never appears on a display), driven through the right-click menu path, the dialog's buttons and
 /// Settings' switches. SwiftUI only takes clicks and drags in an active key window, which would take the user's
-/// focus, so these still need a person: selecting a grid cell, the detail pane's More menu and Reuse Settings
-/// button, the Settings pickers, and painting a mask with the mouse. Nothing here touches the user's screen,
+/// focus, so selecting a grid cell, the detail pane's More menu and Reuse Settings button, the Settings pickers
+/// and painting a mask with the mouse were checked on screen (docs/RECON.md §16). Nothing here touches the user's screen,
 /// Trash or folders: files go to temporary folders, and "Trash" is one of them.
 @MainActor
 struct HandCheckTests {
@@ -83,6 +83,31 @@ struct HandCheckTests {
     }
 
     /// Presses the item titled `title` in `menu` the way choosing it would.
+    /// The Edit screen's reference thumbnails, left to right, each with its right-click menu.
+    private func referenceMenus(in window: NSWindow) -> [NSMenu] {
+        let host = window.contentView!
+        var found: [(x: CGFloat, menu: NSMenu)] = []
+        for y in stride(from: 4.0, to: host.bounds.maxY, by: 8) {
+            for x in stride(from: 4.0, to: host.bounds.maxX, by: 8) {
+                let point = NSPoint(x: x, y: y)
+                let event = mouse(.rightMouseDown, at: point, in: window)
+                guard let view = host.hitTest(point),
+                    let menu = sequence(first: view, next: \.superview).lazy.compactMap({ $0.menu(for: event) }).first,
+                    menu.items.contains(where: { $0.title == "Make First (Image to Edit)" })
+                else { continue }
+                found.append((x, menu))
+            }
+        }
+        // Thumbnails sit in one row: a gap along x starts the next one.
+        var menus: [NSMenu] = []
+        var lastX = -CGFloat.infinity
+        for (x, menu) in found.sorted(by: { $0.x < $1.x }) {
+            if x - lastX > 12 { menus.append(menu) }
+            lastX = x
+        }
+        return menus
+    }
+
     private func choose(_ title: String, in menu: NSMenu) -> Bool {
         menu.update()
         guard let index = menu.items.firstIndex(where: { $0.title == title }) else { return false }
@@ -225,6 +250,33 @@ struct HandCheckTests {
     /// A painted mask reaches the worker: `<stem>.mask.png` is written, the result appears, and History keeps
     /// the mask. (The strokes are added through the form, as the canvas does: SwiftUI only takes drags in an
     /// active key window.)
+    /// Task 5's reference strip: its right-click menu reorders and removes references.
+    @Test func theReferenceStripMenuReordersAndRemoves() async throws {
+        let output = try TestSupport.temporaryDirectory()
+        let app = try makeApp(output: output)
+        let refs = try ["a", "b", "c"].map { name in
+            let url = output.appending(path: "\(name).png")
+            try TestSupport.writePNG(width: 64, height: 48, to: url)
+            return url
+        }
+        app.edit.add(refs)
+        app.section = .edit
+        let window = window(ContentView(), app: app)
+        defer { window.close() }
+        func menus() async throws -> [NSMenu] {
+            try #require(await TestSupport.eventuallyValue {
+                let menus = referenceMenus(in: window)
+                return menus.count == app.edit.references.count ? menus : nil
+            })
+        }
+        #expect(choose("Make First (Image to Edit)", in: try await menus()[2]))
+        #expect(app.edit.references == [refs[2], refs[0], refs[1]])
+        #expect(choose("Move Right", in: try await menus()[0]))
+        #expect(app.edit.references == [refs[0], refs[2], refs[1]])
+        #expect(choose("Remove", in: try await menus()[2]))
+        #expect(app.edit.references == [refs[0], refs[2]])
+    }
+
     @Test func aMaskedEditRunsAndKeepsItsMask() async throws {
         let output = try TestSupport.temporaryDirectory()
         let app = try makeApp(history: try history().0, output: output)

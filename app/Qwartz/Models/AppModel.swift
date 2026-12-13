@@ -180,7 +180,7 @@ final class AppModel {
             let params = GenerateParams(
                 prompt: item.prompt, negativePrompt: item.negativePrompt, seed: item.seed ?? generate.fixedSeed,
                 steps: known ? item.steps : nil, guidance: item.guidance, width: item.width ?? size.0,
-                height: item.height ?? size.1, initImage: nil, imageStrength: nil, outputPath: "")
+                height: item.height ?? size.1, initImage: item.initImage, imageStrength: item.imageStrength, outputPath: "")
             generate.apply(params, modelKey: known ? item.modelKey : generate.modelKey)
             section = .generate
         }

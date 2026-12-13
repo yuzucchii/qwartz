@@ -11,6 +11,19 @@ struct SettingsTests {
         return AppSettings(defaults: defaults, environment: [:], physicalMemoryGB: memoryGB)
     }
 
+    /// $XDG_CONFIG_HOME/qwartz/models when it's an absolute path, else ~/.config; QWARTZ_MODELS_DIR wins.
+    @Test func customModelsFolderFollowsXDG() throws {
+        let defaults = try TestSupport.defaults()
+        func folder(_ environment: [String: String]) -> String {
+            AppSettings(defaults: defaults, environment: environment).customModelsFolder.path
+        }
+        let home = URL.homeDirectory.appending(path: ".config/qwartz/models").path
+        #expect(folder(["XDG_CONFIG_HOME": "/tmp/xdg"]) == "/tmp/xdg/qwartz/models")
+        #expect(folder(["XDG_CONFIG_HOME": "relative/xdg"]) == home)
+        #expect(folder([:]) == home)
+        #expect(folder(["XDG_CONFIG_HOME": "/tmp/xdg", "QWARTZ_MODELS_DIR": "/tmp/mine"]) == "/tmp/mine")
+    }
+
     @Test func tiers() {
         #expect(RAMTier(physicalMemoryGB: 16) == .small)
         #expect(RAMTier(physicalMemoryGB: 8) == .small)

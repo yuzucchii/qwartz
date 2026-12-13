@@ -57,6 +57,19 @@ def test_mflux_model_json(models_dir):
     assert specs["custom:saved-b"].base == "z-image-turbo"
 
 
+def test_controlnet_saves_are_unusable(models_dir):
+    # mflux-save of a built-in model records its registry key as model_name and no base_model
+    # (mflux 0.24.0, saved_model_info.py); a ControlNet key must not pass for the plain Turbo model.
+    info = {"model_name": "qwen-image-2.1-turbo-controlnet-union", "base_model": None}
+    make_model_folder(models_dir, "saved-controlnet", files={"mflux_model.json": json.dumps(info)})
+    assert "qwen-image-2.1-turbo-controlnet-union" in problem_for(models_dir, "saved-controlnet")
+
+
+def test_controlnet_names_are_unusable(models_dir):
+    make_model_folder(models_dir, "z-image-turbo-controlnet-union-2.1-q4")
+    assert "ControlNet" in problem_for(models_dir, "z-image-turbo-controlnet-union-2.1-q4")
+
+
 def test_custom_spec_copies_base_rules(models_dir):
     folder = make_model_folder(models_dir, "Qwen-Image-2.1-Heretic-mlx-4bit")
     spec = usable(models_dir)["custom:Qwen-Image-2.1-Heretic-mlx-4bit"]
