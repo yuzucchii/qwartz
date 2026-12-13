@@ -1,7 +1,8 @@
 # Milestones 7 and 8: model installer with Hugging Face search, then Chat with an image tool
 
-Status: draft 2026-12-13, revised after a three-reviewer builder check, waiting for the user's approval. The recon
-facts go into RECON §17 as the first step of the build (§16 already exists).
+Status: approved 2026-12-13 ("OK. build it"), after a three-reviewer builder check. Implementation plan:
+`docs/superpowers/plans/2026-12-13-installer-chat.md`. The recon facts go into RECON §17 as the first step of the build
+(§16 already exists).
 
 What the user said (quoted, since it settles scope):
 - "build a system to let the user install these by using huggingface-cli, and just putting them into the models
