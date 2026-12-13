@@ -230,6 +230,7 @@ private struct ModelsList: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(paused.name)
                 Text(pausedDetails(paused)).font(.caption).foregroundStyle(.secondary)
+                Text(ModelText.pauseNote).font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
             if paused.repo != nil && paused.sha != nil {
@@ -293,7 +294,7 @@ private struct InstallRow: View {
             }
             Spacer()
             Button(install.isFailed ? "Dismiss" : "Cancel") { app.library.cancel(install.id) }
-                .help(install.isRunning ? "Pauses the install; Resume picks it up from the files already there." : "")
+                .help(install.isRunning ? ModelText.pauseNote : "")
         }
     }
 
@@ -449,6 +450,9 @@ private struct ModelDetail: View {
 
 /// Short descriptions of repos for rows and the detail pane.
 enum ModelText {
+    /// What a pause keeps: huggingface_hub never resumes a partial file (RECON §17).
+    static let pauseNote = "Pausing keeps the files already downloaded; a file still downloading starts over."
+
     static func hubURL(_ repo: String) -> URL? {
         URL(string: "https://huggingface.co/\(repo)")
     }

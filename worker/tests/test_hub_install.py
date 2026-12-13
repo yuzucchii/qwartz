@@ -36,6 +36,9 @@ SHARD_BYTES = 60_000
 FAST = {"chunk": 16384, "delay": 0.0}
 STEADY = {"chunk": 4096, "delay": 0.02}  # about 0.3 s a shard: a few progress events
 SLOW = {"chunk": 4096, "delay": 0.03}  # about 0.45 s a shard: time to stop it midway
+# hf 1.33's two bars: a transfer line every 0.05 s, while a shard reaches the disk in one flush after about 1.5 s.
+XET = {"bars": "xet", "chunk": 2048, "delay": 0.05}
+XET_RATE = 2048 / 0.05  # bytes a second on the network, at best
 AGENT_VARIABLES = ("AI_AGENT", "AGENT", "CLAUDECODE", "CLAUDE_CODE")
 GIB = 1024**3
 PROGRESS_SECONDS = hub_install.PROGRESS_SECONDS  # the real interval, before `quick` shortens it
@@ -377,7 +380,113 @@ def test_hf_progress_lines():
     assert parse("Downloading (incomplete total...): 1234B / 5000B") == 1234  # the fake's
     assert parse("Fetching 16 files:  50%|█████     | 8/16 [00:01<00:01,  6.00it/s]") is None
     assert parse("Downloading bytes: |██████████| 3.87kB,  1.20MB/s") is None
+    assert parse("Downloading bytes: █████     |  305MB, 18.5MB/s  \x1b[A") is None
     assert parse("Error: Access denied. This repository requires approval.") is None
+
+
+def test_hf_transfer_lines():
+    parse = hub_install.parse_transfer
+    # hf 1.33's transfer bar (XET_TRANSFER_BAR_FORMAT): bytes from the network this run, unit-scaled, no total.
+    assert parse("Downloading bytes: █████     |  305MB, 18.5MB/s  \x1b[A") == 305_000_000
+    assert parse("Downloading bytes:           | 16.3kB            ") == 16_300
+    assert parse("\x1b[ADownloading bytes: ██████████| 1.23GB, 41.0MB/s  ") == 1_230_000_000
+    assert parse("Downloading bytes: ██████████|  586MB, 15.2MB/s  ") == 586_000_000
+    assert parse("Downloading bytes:           | 0.00B            ") == 0
+    assert parse("Downloading bytes:           |   999B,  1.00kB/s  ") == 999
+    # Not the transfer bar: the reconstruction bar (bytes on disk), the fake's own bar, the files bar, an error.
+    assert parse("Reconstructing (incomplete total...):  45%|████▍     |  268MB /  600MB, 7.84MB/s  \x1b[A") is None
+    assert parse("Reconstruction complete: 100%|██████████| 5.98GB / 5.98GB,  41.0MB/s") is None
+    assert parse("Downloading (incomplete total...): 1234B / 5000B") is None
+    assert parse("Fetching 16 files:  50%|█████     | 8/16 [00:01<00:01,  6.00it/s]") is None
+    assert parse("Error: Access denied. This repository requires approval.") is None
+    # hf's stderr as it comes: lines ended by \r or \n, each followed by ESC[A, the two bars interleaved.
+    output = hub_install._HfOutput()
+    output.read_stderr(io.BytesIO(
+        "\rDownloading bytes:           | 16.3kB            \x1b[A"
+        "\rDownloading bytes: █████     |  305MB, 18.5MB/s  \x1b[A"
+        "\nReconstructing (incomplete total...):  45%|████▍     |  268MB /  600MB, 7.84MB/s  \x1b[A"
+        "\rDownloading bytes: ██████    |  312MB, 18.4MB/s  \x1b[A".encode()
+    ))  # fmt: skip
+    assert (output.transferred, output.reconstructed) == (312_000_000, 268_000_000)
+    assert (output.last_line, output.last_error) == (None, None)
+    assert hub_install._HfOutput().transferred is None  # no transfer bar seen yet
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["fresh", "resume"])
+def test_progress_follows_transfer_bytes_between_disk_flushes(fake, models_dir, monkeypatch, resume):
+    """The bytes on disk and the reconstruction bar move only when a shard is flushed whole, about 1.5 s apart; the
+    transfer bar moves every 0.05 s, and `done` follows it, added to what was already in place."""
+    monkeypatch.setattr(hub_install, "PROGRESS_SECONDS", PROGRESS_SECONDS)
+    already = 0
+    if resume:  # the first shard finished before a pause
+        staging = paused_folder(models_dir, fake)
+        (staging / SHARDS[0]).write_bytes(b"w" * SHARD_BYTES)
+        already = SHARD_BYTES
+    fake.set_plan(**XET)
+    code, events = run_install(fake, models_dir)
+    assert code == 0 and events[-1]["event"] == "installed", events
+    assert events[0]["missing_bytes"] == fake.total - already
+    timed = [(t, e) for e, t in zip(events, events.times, strict=True) if e["event"] == "progress"]
+    done = [e["done"] for _, e in timed]
+    assert done[0] == already and done[-1] == fake.total
+    assert done == sorted(done) and all(d <= fake.total for d in done)
+    # Once it starts moving, `done` moves at least every second until the last byte.
+    changes = [t for (t, e), (_, before) in zip(timed[1:], timed) if e["done"] > before["done"]]
+    gaps = [round(later - earlier, 2) for earlier, later in zip(changes, changes[1:])]
+    assert len(changes) >= 5 and max(gaps) <= 1.0, (gaps, done)
+    # bytes_per_s is the network's rate, not the disk's: it doesn't sink while a shard is still in memory.
+    settled = [e["bytes_per_s"] for t, e in timed if changes[0] + 1.0 <= t <= changes[-1]]
+    assert settled and min(settled) >= 0.4 * XET_RATE and max(settled) <= 1.2 * XET_RATE, settled
+
+
+def test_rate_follows_the_transfer_bar(tmp_path, monkeypatch):
+    """`bytes_per_s` is the transfer bar's rate over 5 s, steady while xet's flushes make the disk jump; with nothing
+    arriving, the heartbeat keeps coming every second and the rate falls to 0."""
+    monkeypatch.setattr(hub_install, "PROGRESS_SECONDS", PROGRESS_SECONDS)
+    mb = 1_000_000
+    clock = {"now": 1000.0}
+    disk = {"bytes": 0}
+    monkeypatch.setattr(hub_install, "disk_bytes", lambda staging, planned: disk["bytes"])
+    total = 200 * mb
+    events = Events()
+    progress = hub_install._Progress(
+        events, tmp_path, {"model.safetensors": total}, total, 0, clock=lambda: clock["now"]
+    )
+    progress.tick(0, None, force=True)
+    received = written = 0
+    for step in range(1, 81):  # 8 s at 10 MB/s, a transfer line every 0.1 s
+        clock["now"] += 0.1
+        received += mb
+        if step % 30 == 0:  # a flush: the disk and the reconstruction bar jump, a little ahead (xet compresses)
+            written = disk["bytes"] = int(received * 1.02)
+        progress.tick(written, received)
+    progress.tick(written, received, force=True)  # the last of it
+    moving = events.of("progress")[1:]
+    assert len(moving) >= 25
+    assert all(later["done"] > earlier["done"] for earlier, later in zip(moving, moving[1:]))
+    assert all(abs(e["bytes_per_s"] - 10 * mb) < 1000 for e in moving), [e["bytes_per_s"] for e in moving]
+    assert moving[-1]["done"] == 80 * mb
+    stalled_from = len(events)
+    for _ in range(70):  # 7 s with nothing new
+        clock["now"] += 0.1
+        progress.tick(written, received)
+    stalled = events[stalled_from:]
+    assert 6 <= len(stalled) <= 7 and all(e["done"] == 80 * mb for e in stalled)
+    rates = [e["bytes_per_s"] for e in stalled]
+    assert rates == sorted(rates, reverse=True) and rates[-1] == 0.0, rates
+
+
+@pytest.mark.parametrize("ratio", [0.9, 1.25])
+def test_last_progress_is_the_total(fake, models_dir, ratio):
+    """xet compresses, so the transfer bar can end below the files' sizes (or above, with retries); `done` never
+    passes `total`, and the last progress before `installed` is `done == total`."""
+    fake.set_plan(**{**XET, "chunk": 8192, "delay": 0.01, "transfer_ratio": ratio, "flush": 20_000})
+    code, events = run_install(fake, models_dir)
+    assert code == 0 and events[-1]["event"] == "installed", events
+    last = events[-2]
+    assert (last["event"], last["done"], last["total"]) == ("progress", fake.total, fake.total)
+    done = [p["done"] for p in events.of("progress")]
+    assert done == sorted(done) and all(d <= fake.total for d in done)
 
 
 # Pausing: SIGTERM and stdin --------------------------------------------------------------------------------------

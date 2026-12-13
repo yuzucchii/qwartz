@@ -9,7 +9,11 @@ and inherited by `hf`, tells a running attempt from a dead one; the record's pid
 
 SIGTERM or SIGINT to the helper, and EOF on a stdin that is a pipe or a socket (the app quit or died), pause the
 install: `hf` is stopped, the `.incomplete` files it leaves are deleted, the finished files stay, and `paused` is
-sent. `hf` resumes per file, so Resume fetches only what is missing.
+sent. `hf` skips the finished files, so Resume fetches only what is missing; a file that was still downloading starts
+over, since huggingface_hub never resumes a partial file (RECON §17).
+
+Progress follows `hf`'s transfer bar, the bytes received from the network, which moves several times a second; the
+bytes on disk and the reconstruction bar move only when xet flushes, tens of seconds apart (RECON §17).
 """
 
 from __future__ import annotations
@@ -246,14 +250,14 @@ class _Install:
 
         self._start_hf(repo, staging)
         progress = _Progress(self.emit, staging, planned, total, already)
-        progress.tick(0, force=True)
+        progress.tick(0, None, force=True)
         while True:
             code = self.hf.poll()  # first: a pause that comes once hf has exited 0 lets the install complete
             if code is not None:
                 break
             if self.stop_reason is not None:
                 return self._pause(staging, planned, total)
-            progress.tick(self.hf_output.done)
+            progress.tick(self.hf_output.reconstructed, self.hf_output.transferred)
             time.sleep(POLL_SECONDS)
         self._join_readers()
         log.info("hf exited with status %d", code)
@@ -642,30 +646,46 @@ def _regular_size(path: Path) -> int | None:
 
 # hf's output --------------------------------------------------------------------------------------------------------
 
-# A byte bar as huggingface_hub 1.33 draws it ("… 3.87kB / 20.0MB", tqdm's format_sizeof, powers of 1000) or the
-# fake hf does ("1234B / 5000B"). The other bars ("Fetching 16 files … 8/16", "Downloading bytes: … 3.87kB") don't
-# have "B / …B".
+# hf 1.33 draws two byte bars (RECON §17), with sizes by tqdm's format_sizeof (powers of 1000, three digits):
+# - the reconstruction bar, the bytes written to disk, "Reconstructing (incomplete total...): … 268MB /  600MB",
+#   or the fake hf's own "1234B / 5000B": a count with "B / …B" after it; it moves only when xet flushes;
+# - the transfer bar, the bytes received from the network, "Downloading bytes: █████     |  305MB, 18.5MB/s": a count
+#   after the bar, with no total; it moves several times a second.
+# The files bar ("Fetching 16 files … 8/16") is neither.
 PROGRESS_LINE = re.compile(r"(\d+(?:\.\d+)?)\s*([kMGTPEZY]?)B\s*/\s*\d+(?:\.\d+)?\s*[kMGTPEZY]?B")
+TRANSFER_LINE = re.compile(r"Downloading bytes:[^|]*\|\s*(\d+(?:\.\d+)?)\s*([kMGTPEZY]?)B(?!\s*/)")
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 SIZE_PREFIXES = "kMGTPEZY"
 
 
 def parse_progress(text: str) -> int | None:
-    """The bytes done in one line of hf's stderr, or None when it isn't a byte bar."""
-    match = PROGRESS_LINE.search(ANSI_ESCAPE.sub("", text))
+    """The bytes written to disk in one line of hf's stderr (its reconstruction bar), or None when it isn't that."""
+    return _bytes(PROGRESS_LINE.search(ANSI_ESCAPE.sub("", text)))
+
+
+def parse_transfer(text: str) -> int | None:
+    """The bytes received from the network in one line of hf's stderr (its transfer bar), or None when it isn't
+    that."""
+    return _bytes(TRANSFER_LINE.search(ANSI_ESCAPE.sub("", text)))
+
+
+def _bytes(match: re.Match | None) -> int | None:
     if match is None:
         return None
     number, prefix = match.groups()
     scale = 1000 ** (SIZE_PREFIXES.index(prefix) + 1) if prefix else 1
-    return int(float(number) * scale)
+    return round(float(number) * scale)
 
 
 class _HfOutput:
-    """hf's stderr, read on a thread of its own: the bytes its byte bar shows (this run's only: files already in
-    place aren't counted), the last `Error: …` line, and the last other line, which is logged."""
+    """hf's stderr, read on a thread of its own: the bytes its two byte bars show (this run's only: files already in
+    place aren't counted), the last `Error: …` line, and the last other line, which is logged. `transferred` is None
+    until a transfer bar has been seen; it is the bar's latest count, which drops when an HTTP retry starts a file
+    over (`file_download.py:416`)."""
 
     def __init__(self):
-        self.done = 0
+        self.reconstructed = 0
+        self.transferred: int | None = None
         self.last_error: str | None = None
         self.last_line: str | None = None
 
@@ -689,11 +709,12 @@ class _HfOutput:
         text = ANSI_ESCAPE.sub("", raw.decode("utf-8", errors="replace")).strip()
         if not text:
             return
-        done = parse_progress(text)
-        if done is not None:
-            self.done = max(self.done, done)
-            return
-        if "|" in text:  # another progress bar
+        transferred, reconstructed = parse_transfer(text), parse_progress(text)
+        if transferred is not None:
+            self.transferred = transferred
+        if reconstructed is not None:
+            self.reconstructed = max(self.reconstructed, reconstructed)
+        if transferred is not None or reconstructed is not None or "|" in text:  # a progress bar
             return
         if text.startswith("Error:"):
             self.last_error = text.removeprefix("Error:").strip()
@@ -713,24 +734,38 @@ def _drain_stdout(stream) -> None:
 
 
 class _Progress:
-    """`progress` events: the larger of the bytes hf reports plus what was already in place, and the bytes on disk;
-    never more than `total`, never going down, at most every PROGRESS_SECONDS."""
+    """`progress` events (PROTOCOL, install, Progress). `done` follows what was already in place plus the bytes hf
+    has received from the network this run (its transfer bar). It is never less than the bytes in the staging
+    folder, or than what was in place plus the bytes hf has written this run (its reconstruction bar), which move
+    only when xet flushes. Never more than `total`, never going down, at most every PROGRESS_SECONDS, and at least
+    every HEARTBEAT_SECONDS. `bytes_per_s` is the transfer bar's rate over RATE_WINDOW_SECONDS (`done`'s while hf
+    shows no transfer bar)."""
 
-    def __init__(self, emit: Emit, staging: Path, planned: dict[str, int], total: int, already: int):
+    def __init__(
+        self, emit: Emit, staging: Path, planned: dict[str, int], total: int, already: int, clock=time.monotonic
+    ):
         self.emit = emit
         self.staging = staging
         self.planned = planned
         self.total = total
         self.already = already
+        self.clock = clock
         self.done: int | None = None
+        self.received: int | None = None  # the transfer bar's count, once there is one
         self.sent_at: float | None = None
-        self.samples: deque[tuple[float, int]] = deque()
+        self.samples: deque[tuple[float, int, int]] = deque()  # (time, done, received) of each event sent
 
-    def tick(self, reported: int, force: bool = False) -> None:
-        now = time.monotonic()
+    def tick(self, written: int, received: int | None, force: bool = False) -> None:
+        """`written` is the reconstruction bar's count, `received` the transfer bar's (None until hf shows one)."""
+        now = self.clock()
         if not force and self.sent_at is not None and now - self.sent_at < PROGRESS_SECONDS:
             return
-        done = min(self.total, max(self.done or 0, self.already + reported, disk_bytes(self.staging, self.planned)))
+        if received is not None:
+            self.received = received
+        sources = [self.done or 0, self.already + written, disk_bytes(self.staging, self.planned)]
+        if self.received is not None:
+            sources.append(self.already + self.received)
+        done = min(self.total, max(sources))
         quiet = self.sent_at is not None and now - self.sent_at < HEARTBEAT_SECONDS
         if not force and done == self.done and quiet:
             return
@@ -741,17 +776,19 @@ class _Progress:
         if self.done == self.total:
             return
         if self.sent_at is not None:
-            wait = PROGRESS_SECONDS - (time.monotonic() - self.sent_at)
+            wait = PROGRESS_SECONDS - (self.clock() - self.sent_at)
             if wait > 0:
                 time.sleep(wait)
-        self._send(self.total, time.monotonic())
+        self._send(self.total, self.clock())
 
     def _send(self, done: int, now: float) -> None:
-        self.samples.append((now, done))
+        received = self.received or 0
+        self.samples.append((now, done, received))
         while len(self.samples) > 1 and now - self.samples[0][0] > RATE_WINDOW_SECONDS:
             self.samples.popleft()
-        then, before = self.samples[0]
-        rate = (done - before) / (now - then) if now > then else 0.0
+        then, done_then, received_then = self.samples[0]
+        moved = received - received_then if self.received is not None else done - done_then
+        rate = max(0, moved) / (now - then) if now > then else 0.0
         self.done, self.sent_at = done, now
         self.emit("progress", done=done, total=self.total, bytes_per_s=round(float(rate), 1))
 
