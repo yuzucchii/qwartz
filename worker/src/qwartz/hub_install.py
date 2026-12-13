@@ -735,11 +735,19 @@ def _drain_stdout(stream) -> None:
 
 class _Progress:
     """`progress` events (PROTOCOL, install, Progress). `done` follows what was already in place plus the bytes hf
-    has received from the network this run (its transfer bar). It is never less than the bytes in the staging
-    folder, or than what was in place plus the bytes hf has written this run (its reconstruction bar), which move
-    only when xet flushes. Never more than `total`, never going down, at most every PROGRESS_SECONDS, and at least
-    every HEARTBEAT_SECONDS. `bytes_per_s` is the transfer bar's rate over RATE_WINDOW_SECONDS (`done`'s while hf
-    shows no transfer bar)."""
+    has received from the network this run (its transfer bar), plus `offset`. It is never less than the bytes in the
+    staging folder, or than what was in place plus the bytes hf has written this run (its reconstruction bar), which
+    move only when xet flushes. Never more than `total`, never going down, at most every PROGRESS_SECONDS, and at
+    least every HEARTBEAT_SECONDS. `bytes_per_s` is the transfer bar's rate over RATE_WINDOW_SECONDS (`done`'s while
+    hf shows no transfer bar).
+
+    xet compresses, so the transfer bar falls behind the files' bytes by a share of every byte fetched, a gap that
+    grows for the whole run. A flush that brings the disk up to the true count would then hold `done` until the
+    transfer bar made up the whole gap, a stall that grows with the install. `offset` is the largest amount the disk
+    has been ahead of the transfer count: it only rises, and never past the bytes really received. It ratchets on
+    the disk alone, not the reconstruction bar: an HTTP retry that starts a file over takes the bytes back from both
+    bars and truncates the file (`file_download.py:404-416`), but `_HfOutput` keeps the reconstruction bar's highest
+    count, which would count the retried bytes twice."""
 
     def __init__(
         self, emit: Emit, staging: Path, planned: dict[str, int], total: int, already: int, clock=time.monotonic
@@ -752,6 +760,7 @@ class _Progress:
         self.clock = clock
         self.done: int | None = None
         self.received: int | None = None  # the transfer bar's count, once there is one
+        self.offset = 0  # the most the disk has been ahead of what was in place plus `received`
         self.sent_at: float | None = None
         self.samples: deque[tuple[float, int, int]] = deque()  # (time, done, received) of each event sent
 
@@ -762,9 +771,11 @@ class _Progress:
             return
         if received is not None:
             self.received = received
-        sources = [self.done or 0, self.already + written, disk_bytes(self.staging, self.planned)]
+        disk = disk_bytes(self.staging, self.planned)
+        sources = [self.done or 0, self.already + written, disk]
         if self.received is not None:
-            sources.append(self.already + self.received)
+            self.offset = max(self.offset, disk - (self.already + self.received))
+            sources.append(self.already + self.received + self.offset)
         done = min(self.total, max(sources))
         quiet = self.sent_at is not None and now - self.sent_at < HEARTBEAT_SECONDS
         if not force and done == self.done and quiet:

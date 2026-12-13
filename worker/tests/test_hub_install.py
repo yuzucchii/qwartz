@@ -465,15 +465,82 @@ def test_rate_follows_the_transfer_bar(tmp_path, monkeypatch):
     assert len(moving) >= 25
     assert all(later["done"] > earlier["done"] for earlier, later in zip(moving, moving[1:]))
     assert all(abs(e["bytes_per_s"] - 10 * mb) < 1000 for e in moving), [e["bytes_per_s"] for e in moving]
-    assert moving[-1]["done"] == 80 * mb
+    lead = int(60 * mb * 1.02) - 60 * mb  # the most the disk was ahead of the transfer bar: the second flush
+    assert moving[-1]["done"] == 80 * mb + lead  # the transfer bar's count, plus that
     stalled_from = len(events)
     for _ in range(70):  # 7 s with nothing new
         clock["now"] += 0.1
         progress.tick(written, received)
     stalled = events[stalled_from:]
-    assert 6 <= len(stalled) <= 7 and all(e["done"] == 80 * mb for e in stalled)
+    assert 6 <= len(stalled) <= 7 and all(e["done"] == 80 * mb + lead for e in stalled)
     rates = [e["bytes_per_s"] for e in stalled]
     assert rates == sorted(rates, reverse=True) and rates[-1] == 0.0, rates
+
+
+@pytest.mark.parametrize("ratio", [0.977, 0.9])
+def test_progress_keeps_moving_while_xet_compresses(tmp_path, monkeypatch, ratio):
+    """xet compresses, so the transfer bar falls behind the true bytes by (1 - ratio) of every byte fetched, a gap
+    that grows for the whole run (586 MB for a 600 MB file, RECON §17). Every flush brings the disk up to the true
+    count. `done` must not then wait for the transfer bar to make up the whole gap, nor claim bytes not yet received,
+    and `bytes_per_s` stays the network's rate."""
+    monkeypatch.setattr(hub_install, "PROGRESS_SECONDS", PROGRESS_SECONDS)
+    mb = 1_000_000
+    clock = {"now": 1000.0}
+    disk = {"bytes": 0}
+    monkeypatch.setattr(hub_install, "disk_bytes", lambda staging, planned: disk["bytes"])
+    sizes = (1500 * mb, 1500 * mb)  # two shards, one after the other
+    rate = 15 * mb  # on the network, a second
+    truth = {"bytes": 0.0}  # the files' bytes received so far
+    sent: list[tuple[float, int, float, float]] = []  # (time, done, bytes_per_s, truth) of each event
+
+    def emit(event: str, **fields) -> None:
+        sent.append((clock["now"], fields["done"], fields["bytes_per_s"], truth["bytes"]))
+
+    progress = hub_install._Progress(emit, tmp_path, {}, sum(sizes), 0, clock=lambda: clock["now"])
+    progress.tick(0, None, force=True)
+    transferred = 0.0
+    finished = 0
+    for size in sizes:
+        received = flushed = 0.0
+        while received < size:  # a transfer line every 0.1 s, a flush every 300 MB
+            clock["now"] += 0.1
+            transferred += rate * 0.1
+            received = min(size, received + rate * 0.1 / ratio)
+            truth["bytes"] = finished + received
+            if received - flushed >= 300 * mb or received == size:
+                flushed = received
+                disk["bytes"] = finished + int(flushed)
+            progress.tick(disk["bytes"], int(transferred))
+        finished += size
+    changes = [t for (t, done, _, _), (_, before, _, _) in zip(sent[1:], sent) if done > before]
+    gaps = [round(later - earlier, 2) for earlier, later in zip(changes, changes[1:])]
+    assert len(changes) > 100 and max(gaps) <= 1.0, max(gaps)
+    assert all(done <= true for _, done, _, true in sent)
+    assert sent[-1][1] == sum(sizes)
+    settled = [bytes_per_s for t, _, bytes_per_s, _ in sent if t >= 1000.0 + hub_install.RATE_WINDOW_SECONDS]
+    assert settled and all(abs(r - rate) < 0.01 * rate for r in settled), (min(settled), max(settled))
+
+
+def test_a_restarted_http_download_is_not_counted_twice(tmp_path, monkeypatch):
+    """A server that answers a Range retry with 200 makes huggingface_hub truncate the file and take the bytes back
+    from both bars (`file_download.py:404-416`). The disk falls with the transfer bar, while `_HfOutput` keeps the
+    reconstruction bar's highest count. `done` waits for the new attempt to pass the old one and never runs ahead of
+    it."""
+    monkeypatch.setattr(hub_install, "PROGRESS_SECONDS", PROGRESS_SECONDS)
+    mb = 1_000_000
+    clock = {"now": 1000.0}
+    disk = {"bytes": 0}
+    monkeypatch.setattr(hub_install, "disk_bytes", lambda staging, planned: disk["bytes"])
+    events = Events()
+    progress = hub_install._Progress(events, tmp_path, {}, 100 * mb, 0, clock=lambda: clock["now"])
+    progress.tick(0, None, force=True)
+    written = 0
+    for received in [*range(0, 61 * mb, 3 * mb), *range(0, 101 * mb, 3 * mb)]:  # 60 MB, then from the start
+        clock["now"] += 0.3
+        disk["bytes"] = received  # HTTP writes as it receives
+        written = max(written, received)
+        progress.tick(written, received)
+        assert progress.done == max(written, received), (received, progress.done)
 
 
 @pytest.mark.parametrize("ratio", [0.9, 1.25])
