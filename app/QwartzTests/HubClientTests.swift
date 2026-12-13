@@ -6,6 +6,7 @@ import Testing
 
 /// HubClient against the real hub helper (`python -m qwartz.hub --fake …`): recorded Hugging Face answers, the fake
 /// `hf` for installs, a Hugging Face home with no token file, and offline. Never the network or real weights.
+@MainActor
 @Suite(.timeLimit(.minutes(2)))
 struct HubClientTests {
     private static let deepSeek = "digiflow/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit"
@@ -261,6 +262,79 @@ struct HubClientTests {
             Issue.record("start should fail without a venv")
         } catch HubError.launchFailed(let why) {
             #expect(why.contains("uv sync"))
+        }
+    }
+
+    // MARK: A helper from another version
+
+    /// A worker folder whose `qwartz.hub` is `Fixtures/stub_hub.py`, run by the venv's interpreter (standard
+    /// library only). It answers in lines this app can't read, as a helper from another version might.
+    private func stubClient() throws -> HubClient {
+        let folder = try TestSupport.temporaryDirectory()
+        let package = folder.appending(path: "qwartz", directoryHint: .isDirectory)
+        let bin = folder.appending(path: ".venv/bin", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        try Data().write(to: package.appending(path: "__init__.py"))
+        try FileManager.default.copyItem(
+            at: TestSupport.repoRoot.appending(path: "app/QwartzTests/Fixtures/stub_hub.py"),
+            to: package.appending(path: "hub.py"))
+        try FileManager.default.createSymbolicLink(
+            at: bin.appending(path: "python"), withDestinationURL: TestSupport.workerDirectory.appending(path: ".venv/bin/python"))
+        return HubClient(
+            configuration: HubConfiguration(
+                workerDirectory: folder, fixtures: nil, hfCommand: nil, token: nil,
+                baseEnvironment: ProcessInfo.processInfo.environment))
+    }
+
+    @Test func anUnreadableLineFailsTheRun() async throws {
+        let client = try stubClient()
+        do {
+            _ = try await client.scan(modelsDir: try TestSupport.temporaryDirectory())
+            Issue.record("an unreadable scan should fail")
+        } catch HubError.unreadableReply(let event, let detail) {
+            #expect(event == "scan")
+            #expect(detail.hasPrefix("installed: "), "where in the line: \(detail)")
+            let message = HubError.unreadableReply(event: event, detail: detail).localizedDescription
+            #expect(message.contains("\"scan\"") && message.contains("uv sync") && !message.contains("Try again"))
+        }
+
+        // A line that isn't JSON fails the run too, even though a valid answer follows it.
+        do {
+            _ = try await client.search(query: "x", kind: "any", sort: "downloads", limit: 1)
+            Issue.record("a search with an unreadable line should fail")
+        } catch HubError.unreadableReply(let event, let detail) {
+            #expect(event == nil && detail.contains("JSON"))
+            #expect(HubError.unreadableReply(event: nil, detail: detail).localizedDescription.contains("a line from"))
+        }
+
+        // An install's last line can't be read: the run fails, rather than ending as a cancel would.
+        let run = try await client.install(
+            repo: "a/b", sha: String(repeating: "0", count: 40), modelsDir: try TestSupport.temporaryDirectory())
+        var seen: [HubEvent] = []
+        do {
+            for try await event in run.events { seen.append(event) }
+            Issue.record("an unreadable installed line should fail the run")
+        } catch HubError.unreadableReply(let event, let detail) {
+            #expect(event == "installed" && detail == "bytes is missing")
+        }
+        #expect(seen == [.progress(done: 1, total: 2, bytesPerSecond: 0)])
+        #expect(run.logTail().contains { $0.hasPrefix("[qwartz] unreadable hub helper line: ") && $0.contains(#""installed""#) })
+
+        // The helper's own error still wins: it says what went wrong.
+        await #expect(throws: HubError.failed(code: "network", message: "Hugging Face couldn't be reached.")) {
+            try await client.whoami()
+        }
+    }
+
+    @Test func onlyEventsThisAppDoesntKnowIsNoReply() async throws {
+        do {
+            _ = try await stubClient().parse("a/b")
+            Issue.record("parse without a parsed event should fail")
+        } catch HubError.noReply(let logTail) {
+            #expect(logTail.contains { $0.contains("parsed_v2") }, "the tail names the event")
+            let message = HubError.noReply(logTail: logTail).localizedDescription
+            #expect(message.contains("parsed_v2") && message.contains("uv sync"))
         }
     }
 

@@ -34,8 +34,16 @@ enum HubError: Error, Equatable, LocalizedError {
     /// last lines of its stderr.
     case exited(Int32, logTail: [String] = [])
     case launchFailed(String)
-    /// The helper finished without the answer the command expects.
-    case noReply
+    /// The helper exited cleanly without the answer the command expects, as one from another version might, and
+    /// the last lines of its stderr (which name any events this app doesn't know).
+    case noReply(logTail: [String] = [])
+    /// A line on the helper's stdout that this app can't decode: the event it names (nil when it names none) and
+    /// what was wrong. The run fails once the helper has exited, unless it sent an `error` event. The line itself
+    /// is in the log tail.
+    case unreadableReply(event: String?, detail: String)
+
+    /// A helper this app can't read is from another version of the worker folder.
+    private static let updateAdvice = "The worker folder may not match this version of Qwartz: run `uv sync` in it."
 
     var errorDescription: String? {
         switch self {
@@ -43,13 +51,20 @@ enum HubError: Error, Equatable, LocalizedError {
             return message
         case .exited(let status, let logTail):
             let how = status < 0 ? "was stopped by signal \(-status)" : "exited with status \(status)"
-            let last = logTail.last { !$0.allSatisfy(\.isWhitespace) }.map { String($0.prefix(300)) }
-            return "The hub helper \(how)\(last.map { " (\($0))" } ?? ""). Try again."
+            return "The hub helper \(how)\(Self.lastLine(of: logTail)). Try again."
         case .launchFailed(let why):
             return why
-        case .noReply:
-            return "The hub helper finished without an answer. Try again."
+        case .noReply(let logTail):
+            return "The hub helper finished without an answer\(Self.lastLine(of: logTail)). \(Self.updateAdvice)"
+        case .unreadableReply(let event, let detail):
+            let what = event.map { "the hub helper's \"\($0)\" event" } ?? "a line from the hub helper"
+            return "Qwartz can't read \(what) (\(detail)). \(Self.updateAdvice)"
         }
+    }
+
+    /// " (the last line)", or nothing when the tail is blank.
+    private static func lastLine(of logTail: [String]) -> String {
+        logTail.last { !$0.allSatisfy(\.isWhitespace) }.map { " (\($0.prefix(300)))" } ?? ""
     }
 }
 
@@ -59,7 +74,8 @@ struct HubRun: Sendable {
     /// The helper's arguments after the interpreter (`-m qwartz.hub …`). Pasted text never goes here.
     let arguments: [String]
     /// The run's events, in order. The stream ends once the helper has exited: normally after exit status 0 or a
-    /// `cancel()`, with `HubError.failed` after an `error` event (which it doesn't yield), else `HubError.exited`.
+    /// `cancel()`, with `HubError.failed` after an `error` event (which it doesn't yield), with
+    /// `HubError.unreadableReply` after a line it can't decode (which it skips), else with `HubError.exited`.
     let events: AsyncThrowingStream<HubEvent, any Error>
     fileprivate let control: HubRunControl
 
@@ -212,7 +228,7 @@ actor HubClient {
                 if answer == nil { answer = pick(event) }
             }
             try Task.checkCancellation()
-            guard let answer else { throw HubError.noReply }
+            guard let answer else { throw HubError.noReply(logTail: run.logTail()) }
             return answer
         } onCancel: {
             run.cancel()
@@ -250,6 +266,8 @@ private final class HubRunControl: Sendable {
         var exit: (status: Int32, signaled: Bool)?
         var openPipes = 2
         var failure: (code: String, message: String)?
+        /// The first line that didn't decode.
+        var unreadable: (event: String?, detail: String)?
         var cancelRequested = false
         var finished = false
         var tail: [String] = []
@@ -304,12 +322,21 @@ private final class HubRunControl: Sendable {
         do {
             event = try HubEvent.decode(line)
         } catch {
+            // Skipped, so a run's other events still arrive, but remembered: the run can't end as if all were well.
             logged("[qwartz] unreadable hub helper line: \(String(decoding: line.prefix(300), as: UTF8.self)) (\(error))")
+            let unreadable = (event: HubEvent.name(of: line), detail: Self.brief(error))
+            state.withLock { state in
+                if state.unreadable == nil { state.unreadable = unreadable }
+            }
             return
         }
-        if case .error(let code, let message) = event {
+        switch event {
+        case .error(let code, let message):
             state.withLock { $0.failure = (code, message) }
-        } else {
+        case .unknown(let name):
+            logged("[qwartz] hub helper event this app doesn't know: \(name)")
+            continuation.yield(event)
+        default:
             continuation.yield(event)
         }
     }
@@ -350,6 +377,10 @@ private final class HubRunControl: Sendable {
             guard !state.finished, let exit = state.exit, !waitForPipes || state.openPipes == 0 else { return nil }
             state.finished = true
             if let failure = state.failure { return .some(.failed(code: failure.code, message: failure.message)) }
+            // Whatever the exit: a skipped answer, `installed` or `paused` must not pass for a clean end or a cancel.
+            if let unreadable = state.unreadable {
+                return .some(.unreadableReply(event: unreadable.event, detail: unreadable.detail))
+            }
             if exit.status == 0, !exit.signaled { return .some(nil) }
             // Stopped as asked before it could answer (or pause): nothing went wrong.
             if state.cancelRequested, exit.signaled { return .some(nil) }
@@ -375,6 +406,30 @@ private final class HubRunControl: Sendable {
             let running: Int32? = state.withLock { $0.exit == nil ? $0.pid : nil }
             if let running { Self.signalGroup(of: running, SIGKILL) }
         }
+    }
+
+    /// A decoding error in a few words: where in the line, and what was wrong.
+    private static func brief(_ error: any Error) -> String {
+        func place(_ path: [any CodingKey]) -> String {
+            path.reduce(into: "") { place, key in
+                if let index = key.intValue {
+                    place += "[\(index)]"
+                } else {
+                    place += (place.isEmpty ? "" : ".") + key.stringValue
+                }
+            }
+        }
+        let said: String
+        switch error as? DecodingError {
+        case .typeMismatch(_, let context), .valueNotFound(_, let context), .dataCorrupted(let context):
+            let at = place(context.codingPath)
+            said = at.isEmpty ? context.debugDescription : "\(at): \(context.debugDescription)"
+        case .keyNotFound(let key, let context):
+            said = "\(place(context.codingPath + [key])) is missing"
+        default:
+            said = String(describing: error)
+        }
+        return said.hasSuffix(".") ? String(said.dropLast()) : said
     }
 
     /// The helper makes itself a process-group leader as it starts (PROTOCOL, Process group), so a signal to its

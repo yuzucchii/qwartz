@@ -216,6 +216,11 @@ enum HubEvent: Sendable, Equatable {
     private struct Paused: Decodable { var done: Int64; var total: Int64 }
     private struct Failure: Decodable { var code: String; var message: String }
 
+    /// The `event` a line names, whether or not the rest of it decodes; nil when it isn't a JSON object with one.
+    static func name(of line: Data) -> String? {
+        try? JSONDecoder().decode(Header.self, from: line).event
+    }
+
     static func decode(_ line: Data) throws -> HubEvent {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
