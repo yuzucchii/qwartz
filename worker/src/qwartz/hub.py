@@ -1,9 +1,10 @@
 """The hub helper: `python -m qwartz.hub [--fake FIXTURES_DIR] <command> [options]` (docs/PROTOCOL.md, Hub helper).
 
 One short-lived process per call feeds the Models screen and the Chat screen's model list: `scan` lists the models
-folder, `search` and `inspect` ask Hugging Face, `whoami` names the signed-in account, and `parse` reads a pasted
-repo id, link or `hf download` line. Each stdout line is one JSON event; logs go to stderr; the exit status is 0, or
-1 after an `error` event, or 2 for a usage error (argparse's message on stderr, no event).
+folder, `search` and `inspect` ask Hugging Face, `whoami` names the signed-in account, `parse` reads a pasted
+repo id, link or `hf download` line, and `install` (qwartz.hub_install) fetches a repo into the models folder with
+`hf download`. Each stdout line is one JSON event; logs go to stderr; the exit status is 0, or 1 after an `error`
+event, or 2 for a usage error (argparse's message on stderr, no event).
 
 The helper never imports mlx, mflux or mlx-lm, and never shows a token: not in an event, a log line or an error.
 """
@@ -62,6 +63,10 @@ BAD_REQUEST = "bad_request"
 NOT_FOUND = "not_found"
 GATED = "gated"
 NETWORK = "network"
+DISK_FULL = "disk_full"
+ALREADY_INSTALLED = "already_installed"
+UNSUPPORTED = "unsupported"
+DOWNLOAD_FAILED = "download_failed"
 INTERNAL = "internal"
 
 
@@ -326,12 +331,13 @@ def is_repo_id(text: str) -> bool:
     )
 
 
-def folder_name_for(repo: str, models_dir: Path, sha: str | None = None) -> str:
-    """The folder a repo installs to in `models_dir`: the repo's name, or `<name>--<author>` when a folder of that
-    name already holds another repo. Its complete-or-not install record decides; without one, a commit `hf download`
-    recorded (`.cache/huggingface`) that isn't `sha` means another repo. A folder with neither is taken to hold
-    this one, so install then reports it as already installed."""
-    author, name = repo.split("/", 1)
+def folder_name_for(repo: str, models_dir: Path, sha: str | None = None, name: str | None = None) -> str:
+    """The folder a repo installs to in `models_dir`: `name` (by default the repo's name), or `<name>--<author>`
+    when a folder of that name already holds another repo. Its complete-or-not install record decides; without one,
+    a commit `hf download` recorded (`.cache/huggingface`) that isn't `sha` means another repo. A folder with neither
+    is taken to hold this one, so install then reports it as already installed."""
+    author, repo_name = repo.split("/", 1)
+    name = name or repo_name
     existing = models_dir / name
     if not os.path.lexists(existing):
         return name
@@ -621,18 +627,21 @@ def _fit(classification: catalog.Classification, weight_bytes: int | None, ram: 
     return fit_label(classification.kind, weight_bytes, ram, working_set, peak)
 
 
-def inspect_repo(
-    backend: HubBackend,
-    repo: str,
-    revision: str | None,
-    include: Sequence[str],
-    exclude: Sequence[str],
-    models_dir: Path,
-    ram_bytes: int | None,
-    working_set_bytes: int | None,
-) -> dict:
-    """The `inspection` of a repo at a revision (PROTOCOL, inspect): its commit, the files install would fetch,
-    the definitive classification of those files, the folder, the fit and the exact command."""
+@dataclass(frozen=True)
+class Resolved:
+    """A repo at one commit, as install would fetch it: the planned files and their definitive classification."""
+
+    meta: RepoMeta  # with the commit, the planned files, config.json and the index; `repo` is the Hub's spelling
+    sha: str
+    files: list[RepoFile]
+    classification: catalog.Classification
+
+
+def resolve_repo(
+    backend: HubBackend, repo: str, revision: str | None, include: Sequence[str], exclude: Sequence[str]
+) -> Resolved:
+    """The commit a revision is at, the files `hf download` would fetch there (the patterns and `*.py` applied),
+    and the classification of exactly those files (PROTOCOL, inspect; install, Order 1)."""
     if not is_repo_id(repo):
         raise HubError(BAD_REQUEST, f"{repo!r} isn't a repo id like org/name.")
     info = backend.model_info(repo, revision)
@@ -655,7 +664,23 @@ def inspect_repo(
         config=fetched("config.json"),
         index=fetched("model.safetensors.index.json"),
     )
-    classification = classify_repo(meta)
+    return Resolved(meta, sha, files, classify_repo(meta))
+
+
+def inspect_repo(
+    backend: HubBackend,
+    repo: str,
+    revision: str | None,
+    include: Sequence[str],
+    exclude: Sequence[str],
+    models_dir: Path,
+    ram_bytes: int | None,
+    working_set_bytes: int | None,
+) -> dict:
+    """The `inspection` of a repo at a revision (PROTOCOL, inspect): its commit, the files install would fetch,
+    the definitive classification of those files, the folder, the fit and the exact command."""
+    resolved = resolve_repo(backend, repo, revision, include, exclude)
+    meta, sha, files, classification = resolved.meta, resolved.sha, resolved.files, resolved.classification
     folder_name = folder_name_for(meta.repo, models_dir, sha)
     weights = sum(f.size for f in files if f.path.endswith(".safetensors"))
     return {
@@ -911,8 +936,8 @@ Emit = Callable[..., None]
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m qwartz.hub",
-        description="Qwartz hub helper: lists the models folder and searches, inspects and names Hugging Face "
-        "models. One JSON event per stdout line.",
+        description="Qwartz hub helper: lists the models folder, and searches, inspects, names and installs "
+        "Hugging Face models. One JSON event per stdout line.",
         allow_abbrev=False,
     )
     parser.add_argument("--fake", type=Path, metavar="FIXTURES_DIR", help="answer from recorded JSON (tests)")
@@ -943,6 +968,16 @@ def build_parser() -> argparse.ArgumentParser:
     inspect.add_argument("--exclude", action="append", default=[], metavar="PATTERN")
     models_dir_option(inspect)
     memory_options(inspect)
+
+    install = commands.add_parser(
+        "install", help="download a repo into the models folder with hf download", allow_abbrev=False
+    )
+    install.add_argument("--repo", required=True)
+    install.add_argument("--revision", required=True, help="the full commit sha that inspect gives")
+    install.add_argument("--models-dir", type=Path, required=True)
+    install.add_argument("--name", default=None, help="the folder's name (default: the repo's name)")
+    install.add_argument("--include", action="append", default=[], metavar="PATTERN")
+    install.add_argument("--exclude", action="append", default=[], metavar="PATTERN")
 
     commands.add_parser("whoami", help="the Hugging Face account in use", allow_abbrev=False)
     commands.add_parser("parse", help="read a pasted repo id, link or hf download line from stdin", allow_abbrev=False)
@@ -984,6 +1019,15 @@ def _run_inspect(args: argparse.Namespace, emit: Emit) -> None:
     emit("inspection", **inspection)
 
 
+def _run_install(args: argparse.Namespace, emit: Emit) -> int:
+    from qwartz.hub_install import install  # it imports this module
+
+    return install(
+        _backend(args), args.repo, args.revision, _models_dir(args), name=args.name, include=args.include,
+        exclude=args.exclude, emit=emit, stdin=sys.stdin,
+    )  # fmt: skip
+
+
 def _run_whoami(args: argparse.Namespace, emit: Emit) -> None:
     source = token_source()
     user = None
@@ -998,10 +1042,12 @@ def _run_parse(args: argparse.Namespace, emit: Emit) -> None:
     emit("parsed", **parse_pasted(_read_stdin(sys.stdin)).to_json())
 
 
-COMMANDS: dict[str, Callable[[argparse.Namespace, Emit], None]] = {
+# Each command returns None for success, or the exit status after an event that already told the app (install).
+COMMANDS: dict[str, Callable[[argparse.Namespace, Emit], int | None]] = {
     "scan": _run_scan,
     "search": _run_search,
     "inspect": _run_inspect,
+    "install": _run_install,
     "whoami": _run_whoami,
     "parse": _run_parse,
 }
@@ -1017,7 +1063,7 @@ def main(argv: Sequence[str] | None = None, out: IO[str] | None = None) -> int:
     emit = Emitter(out if out is not None else sys.stdout)
     started = time.monotonic()
     try:
-        COMMANDS[args.command](args, emit)
+        code = COMMANDS[args.command](args, emit)
     except HubError as e:
         log.info("%s: %s", args.command, e.code)
         emit("error", code=e.code, message=scrub(e.message))
@@ -1026,6 +1072,9 @@ def main(argv: Sequence[str] | None = None, out: IO[str] | None = None) -> int:
         log.error("%s failed: %s", args.command, scrub(f"{type(e).__name__}: {e}"))
         emit("error", code=INTERNAL, message=scrub(f"The hub helper failed: {type(e).__name__}: {e}"))
         return 1
+    if code:
+        log.info("%s ended with status %d after %.2f s", args.command, code, time.monotonic() - started)
+        return code
     log.info("%s done in %.2f s", args.command, time.monotonic() - started)
     return 0
 

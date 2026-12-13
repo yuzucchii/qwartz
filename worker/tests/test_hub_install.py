@@ -1,0 +1,749 @@
+"""The hub helper's install (docs/PROTOCOL.md, Hub helper, install), against a fake `hf` (tests/fake_hf.py).
+
+A synthetic repo, `qwartz-test/tiny-chat-4bit`, is recorded the way `--fake` reads repos (info.json and files/),
+with two 60 kB shards. `install(...)` runs in-process where it can. The tests about signals, stdin and process
+groups run the helper as a program (`python -m qwartz.hub --fake … install …`), as the app does. Nothing here
+touches the network, the user's token or the user's models folder.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+from conftest import flock_held_by_another_process
+
+from qwartz import catalog, hub, hub_install
+from qwartz.catalog import INSTALL_RECORD
+
+FAKE_HF = Path(__file__).with_name("fake_hf.py")
+FIXTURES = Path(__file__).parent / "fixtures" / "hub"
+REPO = "qwartz-test/tiny-chat-4bit"
+SHA = "0123456789abcdef0123456789abcdef01234567"
+NAME = "tiny-chat-4bit"
+SHARDS = ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors")
+SHARD_BYTES = 60_000
+FAST = {"chunk": 16384, "delay": 0.0}
+STEADY = {"chunk": 4096, "delay": 0.02}  # about 0.3 s a shard: a few progress events
+SLOW = {"chunk": 4096, "delay": 0.03}  # about 0.45 s a shard: time to stop it midway
+AGENT_VARIABLES = ("AI_AGENT", "AGENT", "CLAUDECODE", "CLAUDE_CODE")
+GIB = 1024**3
+PROGRESS_SECONDS = hub_install.PROGRESS_SECONDS  # the real interval, before `quick` shortens it
+
+# Holds the install lock the way a helper does (exclusive flock, its pid in the file) and sleeps.
+STAND_IN = (
+    "import fcntl, os, sys, time\n"
+    "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT)\n"
+    "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+    "os.ftruncate(fd, 0)\n"
+    "os.write(fd, f'{os.getpid()}\\n'.encode())\n"
+    "print('locked', flush=True)\n"
+    "time.sleep(60)\n"
+)
+
+
+class FakeHub:
+    """The synthetic repo as `--fake` reads it, the fake hf's plan, and what the fake hf logged."""
+
+    def __init__(self, root: Path):
+        self.root = root / "hub"
+        folder = self.root / REPO.replace("/", "--")
+        self.source = folder / "files"
+        self.source.mkdir(parents=True)
+        config = {"model_type": "llama", "quantization": {"group_size": 64, "bits": 4}}
+        index = {"metadata": {}, "weight_map": {"layers.0.weight": SHARDS[0], "layers.1.weight": SHARDS[1]}}
+        contents = {
+            ".gitattributes": "*.safetensors filter=lfs diff=lfs merge=lfs -text\n",
+            "config.json": json.dumps(config),
+            "model.safetensors.index.json": json.dumps(index),
+            "modeling_tiny.py": "raise SystemExit('never run')\n",
+            "tokenizer.json": json.dumps({"version": "1.0"}),
+        }
+        for path, text in contents.items():
+            (self.source / path).write_text(text)
+        self.files = {path: len(text.encode()) for path, text in contents.items()}
+        self.files.update(dict.fromkeys(SHARDS, SHARD_BYTES))
+        info = {
+            "id": REPO, "sha": SHA, "library_name": "mlx", "pipeline_tag": "text-generation", "gated": False,
+            "tags": ["mlx", "safetensors", "llama", "text-generation", "license:mit"], "cardData": {"license": "mit"},
+            "siblings": [{"rfilename": path, "size": size} for path, size in sorted(self.files.items())],
+        }  # fmt: skip
+        (folder / "info.json").write_text(json.dumps(info))
+        self.plan_path = root / "fake-hf-plan.json"
+        self.log_path = root / "fake-hf-log.jsonl"
+        self.set_plan(**FAST)
+
+    @property
+    def planned(self) -> dict[str, int]:
+        """What install fetches: every file but *.py."""
+        return {path: size for path, size in self.files.items() if not path.endswith(".py")}
+
+    @property
+    def total(self) -> int:
+        return sum(self.planned.values())
+
+    def set_plan(self, fail: str | None = None, **speed) -> None:
+        plan = {"files": self.files, "fail": fail, "source": str(self.source), "log": str(self.log_path), **speed}
+        self.plan_path.write_text(json.dumps(plan))
+
+    def log(self) -> list[dict]:
+        try:
+            return [json.loads(line) for line in self.log_path.read_text().splitlines()]
+        except FileNotFoundError:
+            return []
+
+    def runs(self) -> list[dict]:
+        return [entry for entry in self.log() if entry["event"] == "start"]
+
+    def wrote(self, pid: int | None = None) -> list[str]:
+        return [e["path"] for e in self.log() if e["event"] == "wrote" and pid in (None, e["pid"])]
+
+
+class Events(list):
+    """An emit function: keeps each event, the time it came, and can act on it as it comes."""
+
+    def __init__(self, on_event=None):
+        super().__init__()
+        self.times: list[float] = []
+        self.on_event = on_event
+
+    def __call__(self, event: str, **fields) -> None:
+        item = {"event": event, **fields}
+        self.append(item)
+        self.times.append(time.monotonic())
+        if self.on_event is not None:
+            self.on_event(item)
+
+    def of(self, event: str) -> list[dict]:
+        return [e for e in self if e["event"] == event]
+
+
+@pytest.fixture(autouse=True)
+def environment(tmp_path, monkeypatch):
+    """No token variables, a token file that doesn't exist, and the fake hf in place of the real one."""
+    for name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HUGGING_FACE_API", "HF_OIDC_RESOURCE", "TQDM_POSITION"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HF_TOKEN_PATH", str(tmp_path / "hf-home" / "token"))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv(hub_install.HF_COMMAND_ENV, json.dumps([sys.executable, str(FAKE_HF)]))
+
+
+@pytest.fixture(autouse=True)
+def quick(monkeypatch):
+    """Shorter polls and progress interval for in-process installs (the helper run as a program keeps its own)."""
+    monkeypatch.setattr(hub_install, "POLL_SECONDS", 0.02)
+    monkeypatch.setattr(hub_install, "PROGRESS_SECONDS", 0.05)
+
+
+@pytest.fixture
+def fake(tmp_path, monkeypatch) -> FakeHub:
+    fake_hub = FakeHub(tmp_path)
+    monkeypatch.setenv("FAKE_HF_PLAN", str(fake_hub.plan_path))
+    return fake_hub
+
+
+@pytest.fixture
+def helpers(tmp_path, fake, models_dir):
+    """Start the helper as a program, as the app does. Each one's stderr goes to a log file in tmp_path."""
+    started: list[tuple[subprocess.Popen, Path]] = []
+
+    def start(stdin=subprocess.PIPE) -> subprocess.Popen:
+        log = tmp_path / f"helper-{len(started)}.log"
+        argv = [
+            sys.executable, "-m", "qwartz.hub", "--fake", str(fake.root), "install", "--repo", REPO,
+            "--revision", SHA, "--models-dir", str(models_dir),
+        ]  # fmt: skip
+        with open(log, "wb") as err:
+            proc = subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE, stderr=err, text=True)
+        started.append((proc, log))
+        proc.log = log  # type: ignore[attr-defined]
+        return proc
+
+    yield start
+    for proc, _ in started:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(5)
+        for stream in (proc.stdin, proc.stdout):
+            if stream is not None:
+                stream.close()
+
+
+def run_install(fake: FakeHub, models_dir: Path, events: Events | None = None, **options) -> tuple[int, Events]:
+    events = events if events is not None else Events()
+    options.setdefault("stdin", None)
+    code = hub_install.install(hub.FixtureBackend(fake.root), REPO, SHA, models_dir, emit=events, **options)
+    return code, events
+
+
+def finish(proc: subprocess.Popen, timeout: float = 30.0) -> list[dict]:
+    """The helper's events once it exits."""
+    out = proc.stdout.read()
+    proc.wait(timeout)
+    return [json.loads(line) for line in out.splitlines()]
+
+
+def wait_until(condition, proc: subprocess.Popen | None = None, timeout: float = 20.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if proc is not None and proc.poll() is not None:
+            raise AssertionError(f"the helper exited ({proc.returncode}): {proc.log.read_text()}")
+        if time.monotonic() > deadline:
+            raise AssertionError("timed out")
+        time.sleep(0.02)
+
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def record(repo: str = REPO, sha: str = SHA, status: str = "installing", files=None, pid: int = 4321) -> str:
+    return json.dumps({
+        "status": status, "repo": repo, "sha": sha, "kind": "chat", "base": "llama", "include": [], "exclude": [],
+        "files": files if files is not None else {}, "pid": pid, "started": "2026-12-13T10:00:00Z",
+        "finished": "2026-12-13T10:05:00Z" if status == "complete" else None,
+    })  # fmt: skip
+
+
+def paused_folder(models_dir: Path, fake: FakeHub, name: str = NAME, **fields) -> Path:
+    staging = models_dir / f"{hub.STAGING_PREFIX}{name}"
+    staging.mkdir()
+    (staging / INSTALL_RECORD).write_text(record(files=fake.planned, **fields))
+    return staging
+
+
+def incomplete_files(folder: Path) -> list[Path]:
+    return [p for p in folder.rglob("*.incomplete") if p.is_file()]
+
+
+# The record, the plan, progress and the rename ------------------------------------------------------------------
+
+
+def test_record_written_before_hf_runs(fake, models_dir):
+    staging = models_dir / f".installing-{NAME}"
+    seen: dict = {}
+
+    def on_event(event: dict) -> None:
+        if event["event"] == "plan":
+            seen["record"] = json.loads((staging / INSTALL_RECORD).read_text())
+            seen["hf_runs"] = len(fake.runs())
+
+    code, events = run_install(fake, models_dir, Events(on_event))
+    assert code == 0, events
+    assert seen["hf_runs"] == 0
+    written = seen["record"]
+    assert (written["status"], written["pid"]) == ("installing", os.getpid())
+    assert (written["repo"], written["sha"]) == (REPO, SHA)
+    assert (written["kind"], written["base"], written["include"], written["exclude"]) == ("chat", "llama", [], [])
+    assert written["files"] == fake.planned and written["finished"] is None
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", written["started"])
+    # hf found the record and the lock (with this helper's pid) already there.
+    start = fake.runs()[0]
+    assert json.loads(start["record"])["status"] == "installing"
+    assert start["lock"] == f"{os.getpid()}\n"
+    final = models_dir / NAME
+    assert events[0] == {
+        "event": "plan", "repo": REPO, "sha": SHA, "name": NAME, "path": str(final), "staging": str(staging),
+        "files": [{"path": p, "size": s} for p, s in sorted(fake.planned.items())], "total_bytes": fake.total,
+        "missing_bytes": fake.total,
+        "command": f"hf download {REPO} --revision {SHA} --exclude '*.py' --local-dir '{final}'",
+    }  # fmt: skip
+
+
+def test_progress_then_installed_and_renamed(fake, models_dir, monkeypatch):
+    monkeypatch.setattr(hub_install, "PROGRESS_SECONDS", PROGRESS_SECONDS)
+    fake.set_plan(**STEADY)
+    code, events = run_install(fake, models_dir)
+    assert code == 0, events
+    kinds = [e["event"] for e in events]
+    assert kinds[0] == "plan" and kinds[-1] == "installed" and set(kinds[1:-1]) == {"progress"}
+    progress = events.of("progress")
+    done = [p["done"] for p in progress]
+    assert len(progress) >= 3 and done == sorted(done)
+    assert progress[0]["done"] == 0 and progress[-1]["done"] == fake.total
+    assert all(p["total"] == fake.total and isinstance(p["bytes_per_s"], float) for p in progress)
+    assert max(p["bytes_per_s"] for p in progress) > 0
+    times = [t for e, t in zip(events, events.times, strict=True) if e["event"] == "progress"]
+    assert all(later - earlier >= 0.24 for earlier, later in zip(times, times[1:]))  # at most every 0.25 s
+    final = models_dir / NAME
+    assert events[-1] == {"event": "installed", "path": str(final), "name": NAME, "bytes": fake.total}
+    assert not (models_dir / f".installing-{NAME}").exists()
+    assert sorted(os.listdir(models_dir)) == [NAME]
+    finished = json.loads((final / INSTALL_RECORD).read_text())
+    assert finished["status"] == "complete" and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", finished["finished"])
+    assert not (final / hub.INSTALL_LOCK).exists()
+    assert {p: (final / p).stat().st_size for p in fake.planned} == fake.planned
+    assert (final / "config.json").read_text() == (fake.source / "config.json").read_text()
+    info = catalog.inspect_folder(final)
+    assert (info.kind, info.complete, info.problem) == ("chat", True, None)
+    # The scan lists it as Qwartz's own.
+    listed = hub.scan(models_dir)["installed"]
+    assert [(e["name"], e["installed_by_qwartz"], e["repo"], e["usable"]) for e in listed] == [(NAME, True, REPO, True)]
+
+
+def test_a_relative_models_dir_is_made_absolute(fake, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # hf runs in "/", so a relative --local-dir would land elsewhere
+    code, events = run_install(fake, Path("models"))
+    assert code == 0, events
+    assert events[-1]["path"] == str(tmp_path / "models" / NAME)
+    assert fake.runs()[0]["argv"][-3] == str(tmp_path / "models" / f".installing-{NAME}")
+
+
+def test_py_files_excluded(fake, models_dir):
+    code, _ = run_install(fake, models_dir)
+    assert code == 0
+    staging = models_dir / f".installing-{NAME}"
+    assert fake.runs()[0]["argv"] == [
+        "download", REPO, "--revision", SHA, "--exclude", "*.py", "--local-dir", str(staging), "--format", "json",
+    ]  # fmt: skip
+    final = models_dir / NAME
+    assert not (final / "modeling_tiny.py").exists()
+    assert "modeling_tiny.py" not in json.loads((final / INSTALL_RECORD).read_text())["files"]
+
+
+def test_patterns_reach_hf_and_the_record(fake, models_dir):
+    include, exclude = ["*.json", "model-*"], ["tokenizer*"]
+    code, events = run_install(fake, models_dir, include=include, exclude=exclude)
+    assert code == 0, events
+    staging = models_dir / f".installing-{NAME}"
+    assert fake.runs()[0]["argv"] == [
+        "download", REPO, "--revision", SHA, "--include", "*.json", "--include", "model-*", "--exclude", "tokenizer*",
+        "--exclude", "*.py", "--local-dir", str(staging), "--format", "json",
+    ]  # fmt: skip
+    expected = {p: s for p, s in fake.planned.items() if p.endswith(".json") or p.startswith("model-")}
+    del expected["tokenizer.json"]
+    plan = events[0]
+    assert [f["path"] for f in plan["files"]] == sorted(expected) and plan["total_bytes"] == sum(expected.values())
+    assert plan["command"].startswith(
+        f"hf download {REPO} --revision {SHA} --include '*.json' --include 'model-*' --exclude 'tokenizer*'"
+        " --exclude '*.py' --local-dir"
+    )
+    written = json.loads((models_dir / NAME / INSTALL_RECORD).read_text())
+    assert (written["include"], written["exclude"], written["files"]) == (include, exclude, expected)
+    assert sorted(p.name for p in (models_dir / NAME).iterdir() if not p.name.startswith(".")) == sorted(expected)
+
+
+def test_hf_child_env_has_progress_settings(fake, models_dir, monkeypatch):
+    for name in AGENT_VARIABLES:
+        monkeypatch.setenv(name, "1")
+    monkeypatch.setenv("HF_HUB_DISABLE_PROGRESS_BARS", "1")  # the helper's own setting doesn't reach hf
+    code, _ = run_install(fake, models_dir)
+    assert code == 0
+    env = fake.runs()[0]["env"]
+    assert env["values"] == {
+        "TQDM_POSITION": "-1", "HF_HUB_DISABLE_PROGRESS_BARS": "0", "HF_HUB_DISABLE_UPDATE_CHECK": "1",
+    }  # fmt: skip
+    assert not set(AGENT_VARIABLES) & set(env["names"])
+    assert {"HF_TOKEN_PATH", "FAKE_HF_PLAN"} <= set(env["names"])  # the rest of the helper's environment
+
+
+def test_hf_progress_lines():
+    parse = hub_install.parse_progress
+    # hf 1.33's byte bar (XET_BYTES_BAR_FORMAT, sizes by tqdm's format_sizeof), as it shows on a pipe.
+    assert parse("Reconstructing (incomplete total...):  45%|████▌     | 3.87kB / 20.0MB,  1.20MB/s") == 3870
+    done = parse("\x1b[AReconstruction complete: 100%|██████████| 5.98GB / 5.98GB,  41.0MB/s")
+    assert done == 5_980_000_000
+    assert parse("Reconstructing (incomplete total...):   0%|          | 0.00B / 1.00kB") == 0
+    assert parse("Downloading (incomplete total...): 1234B / 5000B") == 1234  # the fake's
+    assert parse("Fetching 16 files:  50%|█████     | 8/16 [00:01<00:01,  6.00it/s]") is None
+    assert parse("Downloading bytes: |██████████| 3.87kB,  1.20MB/s") is None
+    assert parse("Error: Access denied. This repository requires approval.") is None
+
+
+# Pausing: SIGTERM and stdin --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("target", ["group", "helper"])
+def test_sigterm_pauses_and_resume_fetches_only_missing(fake, models_dir, helpers, target):
+    fake.set_plan(**SLOW)
+    helper = helpers()
+    wait_until(lambda: SHARDS[0] in fake.wrote(), helper)
+    if target == "group":  # what the app does: the helper and hf get it together
+        os.killpg(helper.pid, signal.SIGTERM)
+    else:  # the helper alone stops hf
+        os.kill(helper.pid, signal.SIGTERM)
+    events = finish(helper)
+    assert helper.returncode == 0, helper.log.read_text()
+    first = fake.wrote()
+    assert SHARDS[1] not in first  # it stopped midway
+    staging = models_dir / f".installing-{NAME}"
+    assert events[0]["event"] == "plan" and events[-1] == {
+        "event": "paused", "done": sum(fake.planned[p] for p in first), "total": fake.total,
+    }  # fmt: skip
+    assert {e["event"] for e in events[1:-1]} <= {"progress"}
+    assert "terminated" in [e["event"] for e in fake.log()]
+    assert incomplete_files(staging) == []
+    assert (staging / hub.INSTALL_LOCK).exists() and not catalog.lock_held(staging / hub.INSTALL_LOCK)
+    assert json.loads((staging / INSTALL_RECORD).read_text())["status"] == "installing"
+    assert not (models_dir / NAME).exists()
+    # Resume: only what is missing is fetched.
+    fake.set_plan(**FAST)
+    code, events = run_install(fake, models_dir)
+    assert code == 0 and events[-1]["event"] == "installed", events
+    assert events[0]["missing_bytes"] == fake.total - sum(fake.planned[p] for p in first)
+    second = fake.runs()[-1]["pid"]
+    assert set(first).isdisjoint(fake.wrote(second)) and set(first) | set(fake.wrote(second)) == set(fake.planned)
+    assert {e["path"] for e in fake.log() if e["event"] == "skipped" and e["pid"] == second} == set(first)
+    assert catalog.inspect_folder(models_dir / NAME).complete
+
+
+def test_stdin_eof_pauses(fake, models_dir, helpers):
+    fake.set_plan(**SLOW)
+    helper = helpers(stdin=subprocess.PIPE)
+    wait_until(lambda: SHARDS[0] in fake.wrote(), helper)
+    hf_pid = fake.runs()[0]["pid"]
+    helper.stdin.close()  # what happens when the app quits or dies
+    events = finish(helper)
+    assert helper.returncode == 0, helper.log.read_text()
+    assert events[-1]["event"] == "paused"
+    with pytest.raises(ProcessLookupError):
+        os.kill(hf_pid, 0)
+    assert [e["pid"] for e in fake.log() if e["event"] == "terminated"] == [hf_pid]
+    assert incomplete_files(models_dir / f".installing-{NAME}") == []
+
+
+@pytest.mark.parametrize("stdin", ["devnull", "file"])
+def test_stdin_that_is_not_a_pipe_is_not_watched(fake, models_dir, helpers, tmp_path, stdin):
+    if stdin == "devnull":
+        helper = helpers(stdin=subprocess.DEVNULL)
+    else:
+        (tmp_path / "empty").write_bytes(b"")
+        with open(tmp_path / "empty", "rb") as empty:  # EOF at once, if it were watched
+            helper = helpers(stdin=empty)
+    events = finish(helper)
+    assert helper.returncode == 0, helper.log.read_text()
+    assert events[-1]["event"] == "installed"
+
+
+def test_stdin_eof_in_process_pauses(fake, models_dir):
+    fake.set_plan(**SLOW)
+    read_end, write_end = os.pipe()
+
+    def on_event(event: dict) -> None:
+        if event["event"] == "progress" and event["done"] > 0 and write_end not in closed:
+            os.close(write_end)
+            closed.append(write_end)
+
+    closed: list[int] = []
+    with os.fdopen(read_end, "rb") as stdin:
+        code, events = run_install(fake, models_dir, Events(on_event), stdin=stdin)
+    assert code == 0 and events[-1]["event"] == "paused", events
+    assert not alive(fake.runs()[0]["pid"])
+
+
+# Resume and the install lock ------------------------------------------------------------------------------------
+
+
+def test_resume_stops_a_live_helper_first(fake, models_dir):
+    staging = paused_folder(models_dir, fake)
+    lock = staging / hub.INSTALL_LOCK
+    stand_in = subprocess.Popen(
+        [sys.executable, "-c", STAND_IN, str(lock)], process_group=0, stdout=subprocess.PIPE, text=True
+    )
+    died: dict[str, float] = {}
+    reaped = threading.Event()
+
+    def reap() -> None:
+        stand_in.wait()
+        died["at"] = time.time()
+        reaped.set()
+
+    try:
+        assert stand_in.stdout.readline().strip() == "locked"
+        threading.Thread(target=reap, daemon=True).start()
+        assert catalog.lock_held(lock)
+        code, events = run_install(fake, models_dir)
+        assert code == 0 and events[-1]["event"] == "installed", events
+        assert reaped.wait(5)
+        assert stand_in.returncode == -signal.SIGTERM
+        start = fake.runs()[0]
+        assert died["at"] < start["time"]  # stopped before the new hf started
+        assert start["lock"] == f"{os.getpid()}\n"
+    finally:
+        if stand_in.poll() is None:
+            stand_in.kill()
+        stand_in.stdout.close()
+
+
+def test_resume_never_signals_an_unrelated_pid(fake, models_dir):
+    sleeper = subprocess.Popen(["sleep", "60"], process_group=0)
+    try:
+        staging = paused_folder(models_dir, fake, pid=sleeper.pid)
+        (staging / hub.INSTALL_LOCK).write_text(f"{sleeper.pid}\n")  # a stale pid, now someone else's
+        code, events = run_install(fake, models_dir)
+        assert code == 0 and events[-1]["event"] == "installed", events
+        assert sleeper.poll() is None
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+
+
+def test_lock_outlives_a_killed_helper(fake, models_dir, helpers):
+    fake.set_plan(**SLOW)
+    helper = helpers()
+    staging = models_dir / f".installing-{NAME}"
+    lock = staging / hub.INSTALL_LOCK
+    try:
+        wait_until(lambda: "config.json" in fake.wrote(), helper)
+        orphan = fake.runs()[0]
+        assert orphan["pgid"] == helper.pid  # hf runs in the helper's process group
+        os.kill(helper.pid, signal.SIGKILL)  # the helper alone, not its group
+        helper.wait(5)
+        assert alive(orphan["pid"])
+        assert catalog.lock_held(lock)  # hf inherited it
+        assert lock.read_text() == f"{helper.pid}\n"
+        fake.set_plan(**FAST)
+        code, events = run_install(fake, models_dir)
+        assert code == 0 and events[-1]["event"] == "installed", events
+        assert [e["pid"] for e in fake.log() if e["event"] == "terminated"] == [orphan["pid"]]
+        wait_until(lambda: not alive(orphan["pid"]), timeout=5)
+        final = models_dir / NAME
+        assert catalog.inspect_folder(final).complete
+        assert incomplete_files(final) == [] and not (final / hub.INSTALL_LOCK).exists()
+    finally:
+        try:
+            os.killpg(helper.pid, signal.SIGKILL)  # an orphaned hf, if the test failed early
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def test_leftover_incomplete_is_swept(fake, models_dir):
+    staging = paused_folder(models_dir, fake)
+    download = staging / ".cache" / "huggingface" / "download"
+    (download / "sub").mkdir(parents=True)
+    (download / "x.safetensors.deadbeef.incomplete").write_bytes(b"x" * 500_000)  # bigger than the repo
+    (download / "sub" / "y.json.0badc0de.incomplete").write_bytes(b"y" * 10)
+    (staging / hub.INSTALL_LOCK).write_text("")
+    code, events = run_install(fake, models_dir)
+    assert code == 0 and events[-1]["event"] == "installed", events
+    assert fake.runs()[0]["incomplete"] == []  # swept before hf started
+    progress = events.of("progress")
+    assert progress[0]["done"] == 0 and all(p["done"] <= p["total"] for p in progress)
+    final = models_dir / NAME
+    assert incomplete_files(final) == [] and not (final / hub.INSTALL_LOCK).exists()
+    assert catalog.inspect_folder(final).complete is True
+
+
+@pytest.mark.parametrize("content", ["own pid", "own group", "pid 1", "empty"])
+def test_a_live_attempt_that_cant_be_stopped_is_internal(fake, models_dir, monkeypatch, content):
+    monkeypatch.setattr(hub_install, "PID_WAIT_SECONDS", 0.1)
+    monkeypatch.setattr(hub_install, "STOP_TERM_SECONDS", 0.1)
+    monkeypatch.setattr(hub_install, "STOP_KILL_SECONDS", 0.1)
+    staging = paused_folder(models_dir, fake)
+    lock = staging / hub.INSTALL_LOCK
+    pid = {"own pid": f"{os.getpid()}\n", "own group": f"{os.getpgrp()}\n", "pid 1": "1\n", "empty": ""}[content]
+    lock.write_text(pid)
+    with flock_held_by_another_process(lock, "LOCK_EX"):  # alive, and never signalled: its pid isn't in the file
+        code, events = run_install(fake, models_dir)
+    assert code == 1
+    assert events == [
+        {"event": "error", "code": "internal",
+         "message": f"An earlier install of {NAME} is still running and couldn't be stopped."},
+    ]  # fmt: skip
+    assert fake.runs() == []
+
+
+# Refusals ----------------------------------------------------------------------------------------------------------
+
+
+def test_disk_full_refuses_before_starting(fake, models_dir, monkeypatch):
+    free = {"bytes": fake.total + 2 * GIB - 1}
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: shutil._ntuple_diskusage(10**13, 0, free["bytes"]))
+    code, events = run_install(fake, models_dir)
+    assert code == 1
+    assert [(e["event"], e["code"]) for e in events] == [("error", "disk_full")]
+    assert "disk space" in events[0]["message"]
+    assert fake.runs() == [] and list(models_dir.iterdir()) == []
+    # The missing bytes plus 2 GiB are enough.
+    free["bytes"] += 1
+    code, events = run_install(fake, models_dir)
+    assert code == 0 and events[-1]["event"] == "installed", events
+
+
+def test_disk_check_on_resume_counts_only_missing_bytes(fake, models_dir, monkeypatch):
+    staging = paused_folder(models_dir, fake)
+    (staging / SHARDS[0]).write_bytes(b"w" * SHARD_BYTES)  # finished before the pause
+    missing = fake.total - SHARD_BYTES
+    free = {"bytes": missing + 2 * GIB - 1}
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: shutil._ntuple_diskusage(10**13, 0, free["bytes"]))
+    code, events = run_install(fake, models_dir)
+    assert (code, events[-1]["code"]) == (1, "disk_full")
+    assert fake.runs() == [] and not catalog.lock_held(staging / hub.INSTALL_LOCK)
+    free["bytes"] += 1
+    code, events = run_install(fake, models_dir)
+    assert code == 0 and events[0]["missing_bytes"] == missing and events[-1]["event"] == "installed", events
+
+
+def test_collision_names_by_author(fake, models_dir):
+    taken = models_dir / NAME
+    taken.mkdir()
+    (taken / INSTALL_RECORD).write_text(record("someone/else", "1" * 40, status="complete"))
+    code, events = run_install(fake, models_dir)
+    assert code == 0, events
+    other = f"{NAME}--qwartz-test"
+    assert (events[0]["name"], events[-1]["path"]) == (other, str(models_dir / other))
+    assert events[0]["command"].endswith(f"--local-dir '{models_dir / other}'")
+    assert json.loads((taken / INSTALL_RECORD).read_text())["repo"] == "someone/else"  # untouched
+    assert sorted(os.listdir(models_dir)) == [NAME, other]
+
+
+def test_already_installed_errors(fake, models_dir):
+    final = models_dir / NAME
+    final.mkdir()
+    (final / INSTALL_RECORD).write_text(record(status="complete"))
+    code, events = run_install(fake, models_dir)
+    assert code == 1
+    assert [(e["event"], e["code"]) for e in events] == [("error", "already_installed")]
+    assert NAME in events[0]["message"]
+    assert fake.runs() == [] and sorted(os.listdir(models_dir)) == [NAME]
+
+
+def test_a_paused_install_of_another_repo_is_refused(fake, models_dir):
+    staging = paused_folder(models_dir, fake, repo="someone/else")
+    message = f"Another install is paused in .installing-{NAME}; resume or discard it first."
+    code, events = run_install(fake, models_dir)
+    assert (code, events) == (1, [{"event": "error", "code": "bad_request", "message": message}])
+    (staging / INSTALL_RECORD).write_text(record(sha="f" * 40))  # the same repo at another commit
+    assert run_install(fake, models_dir)[1] == [{"event": "error", "code": "bad_request", "message": message}]
+    (staging / INSTALL_RECORD).unlink()  # no record: it can only be discarded
+    assert run_install(fake, models_dir)[1] == [{"event": "error", "code": "bad_request", "message": message}]
+    assert fake.runs() == [] and not (staging / hub.INSTALL_LOCK).exists()
+
+
+@pytest.mark.parametrize(
+    ("fail", "code", "says"),
+    [
+        ("gated", "gated", "requires approval"),
+        ("not_found", "not_found", "Repository not found."),
+        ("midway", "download_failed", "Connection reset by peer."),
+    ],
+)
+def test_hf_errors_pass_through_and_keep_staging(fake, models_dir, fail, code, says):
+    fake.set_plan(fail=fail, **FAST)
+    status, events = run_install(fake, models_dir)
+    assert status == 1
+    error = events[-1]
+    assert (error["event"], error["code"]) == ("error", code)
+    assert says in error["message"]
+    if fail == "gated":
+        assert error["message"].startswith("Access denied. This repository requires approval.")
+        assert f"https://huggingface.co/{REPO}" in error["message"]
+    staging = models_dir / f".installing-{NAME}"
+    assert json.loads((staging / INSTALL_RECORD).read_text())["status"] == "installing"  # kept for Resume
+    assert incomplete_files(staging) == [] and not catalog.lock_held(staging / hub.INSTALL_LOCK)
+    assert not (models_dir / NAME).exists()
+    fake.set_plan(**FAST)
+    status, events = run_install(fake, models_dir)
+    assert status == 0 and events[-1]["event"] == "installed", events
+
+
+def test_gated_error_passes_through(fake, models_dir):
+    fake.set_plan(fail="gated")
+    code, events = run_install(fake, models_dir)
+    assert code == 1
+    assert events[-1]["code"] == "gated" and "requires approval" in events[-1]["message"]
+
+
+def test_hf_that_finishes_with_files_missing_is_download_failed(fake, models_dir):
+    info_path = fake.root / REPO.replace("/", "--") / "info.json"
+    info = json.loads(info_path.read_text())
+    for sibling in info["siblings"]:
+        if sibling["rfilename"] == SHARDS[1]:
+            sibling["size"] = SHARD_BYTES + 1  # the tree says one byte more than hf writes, and hf exits 0
+    info_path.write_text(json.dumps(info))
+    code, events = run_install(fake, models_dir)
+    assert (code, events[-1]["code"]) == (1, "download_failed")
+    assert SHARDS[1] in events[-1]["message"]
+    assert (models_dir / f".installing-{NAME}").is_dir() and not (models_dir / NAME).exists()
+
+
+INSTALL_REFUSALS = [
+    ({"sha": "main"}, "bad_request"),
+    ({"sha": SHA[:12]}, "bad_request"),
+    ({"sha": SHA.upper()}, "bad_request"),
+    ({"repo": "not a repo"}, "bad_request"),
+    ({"name": ".hidden"}, "bad_request"),
+    ({"name": "a/b"}, "bad_request"),
+    ({"name": ""}, "bad_request"),
+    ({"include": ["-x"]}, "bad_request"),
+    ({"exclude": [""]}, "bad_request"),
+    ({"repo": "nobody/nothing-here"}, "not_found"),
+    ({"sha": "f" * 40}, "not_found"),
+]
+
+
+@pytest.mark.parametrize(("change", "code"), INSTALL_REFUSALS)
+def test_install_refuses_bad_arguments(fake, models_dir, change, code):
+    arguments = {"repo": REPO, "sha": SHA, **change}
+    events = Events()
+    options = {k: v for k, v in arguments.items() if k not in ("repo", "sha")}
+    status = hub_install.install(
+        hub.FixtureBackend(fake.root), arguments["repo"], arguments["sha"], models_dir, emit=events, stdin=None,
+        **options,
+    )  # fmt: skip
+    assert status == 1
+    assert [(e["event"], e["code"]) for e in events] == [("error", code)]
+    assert fake.runs() == [] and list(models_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("repo", "says"),
+    [
+        ("mradermacher/Qwen3.5-9B-USS-Emergent-i1-GGUF", "GGUF needs llama.cpp"),
+        ("mlx-community/whisper-tiny-mlx-q4", "doesn't support model type 'whisper'"),
+        ("mflux-community/z-image-turbo-mflux-q4", "Z-Image Turbo is built in"),
+    ],
+)
+def test_install_refuses_what_qwartz_cant_run(models_dir, monkeypatch, repo, says):
+    monkeypatch.setenv(hub_install.HF_COMMAND_ENV, json.dumps(["/nonexistent/hf"]))  # never reached
+    sha = json.loads((FIXTURES / repo.replace("/", "--") / "info.json").read_text())["sha"]
+    events = Events()
+    status = hub_install.install(hub.FixtureBackend(FIXTURES), repo, sha, models_dir, emit=events, stdin=None)
+    assert status == 1
+    assert [(e["event"], e["code"]) for e in events] == [("error", "unsupported")]
+    assert says in events[0]["message"]
+    assert list(models_dir.iterdir()) == []
+
+
+def test_repo_files_named_like_qwartz_records_are_refused(fake, models_dir):
+    info_path = fake.root / REPO.replace("/", "--") / "info.json"
+    info = json.loads(info_path.read_text())
+    info["siblings"].append({"rfilename": INSTALL_RECORD, "size": 10})
+    info_path.write_text(json.dumps(info))
+    code, events = run_install(fake, models_dir)
+    assert (code, events[-1]["code"]) == (1, "unsupported")
+    assert INSTALL_RECORD in events[-1]["message"]
+    assert fake.runs() == [] and list(models_dir.iterdir()) == []
+
+
+# The command line -------------------------------------------------------------------------------------------------
+
+
+def test_main_runs_install(fake, models_dir, capsys, monkeypatch):
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))  # no real descriptor: not watched
+    argv = ["--fake", str(fake.root), "install", "--repo", REPO, "--revision", SHA, "--models-dir", str(models_dir)]
+    assert hub.main(argv) == 0
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert events[0]["event"] == "plan" and events[-1]["event"] == "installed"
+    # Errors exit 1 with the error last; --revision and --models-dir are required (usage errors exit 2).
+    assert hub.main([*argv[:6], "main", *argv[7:]]) == 1
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["code"] == "bad_request"
+    assert hub.main(argv[:-2]) == 2
+    assert hub.main([*argv[:5], *argv[7:]]) == 2
+    assert capsys.readouterr().out == ""
