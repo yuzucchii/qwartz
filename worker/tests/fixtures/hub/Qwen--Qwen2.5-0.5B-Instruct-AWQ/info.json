@@ -1,0 +1,150 @@
+{
+ "_id": "66e98a184cfca5f5351b0750",
+ "id": "Qwen/Qwen2.5-0.5B-Instruct-AWQ",
+ "private": false,
+ "pipeline_tag": "text-generation",
+ "library_name": "transformers",
+ "tags": [
+  "transformers",
+  "safetensors",
+  "qwen2",
+  "text-generation",
+  "chat",
+  "conversational",
+  "en",
+  "arxiv:2407.10671",
+  "base_model:Qwen/Qwen2.5-0.5B-Instruct",
+  "base_model:quantized:Qwen/Qwen2.5-0.5B-Instruct",
+  "license:apache-2.0",
+  "text-generation-inference",
+  "endpoints_compatible",
+  "4-bit",
+  "awq",
+  "region:us"
+ ],
+ "downloads": 3224,
+ "likes": 11,
+ "modelId": "Qwen/Qwen2.5-0.5B-Instruct-AWQ",
+ "author": "Qwen",
+ "sha": "db09cd27ead7fee40cdee309693cf83601b9c899",
+ "lastModified": "2024-10-09T12:27:05.000Z",
+ "gated": false,
+ "disabled": false,
+ "widgetData": [
+  {
+   "text": "Hi, what can you help me with?"
+  },
+  {
+   "text": "What is 84 * 3 / 2?"
+  },
+  {
+   "text": "Tell me an interesting fact about the universe!"
+  },
+  {
+   "text": "Explain quantum computing in simple terms."
+  }
+ ],
+ "model-index": null,
+ "config": {
+  "architectures": [
+   "Qwen2ForCausalLM"
+  ],
+  "model_type": "qwen2",
+  "quantization_config": {
+   "bits": 4,
+   "quant_method": "awq"
+  },
+  "tokenizer_config": {
+   "bos_token": null,
+   "eos_token": "<|im_end|>",
+   "unk_token": null,
+   "pad_token": "<|endoftext|>",
+   "chat_template": "{%- if tools %}\n    {{- '<|im_start|>system\\n' }}\n    {%- if messages[0]['role'] == 'system' %}\n        {{- messages[0]['content'] }}\n    {%- else %}\n        {{- 'You are Qwen, created by Alibaba Cloud. You are a helpful assistant.' }}\n    {%- endif %}\n    {{- \"\\n\\n# Tools\\n\\nYou may call one or more functions to assist with the user query.\\n\\nYou are provided with function signatures within <tools></tools> XML tags:\\n<tools>\" }}\n    {%- for tool in tools %}\n        {{- \"\\n\" }}\n        {{- tool | tojson }}\n    {%- endfor %}\n    {{- \"\\n</tools>\\n\\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\\n<tool_call>\\n{\\\"name\\\": <function-name>, \\\"arguments\\\": <args-json-object>}\\n</tool_call><|im_end|>\\n\" }}\n{%- else %}\n    {%- if messages[0]['role'] == 'system' %}\n        {{- '<|im_start|>system\\n' + messages[0]['content'] + '<|im_end|>\\n' }}\n    {%- else %}\n        {{- '<|im_start|>system\\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\\n' }}\n    {%- endif %}\n{%- endif %}\n{%- for message in messages %}\n    {%- if (message.role == \"user\") or (message.role == \"system\" and not loop.first) or (message.role == \"assistant\" and not message.tool_calls) %}\n        {{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>' + '\\n' }}\n    {%- elif message.role == \"assistant\" %}\n        {{- '<|im_start|>' + message.role }}\n        {%- if message.content %}\n            {{- '\\n' + message.content }}\n        {%- endif %}\n        {%- for tool_call in message.tool_calls %}\n            {%- if tool_call.function is defined %}\n                {%- set tool_call = tool_call.function %}\n            {%- endif %}\n            {{- '\\n<tool_call>\\n{\"name\": \"' }}\n            {{- tool_call.name }}\n            {{- '\", \"arguments\": ' }}\n            {{- tool_call.arguments | tojson }}\n            {{- '}\\n</tool_call>' }}\n        {%- endfor %}\n        {{- '<|im_end|>\\n' }}\n    {%- elif message.role == \"tool\" %}\n        {%- if (loop.index0 == 0) or (messages[loop.index0 - 1].role != \"tool\") %}\n            {{- '<|im_start|>user' }}\n        {%- endif %}\n        {{- '\\n<tool_response>\\n' }}\n        {{- message.content }}\n        {{- '\\n</tool_response>' }}\n        {%- if loop.last or (messages[loop.index0 + 1].role != \"tool\") %}\n            {{- '<|im_end|>\\n' }}\n        {%- endif %}\n    {%- endif %}\n{%- endfor %}\n{%- if add_generation_prompt %}\n    {{- '<|im_start|>assistant\\n' }}\n{%- endif %}\n"
+  }
+ },
+ "cardData": {
+  "base_model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "language": [
+   "en"
+  ],
+  "library_name": "transformers",
+  "license": "apache-2.0",
+  "license_link": "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-AWQ/blob/main/LICENSE",
+  "pipeline_tag": "text-generation",
+  "tags": [
+   "chat"
+  ]
+ },
+ "transformersInfo": {
+  "auto_model": "AutoModelForCausalLM",
+  "pipeline_tag": "text-generation",
+  "processor": "AutoTokenizer"
+ },
+ "siblings": [
+  {
+   "rfilename": ".gitattributes",
+   "blobId": "39e7ae7fd0fdd2d8e5bc370225bb1f3eb8648ac8",
+   "size": 1518
+  },
+  {
+   "rfilename": "LICENSE",
+   "blobId": "6634c8cc3133b3848ec74b9f275acaaa1ea618ab",
+   "size": 11343
+  },
+  {
+   "rfilename": "README.md",
+   "blobId": "6f02ad4bf076dbca07cb5d435d538059ae193338",
+   "size": 5278
+  },
+  {
+   "rfilename": "config.json",
+   "blobId": "d1a2b9faa724267f673fec43582b4c2091df1133",
+   "size": 837
+  },
+  {
+   "rfilename": "generation_config.json",
+   "blobId": "a292a8d0fc7af5ca21dcad00162cb4eb0a1b331d",
+   "size": 242
+  },
+  {
+   "rfilename": "merges.txt",
+   "blobId": "20024bfe7c83998e9aeaf98a0cd6a2ce6306c2f0",
+   "size": 1671839
+  },
+  {
+   "rfilename": "model.safetensors",
+   "blobId": "eba0411a06fb1dd47e727a9a77920aef184a397d",
+   "size": 730652248,
+   "lfs": {
+    "sha256": "c50d807b7bed7ff314308972e0f4bcf4e5a70bc60ad88fc7df53940831ed0c1b",
+    "size": 730652248,
+    "pointerSize": 134
+   }
+  },
+  {
+   "rfilename": "tokenizer.json",
+   "blobId": "443909a61d429dff23010e5bddd28ff530edda00",
+   "size": 7031645
+  },
+  {
+   "rfilename": "tokenizer_config.json",
+   "blobId": "07bfe0640cb5a0037f9322287fbfc682806cf672",
+   "size": 7305
+  },
+  {
+   "rfilename": "vocab.json",
+   "blobId": "4783fe10ac3adce15ac8f358ef5462739852c569",
+   "size": 2776833
+  }
+ ],
+ "spaces": [],
+ "createdAt": "2024-09-17T13:54:32.000Z",
+ "safetensors": {
+  "parameters": {
+   "I32": 357826560,
+   "F16": 272340864
+  },
+  "total": 630167424
+ },
+ "usedStorage": 2345206088
+}

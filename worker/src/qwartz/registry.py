@@ -9,13 +9,13 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
+from qwartz.catalog import NotIdentified, identify_by_name, normalized_name
 from qwartz.protocol import EditParams, ErrorCode, GenerateParams, ProtocolError
 
 log = logging.getLogger(__name__)
@@ -208,7 +208,8 @@ def get_model(key: str, request_id: str | None = None, models_dir: Path | None =
 CUSTOM_PREFIX = "custom:"
 
 # mflux's own names for each registry key (AVAILABLE_MODELS[...].aliases, mflux 0.24.0), plus the
-# dashed spelling community repos use. Matched against folder names, longest first, so turbo wins.
+# dashed spelling community repos use. Matched against folder and repo names, longest first, so turbo wins
+# (catalog.identify_by_name).
 ALIASES: dict[str, tuple[str, ...]] = {
     "qwen-image-2.1-turbo": (
         "qwen-image-2.1-turbo", "qwen-image-21-turbo", "qwen-image-turbo-21", "qwen-2.1-turbo", "qwen-image-2-1-turbo",
@@ -346,40 +347,16 @@ def _identify(folder: Path, name: str) -> tuple[str, str | None]:
             # A save of a built-in model records its registry key as model_name (a repo id has a "/").
             model_name = info.get("model_name")
             if isinstance(model_name, str) and "/" not in model_name:
-                spelled = _normalized(model_name)
+                spelled = normalized_name(model_name)
                 for key, aliases in ALIASES.items():
                     if spelled in aliases:
                         return key, label
                 raise _NotUsable(f"Based on {model_name}, which Qwartz doesn't support yet.")
     # The entry's own name first, then (for a symlink) the name of the folder it points to.
-    candidates = list(dict.fromkeys((name, folder.name)))
-    # ControlNet variants share their base model's name ("qwen-image-2.1-turbo-controlnet-union"), so they're
-    # checked first, under every name, however "ControlNet" is spelled.
-    if any("controlnet" in re.sub(r"[^a-z0-9]", "", candidate.lower()) for candidate in candidates):
-        raise _NotUsable("Based on a ControlNet model, which Qwartz doesn't support yet.")
-    by_length = sorted(((alias, key) for key, aliases in ALIASES.items() for alias in aliases), key=lambda p: -len(p[0]))
-    for candidate in candidates:
-        normalized = _normalized(candidate)
-        for alias, key in by_length:
-            if _contains(normalized, alias):
-                return key, label
-        for alias, family in UNSUPPORTED_ALIASES:
-            if _contains(normalized, alias):
-                raise _NotUsable(f"Based on {family}, which Qwartz doesn't support yet.")
-    others = ", ".join(key for key in sorted(MODELS) if key != "qwen-image-2.1")
-    raise _NotUsable(
-        f'Can\'t tell which model this is based on. Add a qwartz.toml with base = "qwen-image-2.1" (or {others}).'
-    )
-
-
-def _normalized(name: str) -> str:
-    """Lowercase, with runs of spaces and underscores as one hyphen: "Qwen Image_2.1" is "qwen-image-2.1"."""
-    return re.sub(r"[\s_]+", "-", name.lower())
-
-
-def _contains(name: str, alias: str) -> bool:
-    """`alias` appears in `name` as a whole word: "ming" matches "ming-q4", not "dreaming"."""
-    return re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", name) is not None
+    try:
+        return identify_by_name(name, folder.name), label
+    except NotIdentified as e:
+        raise _NotUsable(e.reason) from None
 
 
 def _saved_bits(component: Path) -> int | None:

@@ -1,0 +1,176 @@
+{
+ "_id": "6a89084301aa22782d32f9cf",
+ "id": "tbhrc/phi_3_5_mini_instruct_4bit",
+ "private": false,
+ "pipeline_tag": "text-generation",
+ "library_name": "transformers",
+ "tags": [
+  "transformers",
+  "safetensors",
+  "phi3",
+  "text-generation",
+  "nlp",
+  "code",
+  "mlx",
+  "conversational",
+  "custom_code",
+  "multilingual",
+  "license:mit",
+  "text-generation-inference",
+  "endpoints_compatible",
+  "region:us"
+ ],
+ "downloads": 25,
+ "likes": 0,
+ "modelId": "tbhrc/phi_3_5_mini_instruct_4bit",
+ "author": "tbhrc",
+ "sha": "ba906a71b6d19447f5fc3c9bfcf115ba2e0f6fe6",
+ "lastModified": "2026-08-22T02:24:12.000Z",
+ "gated": false,
+ "disabled": false,
+ "widgetData": [
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Can you provide ways to eat combinations of bananas and dragonfruits?"
+    }
+   ]
+  }
+ ],
+ "model-index": null,
+ "config": {
+  "architectures": [
+   "Phi3ForCausalLM"
+  ],
+  "auto_map": {
+   "AutoConfig": "configuration_phi3.Phi3Config",
+   "AutoModelForCausalLM": "modeling_phi3.Phi3ForCausalLM"
+  },
+  "model_type": "phi3",
+  "tokenizer_config": {
+   "use_default_system_prompt": false,
+   "bos_token": "<s>",
+   "eos_token": "<|end|>",
+   "unk_token": "<unk>",
+   "pad_token": "<|end|>",
+   "chat_template": "{% for message in messages %}{% if message['role'] == 'system' and message['content'] %}{{'<|system|>\n' + message['content'] + '<|end|>\n'}}{% elif message['role'] == 'user' %}{{'<|user|>\n' + message['content'] + '<|end|>\n'}}{% elif message['role'] == 'assistant' %}{{'<|assistant|>\n' + message['content'] + '<|end|>\n'}}{% endif %}{% endfor %}{% if add_generation_prompt %}{{ '<|assistant|>\n' }}{% else %}{{ eos_token }}{% endif %}"
+  }
+ },
+ "cardData": {
+  "language": [
+   "multilingual"
+  ],
+  "library_name": "transformers",
+  "license": "mit",
+  "license_link": "https://huggingface.co/microsoft/Phi-3.5-mini-instruct/resolve/main/LICENSE",
+  "pipeline_tag": "text-generation",
+  "tags": [
+   "nlp",
+   "code",
+   "mlx"
+  ],
+  "widget": [
+   {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Can you provide ways to eat combinations of bananas and dragonfruits?"
+     }
+    ]
+   }
+  ]
+ },
+ "transformersInfo": {
+  "auto_model": "AutoModelForCausalLM",
+  "pipeline_tag": "text-generation",
+  "processor": "AutoTokenizer"
+ },
+ "siblings": [
+  {
+   "rfilename": ".gitattributes",
+   "blobId": "a6344aac8c09253b3b630fb776ae94478aa0275b",
+   "size": 1519
+  },
+  {
+   "rfilename": "README.md",
+   "blobId": "2f05543ef9b9e5ec40d4720bca68eeb151fe0d0e",
+   "size": 890
+  },
+  {
+   "rfilename": "added_tokens.json",
+   "blobId": "c9d3d3a1b74d87e381e471f7b33784015d2dc0ea",
+   "size": 293
+  },
+  {
+   "rfilename": "config.json",
+   "blobId": "1bfbf0417b4083ebd40375387d5f54fa95dbe389",
+   "size": 4149
+  },
+  {
+   "rfilename": "configuration_phi3.py",
+   "blobId": "780401034b66c92c6ce76ffc541493b6eac61627",
+   "size": 11153
+  },
+  {
+   "rfilename": "model.safetensors",
+   "blobId": "26cfeb1e6b4dd71b9325ff61e73bde47732937ae",
+   "size": 2149696133,
+   "lfs": {
+    "sha256": "37e64496aa28fa5d5e4f29561f435defcbf6f7c8387f360c0aed45d37b93dfd7",
+    "size": 2149696133,
+    "pointerSize": 135
+   }
+  },
+  {
+   "rfilename": "model.safetensors.index.json",
+   "blobId": "2eb951c0da4075a40b8ef219c860624d9b6af4c4",
+   "size": 32695
+  },
+  {
+   "rfilename": "modeling_phi3.py",
+   "blobId": "9a4cc5f2f95357886e284775f5bd69ba21a63b70",
+   "size": 73814
+  },
+  {
+   "rfilename": "sample_finetune.py",
+   "blobId": "ab42d7645e54f67fff4b80610ec2cbb2169c5998",
+   "size": 6131
+  },
+  {
+   "rfilename": "special_tokens_map.json",
+   "blobId": "50b4d340a6844ec4ac9e7c9b194cdd75b108aca1",
+   "size": 569
+  },
+  {
+   "rfilename": "tokenizer.json",
+   "blobId": "2f4cf1e18cb543d31aedc307a6b5968a201569bc",
+   "size": 1844436
+  },
+  {
+   "rfilename": "tokenizer.model",
+   "blobId": "6c00c742ce03c627d6cd5b795984876fa49fa899",
+   "size": 499723,
+   "lfs": {
+    "sha256": "9e556afd44213b6bd1be2b850ebbbd98f5481437a8021afaf58ee7fb1818d347",
+    "size": 499723,
+    "pointerSize": 131
+   }
+  },
+  {
+   "rfilename": "tokenizer_config.json",
+   "blobId": "60a352875b6a6d7e5f31a3c8a8b16fb3ac83f93d",
+   "size": 3352
+  }
+ ],
+ "spaces": [],
+ "createdAt": "2026-08-22T02:24:03.000Z",
+ "safetensors": {
+  "parameters": {
+   "U32": 3820879872,
+   "F16": 199680
+  },
+  "total": 3821079552
+ },
+ "usedStorage": 2150195856
+}

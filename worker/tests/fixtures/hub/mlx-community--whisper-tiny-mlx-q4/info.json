@@ -1,0 +1,56 @@
+{
+ "_id": "65eb9c783f05d28617704822",
+ "id": "mlx-community/whisper-tiny-mlx-q4",
+ "private": false,
+ "library_name": "mlx",
+ "tags": [
+  "mlx",
+  "whisper",
+  "region:us"
+ ],
+ "downloads": 221,
+ "likes": 2,
+ "modelId": "mlx-community/whisper-tiny-mlx-q4",
+ "author": "mlx-community",
+ "sha": "30413c5203ecd518ead8551e938e6c4964c60025",
+ "lastModified": "2024-03-09T01:57:03.000Z",
+ "gated": false,
+ "disabled": false,
+ "model-index": null,
+ "config": {
+  "model_type": "whisper"
+ },
+ "cardData": {
+  "library_name": "mlx"
+ },
+ "siblings": [
+  {
+   "rfilename": ".gitattributes",
+   "blobId": "a6344aac8c09253b3b630fb776ae94478aa0275b",
+   "size": 1519
+  },
+  {
+   "rfilename": "README.md",
+   "blobId": "80907a8a0e78f91f8d47b162983f0a60442748cc",
+   "size": 302
+  },
+  {
+   "rfilename": "config.json",
+   "blobId": "943d0ce56ee15e0032d0b4be64da619698f5d618",
+   "size": 335
+  },
+  {
+   "rfilename": "weights.npz",
+   "blobId": "bcac22b738b7d5169081232437bb0134888b8ce4",
+   "size": 50716332,
+   "lfs": {
+    "sha256": "c148be0823c207d7b3a604d92ca747a339eaf3e9aaf97ea482a7b51b7bbb3289",
+    "size": 50716332,
+    "pointerSize": 133
+   }
+  }
+ ],
+ "spaces": [],
+ "createdAt": "2024-03-08T23:17:12.000Z",
+ "usedStorage": 50716332
+}

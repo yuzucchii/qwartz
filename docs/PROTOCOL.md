@@ -453,21 +453,26 @@ The hub helper feeds the Models screen and the Chat screen's model list. It list
 | `builtin` | string or null | the built-in model this repo is: `deepseek-v4-qwen3.5-9b`, `phi-3.5-mini`, `z-image-turbo` and so on |
 
 The rules, first match wins:
-1. Any `*.gguf` file, a `gguf` field, or library `gguf`/`ggml`: unsupported, "GGUF needs llama.cpp; Qwartz runs MLX models."
-2. Library `mflux`, or mflux's component layout (`transformer/`, `vae/`, `text_encoder/` with an index carrying `mflux_version` or `quantization_level`): image. The base comes from the name, as for the folder scan.
+1. Any `*.gguf` file, a `gguf` field, the `gguf` tag (the Hub tags every repo holding `.gguf` files; in a search result it is the only sign), or library `gguf`/`ggml`: unsupported, "GGUF needs llama.cpp; Qwartz runs MLX models."
+2. Library or tag `mflux`, or mflux's component layout: `transformer/`, `vae/` and `text_encoder/`, each with `.safetensors` shards and the `model.safetensors.index.json` in which mflux records `mflux_version` and `quantization_level` (diffusers' `diffusion_pytorch_model` files don't count): image. The base comes from the name, as for the folder scan (a built-in repo is its own base). A name the scan would call unusable (a ControlNet, a family Qwartz doesn't run yet) makes the repo unsupported, with that problem as the reason; a name that matches nothing leaves an image model with the `qwartz.toml` note.
 3. A `config.json` `model_type` that mlx-lm 0.32.2 implements (directly or through its `MODEL_REMAPPING`), with `model*.safetensors` weights: chat. Then, first match wins again:
    - a top-level `"quantization"` means MLX-quantized, with its `bits`, whatever `quantization_config` says;
    - a `quantization_config.quant_method` that mlx-lm converts at load (awq, gptq, compressed-tensors, mxfp4, mxfp8, fp8, modelopt or bitnet) gets the note "Converted at load, untested in Qwartz";
    - `bitsandbytes` is unsupported, "bitsandbytes is CUDA-only.", and any other method too, "mlx-lm 0.32.2 can't load 'X' quantization.";
+   - a `quantization_config` without `quant_method` is mlx-lm's copy of `quantization` (`utils.py:1085`), and the Hub's trimmed config often keeps only that (digiflow's is `{"bits": 4}`): MLX-quantized;
+   - an `hf_quant_config.json` in the file list is where ModelOpt keeps its settings (`utils.py:481-487`): "Converted at load, untested in Qwartz";
+   - no quantization in the config but `U32` in the Hub's per-dtype counts: MLX-quantized (MLX packs quantized weights into uint32; Phi's trimmed config has no quantization at all);
    - no quantization (bf16 or fp16) gets "Unquantized", and usually a `too_big` fit.
+   
+   A `quantization_config` inside `text_config` counts as the top-level one, as mlx-lm reads it (`utils.py:476-479`). MLX-quantized bits the config doesn't give come from a `<n>bit` in the repo name.
    
    Separately, a `vision_tower` in the weights or a `*ForConditionalGeneration` architecture adds the note "Vision part unused".
 4. A `model_type` mlx-lm doesn't implement: unsupported, "mlx-lm 0.32.2 doesn't support model type 'X'."
-5. Only `.bin` or `.pth` weights: unsupported, "PyTorch-only weights."
+5. Only `.bin`, `.pth` or `.pt` weights (no `.safetensors` at all): unsupported, "PyTorch-only weights."
 6. A `model_type` mlx-lm implements, with the file list known but no `model*.safetensors` at the top of the repo (older layouts such as `weights.00.safetensors` or `consolidated.safetensors`, or adapters only): unsupported, "No model*.safetensors weights; mlx-lm 0.32.2 can't load this layout." mlx-lm loads only `model*.safetensors` (`utils.py:449`).
 7. Anything else: `check` while the file list or `config.json` is unknown (a search result), else unsupported, "Qwartz can't tell how to run this repo: it has neither mflux's layout nor a config.json model_type."
 
-In a search result, which has no file list, rule 3 takes any safetensors weights (the Hub's `safetensors` field) for `model*.safetensors`; `inspect` applies it exactly. So every repo gets a kind.
+In a search result, which has no file list, rule 3 takes any safetensors weights (the Hub's `safetensors` field, or the `safetensors` tag) for `model*.safetensors`; `inspect` applies it exactly. So every repo gets a kind. Without `config.json` in a known file list, the config's absence is known too, so rule 7 gives unsupported rather than `check`.
 
 **Result**, one per search hit:
 

@@ -1,0 +1,145 @@
+{
+ "_id": "6a7026d82f4c9253f434cfc4",
+ "id": "mflux-community/z-image-turbo-mflux-q4",
+ "private": false,
+ "pipeline_tag": "text-to-image",
+ "library_name": "mflux",
+ "tags": [
+  "mflux",
+  "safetensors",
+  "mlx",
+  "apple-silicon",
+  "quantized",
+  "text-to-image",
+  "z-image",
+  "base_model:Tongyi-MAI/Z-Image-Turbo",
+  "base_model:quantized:Tongyi-MAI/Z-Image-Turbo",
+  "license:apache-2.0",
+  "region:us"
+ ],
+ "downloads": 88219,
+ "likes": 2,
+ "modelId": "mflux-community/z-image-turbo-mflux-q4",
+ "author": "mflux-community",
+ "sha": "f427e257d8e6ffa03edd4d9ac554a05809da456c",
+ "lastModified": "2026-09-26T08:44:46.000Z",
+ "gated": false,
+ "disabled": false,
+ "model-index": null,
+ "config": {},
+ "cardData": {
+  "license": "apache-2.0",
+  "base_model": "Tongyi-MAI/Z-Image-Turbo",
+  "base_model_relation": "quantized",
+  "pipeline_tag": "text-to-image",
+  "library_name": "mflux",
+  "tags": [
+   "mflux",
+   "mlx",
+   "apple-silicon",
+   "quantized",
+   "text-to-image",
+   "z-image"
+  ]
+ },
+ "siblings": [
+  {
+   "rfilename": ".gitattributes",
+   "blobId": "f1ca65ce6a5b0774360fde1ec05157d9f937aaa2",
+   "size": 1580
+  },
+  {
+   "rfilename": "README.md",
+   "blobId": "d1aa78eaa9d5c0c5bbe2f19ecd30fe7728532c5e",
+   "size": 2893
+  },
+  {
+   "rfilename": "text_encoder/0.safetensors",
+   "blobId": "18a583996465985e62c38e85b4f0d4cb22787272",
+   "size": 2135435241,
+   "lfs": {
+    "sha256": "ecf4b7e89098b92e79e8910ff6ddef8e7fbc1c5d6dffc930faf903bde06c9d07",
+    "size": 2135435241,
+    "pointerSize": 135
+   }
+  },
+  {
+   "rfilename": "text_encoder/1.safetensors",
+   "blobId": "8c59323041cfd4d4f1051e7c2f333c6881b6c54b",
+   "size": 127582075,
+   "lfs": {
+    "sha256": "8b32bbec7881a83ca6f9de71c131c20881447e31f1d46cebb2d3720591026be8",
+    "size": 127582075,
+    "pointerSize": 134
+   }
+  },
+  {
+   "rfilename": "text_encoder/model.safetensors.index.json",
+   "blobId": "cc4b89edc0ce82cda966bc89f67896edeefa749e",
+   "size": 51332
+  },
+  {
+   "rfilename": "tokenizer/chat_template.jinja",
+   "blobId": "01be9b307daa2d425f7c168c9fb145a286e0afb4",
+   "size": 4168
+  },
+  {
+   "rfilename": "tokenizer/tokenizer.json",
+   "blobId": "c7afbed2efcdf019f88ab0572ec29d3bf595dfe2",
+   "size": 11422650,
+   "lfs": {
+    "sha256": "be75606093db2094d7cd20f3c2f385c212750648bd6ea4fb2bf507a6a4c55506",
+    "size": 11422650,
+    "pointerSize": 133
+   }
+  },
+  {
+   "rfilename": "tokenizer/tokenizer_config.json",
+   "blobId": "9a87e3822403fb40a9524bb75edb66c6f0585750",
+   "size": 692
+  },
+  {
+   "rfilename": "transformer/0.safetensors",
+   "blobId": "36813a3ecb0979429266b84da00f3d5440c56e92",
+   "size": 2140225820,
+   "lfs": {
+    "sha256": "6dd1c55ab672d2148171b13b9c6e719465aecf12743ccb6d97d5ee1978f7e9ba",
+    "size": 2140225820,
+    "pointerSize": 135
+   }
+  },
+  {
+   "rfilename": "transformer/1.safetensors",
+   "blobId": "ebe82b49f50328fc99ac40515db57654eba464b6",
+   "size": 1323528823,
+   "lfs": {
+    "sha256": "135062103c799495abe92f9966b163f39498b590a2244954679c0d709acb8b61",
+    "size": 1323528823,
+    "pointerSize": 135
+   }
+  },
+  {
+   "rfilename": "transformer/model.safetensors.index.json",
+   "blobId": "1455bc3cbf51198d9b5fbf50eb2d9e0b6d43e995",
+   "size": 61606
+  },
+  {
+   "rfilename": "vae/0.safetensors",
+   "blobId": "928fd328ee4796adfd558a98025ff04b39f7b589",
+   "size": 164654177,
+   "lfs": {
+    "sha256": "531f8197f218382e2f5d300bee1a0b42edbc50ad7f181e37e994b9d1ca471a58",
+    "size": 164654177,
+    "pointerSize": 134
+   }
+  },
+  {
+   "rfilename": "vae/model.safetensors.index.json",
+   "blobId": "33dfe32850bad435088bd6cfb11aa6adfdbaa585",
+   "size": 17378
+  }
+ ],
+ "spaces": [],
+ "createdAt": "2026-08-03T05:27:52.000Z",
+ "usedStorage": 5902848786
+}
