@@ -63,11 +63,16 @@ final class AppSettings {
     @ObservationIgnored let tier: RAMTier
     @ObservationIgnored let physicalMemoryGB: Double
 
+    /// The Hugging Face token from Settings (spec H): `QWARTZ_TOKEN_FILE` if set, else
+    /// `~/Library/Application Support/Qwartz/hf_token`. Tests can pass a store of their own.
+    @ObservationIgnored let tokenStore: any TokenStore
+
     init(
         defaults: UserDefaults = .standard,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         bundle: Bundle = .main,
-        physicalMemoryGB: Double = AppSettings.physicalMemoryGB
+        physicalMemoryGB: Double = AppSettings.physicalMemoryGB,
+        tokenStore: (any TokenStore)? = nil
     ) {
         let tier = RAMTier(physicalMemoryGB: physicalMemoryGB)
         self.tier = tier
@@ -75,6 +80,8 @@ final class AppSettings {
         self.defaults = defaults
         self.environment = environment
         self.bundle = bundle
+        self.tokenStore = tokenStore ?? FileTokenStore(
+            url: environment["QWARTZ_TOKEN_FILE"].flatMap { $0.isEmpty ? nil : URL(filePath: $0) } ?? Self.defaultTokenFile)
         workerDirectoryOverride = defaults.string(forKey: Key.workerDirectory) ?? ""
         engine = defaults.string(forKey: Key.engine).flatMap(WorkerConfiguration.Engine.init(rawValue:)) ?? .mflux
         outputFolderPath = defaults.string(forKey: Key.outputFolder) ?? Self.defaultOutputFolder.path
@@ -93,6 +100,10 @@ final class AppSettings {
 
     static var defaultLogFile: URL {
         URL.libraryDirectory.appending(path: "Logs/Qwartz/worker.log")
+    }
+
+    static var defaultTokenFile: URL {
+        URL.applicationSupportDirectory.appending(path: "Qwartz/hf_token")
     }
 
     /// `QWARTZ_LOG_FILE` overrides it (tests use their own).
@@ -136,6 +147,18 @@ final class AppSettings {
             return bundled
         }
         return nil
+    }
+
+    /// How to run the hub helper, with the token as it is now: ask again after the token changes.
+    /// `QWARTZ_HUB_FIXTURES` (recorded answers) and `QWARTZ_HF_COMMAND` (a fake `hf`) are for tests.
+    func hubConfiguration() -> HubConfiguration? {
+        guard let workerDirectory else { return nil }
+        return HubConfiguration(
+            workerDirectory: workerDirectory,
+            fixtures: environment["QWARTZ_HUB_FIXTURES"].flatMap { $0.isEmpty ? nil : URL(filePath: $0, directoryHint: .isDirectory) },
+            hfCommand: environment["QWARTZ_HF_COMMAND"].flatMap { $0.isEmpty ? nil : $0 },
+            token: tokenStore.read(),
+            baseEnvironment: environment)
     }
 
     func workerConfiguration() -> WorkerConfiguration? {

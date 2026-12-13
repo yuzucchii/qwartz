@@ -355,7 +355,7 @@ actor WorkerClient {
     // MARK: Process I/O
 
     private nonisolated func readEvents(from handle: FileHandle, generation launch: Int) {
-        let chunks = Self.chunks(of: handle, name: "qwartz.worker.stdout")
+        let chunks = pipeChunks(of: handle, name: "qwartz.worker.stdout")
         Task.detached { [weak self] in
             var lines = LineBuffer()
             for await chunk in chunks {
@@ -369,7 +369,7 @@ actor WorkerClient {
     }
 
     private nonisolated func readLog(from handle: FileHandle) {
-        let chunks = Self.chunks(of: handle, name: "qwartz.worker.stderr")
+        let chunks = pipeChunks(of: handle, name: "qwartz.worker.stderr")
         let log = log
         let notifier = notifier
         Task.detached {
@@ -388,31 +388,6 @@ actor WorkerClient {
             }
             if let line = lines.finish() { emit(line) }
         }
-    }
-
-    /// The bytes of a pipe, read with blocking `read(2)` on a thread of its own until EOF.
-    /// (Not `FileHandle.bytes`: its reads share one executor, so a quiet stderr can starve stdout.)
-    private static func chunks(of handle: FileHandle, name: String) -> AsyncStream<Data> {
-        let (stream, continuation) = AsyncStream<Data>.makeStream()
-        let thread = Thread {
-            let descriptor = handle.fileDescriptor
-            var buffer = [UInt8](repeating: 0, count: 64 * 1024)
-            while true {
-                let count = buffer.withUnsafeMutableBytes { read(descriptor, $0.baseAddress, $0.count) }
-                if count > 0 {
-                    continuation.yield(Data(buffer[0..<count]))
-                } else if count < 0, errno == EINTR {
-                    continue
-                } else {
-                    break
-                }
-            }
-            try? handle.close()
-            continuation.finish()
-        }
-        thread.name = name
-        thread.start()
-        return stream
     }
 
     private func received(_ line: Data, generation launch: Int) {
@@ -570,6 +545,32 @@ actor WorkerClient {
             return first
         }
     }
+}
+
+/// The bytes of a pipe, read with blocking `read(2)` on a thread of its own until EOF; the handle is closed then.
+/// (Not `FileHandle.bytes`: its reads share one executor, so a quiet stderr can starve stdout.) Used for the
+/// workers' and the hub helper's output.
+func pipeChunks(of handle: FileHandle, name: String) -> AsyncStream<Data> {
+    let (stream, continuation) = AsyncStream<Data>.makeStream()
+    let thread = Thread {
+        let descriptor = handle.fileDescriptor
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let count = buffer.withUnsafeMutableBytes { read(descriptor, $0.baseAddress, $0.count) }
+            if count > 0 {
+                continuation.yield(Data(buffer[0..<count]))
+            } else if count < 0, errno == EINTR {
+                continue
+            } else {
+                break
+            }
+        }
+        try? handle.close()
+        continuation.finish()
+    }
+    thread.name = name
+    thread.start()
+    return stream
 }
 
 /// The worker's stderr: a rolling file (`worker.log`, then `worker.1.log`) plus the latest lines in memory.

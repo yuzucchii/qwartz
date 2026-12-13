@@ -71,6 +71,97 @@ enum TestSupport {
         )
     }
 
+    // MARK: The hub helper
+
+    /// The recorded Hugging Face answers the hub helper's `--fake` reads.
+    static var hubFixtures: URL { workerDirectory.appending(path: "tests/fixtures/hub", directoryHint: .isDirectory) }
+
+    /// The stand-in for `hf download` (worker/tests/fake_hf.py), which follows the plan in `FAKE_HF_PLAN`.
+    static var fakeHF: URL { workerDirectory.appending(path: "tests/fake_hf.py") }
+
+    /// A hub helper that answers from `fixtures` and installs with the fake `hf`. Its Hugging Face home is a
+    /// temporary folder with no token file, and it is offline, so no test reads the user's `hf auth login` token
+    /// or reaches the network. `environment` is added to the inherited one (the client strips tokens from both).
+    static func hubConfiguration(
+        fixtures: URL? = hubFixtures, token: String? = nil, environment: [String: String] = [:]
+    ) throws -> HubConfiguration {
+        let home = try temporaryDirectory().appending(path: "hf-home", directoryHint: .isDirectory)
+        var base = ProcessInfo.processInfo.environment
+        base["HF_HOME"] = home.path
+        base["HF_TOKEN_PATH"] = home.appending(path: "token").path
+        base["HF_HUB_OFFLINE"] = "1"
+        base.merge(environment) { $1 }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        let python = workerDirectory.appending(path: ".venv/bin/python")
+        let hfCommand = String(decoding: try encoder.encode([python.path, fakeHF.path]), as: UTF8.self)
+        return HubConfiguration(
+            workerDirectory: workerDirectory, fixtures: fixtures, hfCommand: hfCommand, token: token,
+            baseEnvironment: base)
+    }
+
+    /// A synthetic chat repo for installs: `config.json`, an index and three 200 kB shards, recorded the way
+    /// `--fake` reads repos, beside links to the recorded ones; and the plan the fake `hf` follows to "download" it.
+    struct FakeHub {
+        static let repo = "qwartz-test/tiny-chat-4bit"
+        static let sha = "0123456789abcdef0123456789abcdef01234567"
+        static let name = "tiny-chat-4bit"
+        static let shardBytes = 200_000
+        static let shards = (1...3).map { "model-0000\($0)-of-00003.safetensors" }
+
+        /// The `--fake` folder: the recorded repos and this one.
+        let fixtures: URL
+        let planFile: URL
+        /// Every file of the repo and its size: what install fetches (there is no `*.py`).
+        let files: [String: Int64]
+
+        var total: Int64 { files.values.reduce(0, +) }
+        /// What the helper's environment needs so the fake `hf` finds its plan.
+        var environment: [String: String] { ["FAKE_HF_PLAN": planFile.path] }
+
+        /// How fast the fake `hf` writes: `chunk` bytes every `delay` seconds.
+        func setPlan(chunk: Int, delay: Double, fail: String? = nil) throws {
+            let source = fixtures.appending(path: Self.repo.replacingOccurrences(of: "/", with: "--") + "/files")
+            let plan: [String: Any] = [
+                "files": files, "chunk": chunk, "delay": delay, "fail": fail ?? NSNull(), "source": source.path,
+                "log": NSNull(),
+            ]
+            try JSONSerialization.data(withJSONObject: plan).write(to: planFile)
+        }
+    }
+
+    static func makeFakeHub(chunk: Int = 16384, delay: Double = 0.02) throws -> FakeHub {
+        let root = try temporaryDirectory()
+        let fixtures = root.appending(path: "hub", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: fixtures, withIntermediateDirectories: true)
+        for entry in try FileManager.default.contentsOfDirectory(atPath: hubFixtures.path) {
+            try FileManager.default.createSymbolicLink(
+                at: fixtures.appending(path: entry), withDestinationURL: hubFixtures.appending(path: entry))
+        }
+        let folder = fixtures.appending(path: FakeHub.repo.replacingOccurrences(of: "/", with: "--"), directoryHint: .isDirectory)
+        let source = folder.appending(path: "files", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        let config = #"{"model_type": "llama", "quantization": {"group_size": 64, "bits": 4}}"#
+        let weightMap = Dictionary(uniqueKeysWithValues: FakeHub.shards.enumerated().map { ("layers.\($0.offset).weight", $0.element) })
+        let index = try JSONSerialization.data(withJSONObject: ["metadata": [String: String](), "weight_map": weightMap])
+        var files: [String: Int64] = [:]
+        for (path, data) in [("config.json", Data(config.utf8)), ("model.safetensors.index.json", index)] {
+            try data.write(to: source.appending(path: path))
+            files[path] = Int64(data.count)
+        }
+        for shard in FakeHub.shards { files[shard] = Int64(FakeHub.shardBytes) }
+        let info: [String: Any] = [
+            "id": FakeHub.repo, "sha": FakeHub.sha, "library_name": "mlx", "pipeline_tag": "text-generation",
+            "gated": false, "tags": ["mlx", "safetensors", "llama", "text-generation", "license:mit"],
+            "cardData": ["license": "mit"],
+            "siblings": files.keys.sorted().map { ["rfilename": $0, "size": files[$0]!] as [String: Any] },
+        ]
+        try JSONSerialization.data(withJSONObject: info).write(to: folder.appending(path: "info.json"))
+        let hub = FakeHub(fixtures: fixtures, planFile: root.appending(path: "fake-hf-plan.json"), files: files)
+        try hub.setPlan(chunk: chunk, delay: delay)
+        return hub
+    }
+
     static func generate(
         into folder: URL, name: String = "a.png", steps: Int? = 3, width: Int = 256, height: Int = 192
     ) -> GenerateParams {

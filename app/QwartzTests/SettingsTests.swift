@@ -61,6 +61,66 @@ struct SettingsTests {
         #expect(again.defaultGenerateModel == "custom:mine" && again.defaultEditModel == "custom:editor")
     }
 
+    @Test func fileTokenStoreIs0600() throws {
+        let url = try TestSupport.temporaryDirectory().appending(path: "Qwartz/hf_token")
+        let store = FileTokenStore(url: url)
+        #expect(store.read() == nil)
+        try store.write("hf_settingstoken")
+        #expect(store.read() == "hf_settingstoken")
+        func permissions() throws -> Int? {
+            try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
+        }
+        #expect(try permissions() == 0o600)
+
+        // A wider file left by something else is narrowed when the token is replaced; whitespace is dropped.
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
+        try store.write("  hf_other\n")
+        #expect(store.read() == "hf_other")
+        #expect(try permissions() == 0o600)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path) == ["hf_token"])
+
+        try store.write(nil)
+        #expect(!FileManager.default.fileExists(atPath: url.path) && store.read() == nil)
+        try store.write(nil)  // nothing to delete
+        try store.write("   ")  // blank is no token
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @Test func memoryTokenStoreKeepsOneToken() throws {
+        let store = MemoryTokenStore("hf_a")
+        #expect(store.read() == "hf_a")
+        try store.write(nil)
+        #expect(store.read() == nil)
+    }
+
+    /// QWARTZ_TOKEN_FILE moves the token; the hub helper's settings come from the environment and the token store.
+    @Test func hubSettingsFollowTheEnvironment() throws {
+        let folder = try TestSupport.temporaryDirectory()
+        let environment = [
+            "QWARTZ_TOKEN_FILE": folder.appending(path: "token").path,
+            "QWARTZ_WORKER_DIR": TestSupport.workerDirectory.path,
+            "QWARTZ_HUB_FIXTURES": "/tmp/fixtures",
+            "QWARTZ_HF_COMMAND": #"["/bin/fake-hf"]"#,
+        ]
+        let settings = AppSettings(defaults: try TestSupport.defaults(), environment: environment)
+        #expect(settings.hubConfiguration()?.token == nil)
+        try settings.tokenStore.write("hf_fromsettings")
+        #expect(FileManager.default.fileExists(atPath: folder.appending(path: "token").path))
+        let hub = try #require(settings.hubConfiguration())
+        #expect(hub.token == "hf_fromsettings")
+        #expect(hub.workerDirectory.path == TestSupport.workerDirectory.standardizedFileURL.path)
+        #expect(hub.fixtures?.path == "/tmp/fixtures" && hub.hfCommand == #"["/bin/fake-hf"]"#)
+        #expect(hub.baseEnvironment == environment)
+
+        // The default file is only named here, never read or written.
+        let plain = AppSettings(defaults: try TestSupport.defaults(), environment: [:])
+        let store = try #require(plain.tokenStore as? FileTokenStore)
+        #expect(store.url == URL.applicationSupportDirectory.appending(path: "Qwartz/hf_token"))
+
+        let injected = AppSettings(defaults: try TestSupport.defaults(), environment: environment, tokenStore: MemoryTokenStore("hf_mem"))
+        #expect(injected.hubConfiguration()?.token == "hf_mem")
+    }
+
     @Test func formsStartFromTheDefaults() throws {
         let settings = try settings(16)
         settings.defaultGenerateModel = "custom:mine"

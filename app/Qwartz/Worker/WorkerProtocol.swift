@@ -203,7 +203,7 @@ struct ModelInfo: Decodable, Sendable, Hashable, Identifiable {
 }
 
 /// A folder in the custom models folder that can't run. `problem` is written for the user.
-struct UnusableModel: Decodable, Sendable, Hashable, Identifiable {
+struct UnusableModel: Codable, Sendable, Hashable, Identifiable {
     var name: String
     var path: String
     var problem: String
