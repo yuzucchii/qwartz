@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-/// User settings, kept in UserDefaults. Milestone 5 adds the rest (defaults, idle unload, RAM tiers).
+/// User settings, kept in UserDefaults. Defaults that depend on memory come from the RAM tier (RECON §10).
 @MainActor
 @Observable
 final class AppSettings {
@@ -10,6 +10,10 @@ final class AppSettings {
         static let engine = "workerEngine"
         static let outputFolder = "outputFolder"
         static let lowRam = "lowRam"
+        static let defaultGenerateModel = "defaultGenerateModel"
+        static let defaultEditModel = "defaultEditModel"
+        static let previewsByDefault = "previewsByDefault"
+        static let idleUnloadMinutes = "idleUnloadMinutes"
     }
 
     @ObservationIgnored private let defaults: UserDefaults
@@ -34,18 +38,51 @@ final class AppSettings {
         didSet { defaults.set(lowRam, forKey: Key.lowRam) }
     }
 
+    /// The model Generate starts with.
+    var defaultGenerateModel: String {
+        didSet { defaults.set(defaultGenerateModel, forKey: Key.defaultGenerateModel) }
+    }
+
+    /// The model Edit starts with. Only Qwen-Image-2.1 edits, so this doesn't depend on the tier.
+    var defaultEditModel: String {
+        didSet { defaults.set(defaultEditModel, forKey: Key.defaultEditModel) }
+    }
+
+    /// Whether new forms decode a live preview every few steps (each costs a VAE decode).
+    var previewsByDefault: Bool {
+        didSet { defaults.set(previewsByDefault, forKey: Key.previewsByDefault) }
+    }
+
+    /// Unload the model after this many minutes without a job; 0 means never.
+    var idleUnloadMinutes: Int {
+        didSet { defaults.set(idleUnloadMinutes, forKey: Key.idleUnloadMinutes) }
+    }
+
+    static let idleUnloadChoices = [0, 5, 10, 15, 30, 60]
+
+    @ObservationIgnored let tier: RAMTier
+    @ObservationIgnored let physicalMemoryGB: Double
+
     init(
         defaults: UserDefaults = .standard,
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        bundle: Bundle = .main
+        bundle: Bundle = .main,
+        physicalMemoryGB: Double = AppSettings.physicalMemoryGB
     ) {
+        let tier = RAMTier(physicalMemoryGB: physicalMemoryGB)
+        self.tier = tier
+        self.physicalMemoryGB = physicalMemoryGB
         self.defaults = defaults
         self.environment = environment
         self.bundle = bundle
         workerDirectoryOverride = defaults.string(forKey: Key.workerDirectory) ?? ""
         engine = defaults.string(forKey: Key.engine).flatMap(WorkerConfiguration.Engine.init(rawValue:)) ?? .mflux
         outputFolderPath = defaults.string(forKey: Key.outputFolder) ?? Self.defaultOutputFolder.path
-        lowRam = defaults.object(forKey: Key.lowRam) as? Bool ?? (Self.physicalMemoryGB <= 16.5)
+        lowRam = defaults.object(forKey: Key.lowRam) as? Bool ?? tier.lowRamByDefault
+        defaultGenerateModel = defaults.string(forKey: Key.defaultGenerateModel) ?? tier.defaultGenerateModel
+        defaultEditModel = defaults.string(forKey: Key.defaultEditModel) ?? "qwen-image-2.1-turbo"
+        previewsByDefault = defaults.object(forKey: Key.previewsByDefault) as? Bool ?? tier.previewsByDefault
+        idleUnloadMinutes = defaults.object(forKey: Key.idleUnloadMinutes) as? Int ?? 10
     }
 
     static let physicalMemoryGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824

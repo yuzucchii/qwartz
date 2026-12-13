@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Worker and output settings. Milestone 5 adds generation defaults and idle unload.
+/// Settings: defaults for new forms, memory, the worker, custom models and the output folder.
 struct SettingsView: View {
     @Environment(AppModel.self) private var app
     @State private var choosingWorker = false
@@ -9,6 +9,32 @@ struct SettingsView: View {
     var body: some View {
         @Bindable var settings = app.settings
         Form {
+            Section("Defaults") {
+                ModelPicker(selection: $settings.defaultGenerateModel, title: "Generate model", showsFolderExtras: false)
+                ModelPicker(
+                    selection: $settings.defaultEditModel, title: "Edit model", include: { $0.supportsEdit },
+                    showsFolderExtras: false)
+                Toggle("Live preview", isOn: $settings.previewsByDefault)
+                Text("New Generate and Edit forms start with these. Defaults for this Mac (\(memoryText)): \(tierText).")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("Apply to Generate and Edit Now") {
+                    app.generate.modelKey = settings.defaultGenerateModel
+                    app.edit.modelKey = settings.defaultEditModel
+                    app.generate.showPreviews = settings.previewsByDefault
+                    app.edit.showPreviews = settings.previewsByDefault
+                }
+            }
+            Section("Memory") {
+                Toggle("Low-RAM mode", isOn: $settings.lowRam)
+                    .help("Smaller MLX cache and tiled VAE decoding. Applies at the next model load.")
+                Picker("Unload the model when idle for", selection: $settings.idleUnloadMinutes) {
+                    ForEach(AppSettings.idleUnloadChoices, id: \.self) { minutes in
+                        Text(minutes == 0 ? "Never" : "\(minutes) minutes").tag(minutes)
+                    }
+                }
+                Text("A loaded model keeps its memory (about 10 GB for Qwen-Image-2.1) until it's unloaded. The next job loads it again, which takes a few seconds.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section("Worker") {
                 LabeledContent("Folder") {
                     VStack(alignment: .trailing, spacing: 4) {
@@ -59,7 +85,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 520)
+        .frame(width: 540)
         .fileImporter(isPresented: $choosingWorker, allowedContentTypes: [.folder]) { result in
             if case .success(let url) = result { settings.workerDirectoryOverride = url.path }
         }
@@ -68,6 +94,17 @@ struct SettingsView: View {
             Color.clear.fileImporter(isPresented: $choosingOutput, allowedContentTypes: [.folder]) { result in
                 if case .success(let url) = result { settings.outputFolderPath = url.path }
             }
+        }
+    }
+
+    private var memoryText: String {
+        "\(Int(app.settings.physicalMemoryGB.rounded())) GB"
+    }
+
+    private var tierText: String {
+        switch app.settings.tier {
+        case .small: "Z-Image Turbo, low-RAM mode on, no live preview"
+        case .medium, .large: "Qwen-Image-2.1 Turbo, low-RAM mode off, live preview on"
         }
     }
 }

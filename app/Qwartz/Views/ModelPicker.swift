@@ -5,13 +5,16 @@ import SwiftUI
 struct ModelPicker: View {
     @Environment(AppModel.self) private var app
     @Binding var selection: String
+    var title = "Model"
     /// Which models fit this screen (Edit shows only models that can edit).
     var include: (ModelInfo) -> Bool = { _ in true }
+    /// The unusable folders and the Refresh / Open Models Folder links (off in Settings).
+    var showsFolderExtras = true
 
     var body: some View {
         let builtIn = app.models.filter { !$0.isCustom && include($0) }
         let custom = app.models.filter { $0.isCustom && include($0) }
-        Picker("Model", selection: $selection) {
+        Picker(title, selection: $selection) {
             ForEach(builtIn) { model in
                 Text(label(model)).tag(model.key)
             }
@@ -29,6 +32,10 @@ struct ModelPicker: View {
                 Text("\(selection) (not found)").tag(selection)
             }
         }
+        if showsFolderExtras { folderExtras }
+    }
+
+    @ViewBuilder private var folderExtras: some View {
         ForEach(app.unusableModels) { entry in
             LabeledContent {
                 Text(entry.problem).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.trailing)

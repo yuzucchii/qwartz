@@ -20,6 +20,8 @@ struct ViewSmokeTests {
         let settings = AppSettings(
             defaults: defaults,
             environment: ["QWARTZ_NO_AUTOSTART": "1", "QWARTZ_MODELS_DIR": "/nonexistent/models"])
+        // History imports from the output folder when it appears: never the real ~/Pictures/Qwartz.
+        settings.outputFolderPath = try TestSupport.temporaryDirectory().path
         return AppModel(settings: settings)
     }
 
@@ -29,6 +31,26 @@ struct ViewSmokeTests {
             app.section = section
             render(app)
         }
+    }
+
+    @Test func settingsRenders() throws {
+        let app = try makeApp()
+        let host = NSHostingView(rootView: SettingsView().environment(app))
+        host.frame = NSRect(x: 0, y: 0, width: 540, height: 900)
+        host.layoutSubtreeIfNeeded()
+        host.display()
+    }
+
+    @Test func historyRendersItsRows() throws {
+        let app = try makeApp()
+        let folder = try TestSupport.temporaryDirectory()
+        let image = folder.appending(path: "gen.png")
+        try TestSupport.writePNG(width: 64, height: 64, to: image)
+        try JSONSerialization.data(withJSONObject: ["prompt": "a fox", "seed": 1]).write(to: folder.appending(path: "gen.metadata.json"))
+        app.settings.outputFolderPath = folder.path
+        app.section = .history
+        render(app)
+        #expect(app.history.items().count == 1)
     }
 
     @Test func editRendersWithAReferenceAndAMask() throws {

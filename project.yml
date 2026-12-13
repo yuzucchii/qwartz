@@ -71,3 +71,5 @@ schemes:
       environmentVariables:
         # The test host is the app: keep it from starting its own worker.
         QWARTZ_NO_AUTOSTART: "1"
+        # Tests never touch the real History store.
+        QWARTZ_HISTORY_IN_MEMORY: "1"

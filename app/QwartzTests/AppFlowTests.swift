@@ -113,6 +113,54 @@ struct AppFlowTests {
         await app.stopWorker()
     }
 
+    @Test func idleUnloadFreesTheModel() async throws {
+        let (app, _) = try makeApp()
+        await app.startWorker()
+        app.queue.enqueue(try jobs(app, steps: 2))
+        #expect(await TestSupport.eventually { app.queue.results.count == 1 && !app.queue.isWorking })
+        #expect(app.loaded != nil && app.settings.idleUnloadMinutes == 10)
+        #expect(await app.unloadIfIdle(now: .now.addingTimeInterval(5 * 60)) == false, "not idle long enough")
+        #expect(await app.unloadIfIdle(now: .now.addingTimeInterval(11 * 60)))
+        #expect(app.loaded == nil && app.statusNote?.contains("idle") == true)
+        #expect(await app.unloadIfIdle(now: .now.addingTimeInterval(30 * 60)) == false, "nothing left to unload")
+        app.queue.enqueue(try jobs(app, steps: 2))
+        #expect(await TestSupport.eventually { app.queue.results.count == 2 && !app.queue.isWorking })
+        #expect(app.loaded != nil && app.statusNote == nil, "the next job reloads and clears the note")
+        await app.stopWorker()
+    }
+
+    @Test func idleUnloadRespectsNeverAndBusy() async throws {
+        let (app, _) = try makeApp()
+        await app.startWorker()
+        app.queue.enqueue(try jobs(app, steps: 2))
+        #expect(await TestSupport.eventually { !app.queue.isWorking && app.loaded != nil })
+        app.settings.idleUnloadMinutes = 0
+        #expect(await app.unloadIfIdle(now: .now.addingTimeInterval(3600)) == false, "0 means never")
+        app.settings.idleUnloadMinutes = 10
+        app.queue.enqueue(try jobs(app, count: 2, steps: 200))
+        #expect(await TestSupport.eventually { if case .step = app.queue.running?.phase { true } else { false } })
+        #expect(await app.unloadIfIdle(now: .now.addingTimeInterval(3600)) == false, "a job is running")
+        #expect(app.loaded != nil)
+        app.queue.cancelAll()
+        app.queue.cancelCurrent()
+        #expect(await TestSupport.eventually { !app.queue.isWorking })
+        await app.stopWorker()
+    }
+
+    @Test func aJobQueuedDuringAnUnloadStillRuns() async throws {
+        let (app, _) = try makeApp()
+        await app.startWorker()
+        app.queue.enqueue(try jobs(app, steps: 2))
+        #expect(await TestSupport.eventually { app.queue.results.count == 1 && !app.queue.isWorking })
+        let unloading = Task { await app.unloadIfIdle(now: .now.addingTimeInterval(11 * 60)) }
+        await Task.yield()
+        app.queue.enqueue(try jobs(app, steps: 2))
+        _ = await unloading.value
+        #expect(await TestSupport.eventually { app.queue.results.count == 2 && !app.queue.isWorking })
+        #expect(app.queue.message == nil)
+        await app.stopWorker()
+    }
+
     @Test func aCrashIsReportedAndARestartRecovers() async throws {
         let (app, _) = try makeApp()
         await app.startWorker()

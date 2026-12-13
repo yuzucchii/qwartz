@@ -18,9 +18,8 @@ struct ContentView: View {
                 case .edit:
                     EditView()
                 case .history:
-                    ContentUnavailableView(
-                        "History", systemImage: "clock",
-                        description: Text("This session's images are under Generate. Full history arrives in Milestone 5."))
+                    HistoryView()
+                        .modelContainer(app.history.container)
                 }
                 Divider()
                 StatusBar()
@@ -103,6 +102,8 @@ struct StatusBar: View {
                 Button("Unload") { Task { await app.unload() } }
                     .buttonStyle(.link)
                     .disabled(app.workerState != .idle)
+            } else if let note = app.statusNote {
+                Text(note).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer()
             if let stats = app.workerStats, let active = stats.mlxActiveGb {

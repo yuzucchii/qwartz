@@ -92,7 +92,7 @@ final class JobQueue {
 
     private(set) var pending: [Job] = []
     private(set) var running: Running?
-    /// This session's images, newest first. History (Milestone 5) will cover earlier sessions.
+    /// This session's images, newest first. History keeps every session's.
     private(set) var results: [Result] = []
     var selectedResultID: Result.ID?
     /// Called for every finished image (History records it).
@@ -159,9 +159,11 @@ final class JobQueue {
         var previews: Set<URL> = []
         defer {
             running = nil
+            app?.noteActivity()
             for url in previews { try? FileManager.default.removeItem(at: url) }
         }
         guard let app else { return false }
+        app.noteActivity()
         do {
             let client = try await app.ensureWorker()
             try checkCancelled()

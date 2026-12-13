@@ -37,6 +37,7 @@ final class AppModel {
 
     let settings: AppSettings
     let queue: JobQueue
+    let history: HistoryStore
     let generate = GenerateModel()
     let edit = EditModel()
 
@@ -47,6 +48,10 @@ final class AppModel {
     private(set) var unusableModels: [UnusableModel] = []
     var section: AppSection = .generate
     private(set) var loaded: LoadedModel?
+    /// When the last job finished (or the app started). Idle unload counts from here.
+    private(set) var lastActivity = Date.now
+    /// A short note for the status bar, such as why the model was unloaded. Cleared by the next job.
+    private(set) var statusNote: String?
     private(set) var workerStats: WorkerStats?
     private(set) var system: SystemSnapshot?
     private(set) var logTail: [String] = []
@@ -59,10 +64,17 @@ final class AppModel {
     @ObservationIgnored private var sampler = SystemSampler()
     @ObservationIgnored private var starting = false
 
-    init(settings: AppSettings) {
+    /// `history` defaults to an in-memory store (tests); the app passes `HistoryStore.forApp`.
+    init(settings: AppSettings, history: HistoryStore? = nil) {
         self.settings = settings
+        self.history = history ?? .inMemory()
         queue = JobQueue()
         queue.app = self
+        queue.onFinished = { [weak self] result in self?.history.record(result) }
+        generate.modelKey = settings.defaultGenerateModel
+        generate.showPreviews = settings.previewsByDefault
+        edit.modelKey = settings.defaultEditModel
+        edit.showPreviews = settings.previewsByDefault
     }
 
     /// Tests set QWARTZ_NO_AUTOSTART, because the test host is the app itself.
@@ -137,6 +149,38 @@ final class AppModel {
     func useAsReference(_ url: URL) {
         edit.useAsFirst(url)
         section = .edit
+    }
+
+    /// "Reuse Settings": fills Generate or Edit from a History row and opens that screen. Rows this app
+    /// recorded carry their exact request; imported rows give what their sidecar had, and their model and
+    /// steps only when the model is one Qwartz knows.
+    func reuse(_ item: HistoryItem) {
+        if let params = item.editParams {
+            edit.apply(params, modelKey: item.modelKey)
+            section = .edit
+            return
+        }
+        if let params = item.generateParams {
+            generate.apply(params, modelKey: item.modelKey)
+            section = .generate
+            return
+        }
+        let known = model(item.modelKey) != nil
+        if item.isEdit {
+            let params = EditParams(
+                prompt: item.prompt, negativePrompt: item.negativePrompt, seed: item.seed ?? edit.fixedSeed,
+                steps: known ? item.steps : nil, guidance: item.guidance, references: item.references, outputPath: "")
+            edit.apply(params, modelKey: known ? item.modelKey : edit.modelKey)
+            section = .edit
+        } else {
+            let size = model(generate.modelKey).map { generate.size(for: $0) } ?? (1024, 1024)
+            let params = GenerateParams(
+                prompt: item.prompt, negativePrompt: item.negativePrompt, seed: item.seed ?? generate.fixedSeed,
+                steps: known ? item.steps : nil, guidance: item.guidance, width: item.width ?? size.0,
+                height: item.height ?? size.1, initImage: nil, imageStrength: nil, outputPath: "")
+            generate.apply(params, modelKey: known ? item.modelKey : generate.modelKey)
+            section = .generate
+        }
     }
 
     /// "Use as Init Image": Generate starts from this image.
@@ -241,6 +285,27 @@ final class AppModel {
         }
     }
 
+    /// Called when a job starts or finishes: idle unload counts from the last call.
+    func noteActivity(_ date: Date = .now) {
+        lastActivity = date
+        statusNote = nil
+    }
+
+    /// Unloads the model if nothing has run for `settings.idleUnloadMinutes` (this is a laptop: a loaded
+    /// Qwen model holds about 10 GB). Never while a job is queued or running, and never when set to 0.
+    @discardableResult
+    func unloadIfIdle(now: Date = .now) async -> Bool {
+        let minutes = settings.idleUnloadMinutes
+        guard minutes > 0, let current = loaded, !queue.isWorking, workerState == .idle,
+            now.timeIntervalSince(lastActivity) >= Double(minutes) * 60
+        else { return false }
+        await unload()
+        guard loaded == nil else { return false }
+        let name = model(current.key)?.label ?? current.key
+        statusNote = "Unloaded \(name) after \(minutes) minutes idle to free memory."
+        return true
+    }
+
     /// M1-family GPUs need float16 compute (RECON §10); newer chips keep mflux's default.
     private var computePrecision: String? {
         guard let chip = ready?.chip, chip.range(of: #"\bM1\b"#, options: .regularExpression) != nil else { return nil }
@@ -249,14 +314,17 @@ final class AppModel {
 
     // MARK: Resources
 
-    /// Samples system resources every 2 seconds for the status bar.
+    /// Samples system resources every 2 seconds for the status bar, and checks idle unload every 30 s.
     func startSampling() {
         guard samplerTask == nil else { return }
         samplerTask = Task { [weak self] in
+            var ticks = 0
             while !Task.isCancelled {
                 guard let self else { return }
                 let pid = await self.client?.pid
                 self.system = self.sampler.sample(workerPID: pid)
+                ticks += 1
+                if ticks % 15 == 0 { await self.unloadIfIdle() }  // every 30 s
                 try? await Task.sleep(for: .seconds(2))
             }
         }

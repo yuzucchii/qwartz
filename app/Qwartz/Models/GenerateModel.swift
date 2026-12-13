@@ -39,6 +39,23 @@ final class GenerateModel {
 
     func steps(for model: ModelInfo) -> Int { stepsOverride ?? model.defaultSteps }
 
+    /// Fills the form from an earlier image ("Reuse Settings"): same model, prompt, seed, steps and exact size.
+    func apply(_ params: GenerateParams, modelKey: String) {
+        self.modelKey = modelKey
+        prompt = params.prompt
+        negativePrompt = params.negativePrompt ?? ""
+        seedMode = .fixed
+        fixedSeed = params.seed
+        batchCount = 1
+        stepsOverride = params.steps
+        guidance = params.guidance
+        useCustomSize = true
+        customWidth = params.width
+        customHeight = params.height
+        initImage = params.initImage.map { URL(filePath: $0) }.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
+        if let strength = params.imageStrength { imageStrength = strength }
+    }
+
     /// Every model starts at 1024 px, Qwen-2.1 on 16 GB included: going into swap is accepted (RECON §8).
     static let defaultResolution = 1024
 

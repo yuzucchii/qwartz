@@ -30,7 +30,10 @@ struct QwartzApp: App {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let app = AppModel(settings: AppSettings())
+    let app: AppModel = {
+        let settings = AppSettings()
+        return AppModel(settings: settings, history: .forApp(environment: settings.environment))
+    }()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         app.startSampling()

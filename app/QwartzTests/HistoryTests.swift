@@ -1,0 +1,203 @@
+import Foundation
+import SwiftData
+import Testing
+
+@testable import Qwartz
+
+/// The History store: finished jobs, sidecar import, Move to Trash. Every store here is in memory.
+@MainActor
+struct HistoryTests {
+    private final class TrashLog {
+        var urls: [URL] = []
+    }
+
+    private func png(_ folder: URL, _ name: String, _ width: Int = 64, _ height: Int = 48) throws -> URL {
+        let url = folder.appending(path: name)
+        try TestSupport.writePNG(width: width, height: height, to: url)
+        return url
+    }
+
+    private func json(_ object: Any, to url: URL) throws {
+        try JSONSerialization.data(withJSONObject: object).write(to: url)
+    }
+
+    private func generateResult(_ image: URL, seed: Int = 7, at date: Date = .now) -> JobQueue.Result {
+        let params = GenerateParams(
+            prompt: "a lighthouse", negativePrompt: nil, seed: seed, steps: 9, guidance: nil, width: 64, height: 48,
+            initImage: nil, imageStrength: nil, outputPath: image.path)
+        let job = JobQueue.Job(model: TestSupport.model(), lowRam: true, work: .generate(params))
+        return JobQueue.Result(
+            job: job, url: image, metadataURL: nil, width: 64, height: 48, seconds: 2.5, peakMemoryGB: 6.1, image: nil,
+            finishedAt: date)
+    }
+
+    private func editResult(_ image: URL, reference: URL, mask: URL?, at date: Date = .now) -> JobQueue.Result {
+        let params = EditParams(
+            prompt: "make it green", negativePrompt: nil, seed: 9, steps: 8, guidance: nil, references: [reference.path],
+            maskPath: mask?.path, autoMask: nil, width: 64, height: 64, outputPath: image.path)
+        let model = TestSupport.model(key: "custom:Heretic", family: "qwen21", modes: ["edit", "mask", "txt2img"], maxReferences: 10)
+        return JobQueue.Result(
+            job: JobQueue.Job(model: model, lowRam: false, work: .edit(params)), url: image,
+            metadataURL: image.deletingPathExtension().appendingPathExtension("metadata.json"), width: 64, height: 64,
+            seconds: 60, peakMemoryGB: 15, image: nil, finishedAt: date)
+    }
+
+    @Test func recordStoresTheJob() throws {
+        let store = HistoryStore.inMemory()
+        let folder = try TestSupport.temporaryDirectory()
+        let generated = try png(folder, "gen.png")
+        store.record(generateResult(generated, at: Date(timeIntervalSinceNow: -60)))
+        let reference = try png(folder, "ref.png")
+        let edited = try png(folder, "edit.png", 64, 64)
+        let mask = try png(folder, "edit.mask.png", 64, 64)
+        store.record(editResult(edited, reference: reference, mask: mask))
+
+        let items = store.items()
+        #expect(items.count == 2)
+        let edit = try #require(items.first)
+        #expect(edit.kind == "edit" && edit.modelKey == "custom:Heretic" && edit.modelLabel == "custom:Heretic")
+        #expect(edit.references == [reference.path] && edit.maskPath == mask.path && edit.seed == 9 && edit.steps == 8)
+        #expect(edit.seconds == 60 && edit.peakMemoryGB == 15 && edit.imageURL == edited)
+        #expect(edit.editParams?.references == [reference.path] && edit.generateParams == nil)
+        let generate = items[1]
+        #expect(generate.kind == "generate" && generate.prompt == "a lighthouse" && generate.seed == 7 && generate.width == 64)
+        #expect(generate.generateParams?.seed == 7 && generate.editParams == nil)
+
+        store.record(generateResult(generated, seed: 8))
+        #expect(store.items().count == 2, "recording the same image again replaces its row")
+        #expect(store.items().first { $0.imagePath == generated.path }?.seed == 8)
+    }
+
+    @Test func importReadsSidecarsOnce() throws {
+        let store = HistoryStore.inMemory()
+        let folder = try TestSupport.temporaryDirectory()
+        let day = folder.appending(path: "2026-12-13")
+        try FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
+        // As mflux writes it (the real engine).
+        _ = try png(day, "053353-1.png", 96, 64)
+        try json(
+            [
+                "mflux_version": "0.24.0", "model": "Tongyi-MAI/Z-Image-Turbo", "seed": 1, "steps": 9, "guidance": NSNull(),
+                "width": 96, "height": 64, "created_at": "2026-12-13T05:34:23.334263", "generation_time_seconds": 29.41,
+                "image_paths": NSNull(), "prompt": "a fox", "negative_prompt": NSNull(),
+            ], to: day.appending(path: "053353-1.metadata.json"))
+        // As the fake engine writes it, for an edit, with the app's mask next to it.
+        _ = try png(folder, "fake.png", 32, 32)
+        _ = try png(folder, "fake.mask.png", 32, 32)
+        try json(
+            [
+                "engine": "fake", "model": "qwen-image-2.1-turbo", "created": "2026-12-13T10:00:00+00:00", "mode": "edit",
+                "prompt": "make it blue", "seed": 5, "steps": 8, "references": ["/x/ref.png"], "width": NSNull(),
+            ], to: folder.appending(path: "fake.metadata.json"))
+        // Not importable: bad JSON, no image, not a generation sidecar.
+        _ = try png(folder, "bad.png")
+        try Data("{nope".utf8).write(to: folder.appending(path: "bad.metadata.json"))
+        try json(["prompt": "orphan", "seed": 3], to: folder.appending(path: "orphan.metadata.json"))
+        _ = try png(folder, "other.png")
+        try json(["foo": 1], to: folder.appending(path: "other.metadata.json"))
+        // Already recorded by this app: not imported twice.
+        let recorded = try png(folder, "recorded.png")
+        try json(["prompt": "a lighthouse", "seed": 7], to: folder.appending(path: "recorded.metadata.json"))
+        store.record(generateResult(recorded))
+
+        #expect(store.importFolder(folder) == 2)
+        #expect(store.importFolder(folder) == 0)
+        #expect(store.importFolder(folder.appending(path: "missing")) == 0)
+        #expect(store.items().count == 3)
+
+        let fox = try #require(store.items().first { $0.prompt == "a fox" })
+        #expect(fox.kind == "generate" && fox.seed == 1 && fox.steps == 9 && fox.width == 96 && fox.height == 64)
+        #expect(fox.seconds == 29.41 && fox.modelKey == "Tongyi-MAI/Z-Image-Turbo" && fox.paramsJSON == nil)
+        let parts = Calendar.current.dateComponents([.year, .hour, .minute], from: fox.created)
+        #expect(parts.year == 2026 && parts.hour == 5 && parts.minute == 34)
+        let blue = try #require(store.items().first { $0.prompt == "make it blue" })
+        #expect(blue.kind == "edit" && blue.references == ["/x/ref.png"] && blue.modelKey == "qwen-image-2.1-turbo")
+        #expect(blue.width == 32 && blue.height == 32, "a missing size is read from the image")
+        #expect(blue.maskPath == folder.appending(path: "fake.mask.png").path)
+        #expect(blue.created == ISO8601DateFormatter().date(from: "2026-12-13T10:00:00Z"))
+    }
+
+    @Test func moveToTrashTrashesFilesAndRow() throws {
+        let log = TrashLog()
+        let store = HistoryStore(container: try HistoryStore.makeContainer(inMemory: true)) { url in
+            log.urls.append(url)
+            try FileManager.default.removeItem(at: url)
+        }
+        let folder = try TestSupport.temporaryDirectory()
+        let image = try png(folder, "edit.png")
+        let sidecar = folder.appending(path: "edit.metadata.json")
+        try json(["prompt": "x"], to: sidecar)
+        let mask = try png(folder, "edit.mask.png")
+        store.record(editResult(image, reference: image, mask: mask))
+        let item = try #require(store.items().first)
+        try store.moveToTrash(item)
+        #expect(Set(log.urls) == [image, sidecar, mask])
+        #expect(store.items().isEmpty)
+    }
+
+    @Test func aFailedTrashKeepsTheRow() throws {
+        struct Refused: Error {}
+        let store = HistoryStore(container: try HistoryStore.makeContainer(inMemory: true)) { _ in throw Refused() }
+        let image = try png(try TestSupport.temporaryDirectory(), "gen.png")
+        store.record(generateResult(image))
+        #expect(throws: Refused.self) { try store.moveToTrash(store.items()[0]) }
+        #expect(store.items().count == 1)
+    }
+
+    @Test func removeMissingDropsRows() throws {
+        let store = HistoryStore.inMemory()
+        let folder = try TestSupport.temporaryDirectory()
+        let kept = try png(folder, "a.png")
+        let gone = try png(folder, "b.png")
+        store.record(generateResult(kept))
+        store.record(generateResult(gone))
+        try FileManager.default.removeItem(at: gone)
+        store.removeMissing()
+        #expect(store.items().map(\.imageURL) == [kept])
+    }
+
+    @Test func reuseFillsTheRightForm() throws {
+        let app = AppModel(settings: AppSettings(defaults: UserDefaults(suiteName: "QwartzTests-\(UUID())")!, environment: [:]))
+        let folder = try TestSupport.temporaryDirectory()
+
+        let reference = try png(folder, "ref.png")
+        app.history.record(editResult(try png(folder, "edit.png"), reference: reference, mask: nil))
+        let edit = try #require(app.history.items().first)
+        app.reuse(edit)
+        #expect(app.section == .edit && app.edit.modelKey == "custom:Heretic" && app.edit.references == [reference])
+        #expect(app.edit.prompt == "make it green" && app.edit.seedMode == .fixed && app.edit.fixedSeed == 9)
+
+        let image = try png(folder, "gen.png", 640, 384)
+        let params = GenerateParams(
+            prompt: "a harbour", negativePrompt: nil, seed: 11, steps: 12, guidance: nil, width: 640, height: 384,
+            initImage: nil, imageStrength: nil, outputPath: image.path)
+        let job = JobQueue.Job(model: TestSupport.model(), lowRam: true, work: .generate(params))
+        app.history.record(
+            JobQueue.Result(job: job, url: image, metadataURL: nil, width: 640, height: 384, seconds: 3, peakMemoryGB: nil, image: nil))
+        app.generate.modelKey = "qwen-image-2.1-turbo"
+        app.reuse(try #require(app.history.items().first { $0.imagePath == image.path }))
+        #expect(app.section == .generate && app.generate.modelKey == "z-image-turbo" && app.generate.prompt == "a harbour")
+        #expect(app.generate.seedMode == .fixed && app.generate.fixedSeed == 11 && app.generate.stepsOverride == 12)
+        #expect(app.generate.useCustomSize && app.generate.customWidth == 640 && app.generate.customHeight == 384)
+        #expect(app.generate.size(for: TestSupport.model()) == (640, 384))
+
+        // An imported sidecar: no request saved, and a model name Qwartz doesn't know.
+        let imported = try TestSupport.temporaryDirectory()
+        _ = try png(imported, "fox.png", 96, 64)
+        try json(["prompt": "a fox", "seed": 1, "steps": 30, "model": "Tongyi-MAI/Z-Image-Turbo"], to: imported.appending(path: "fox.metadata.json"))
+        app.history.importFolder(imported)
+        app.section = .edit
+        app.generate.stepsOverride = nil
+        app.reuse(try #require(app.history.items().first { $0.prompt == "a fox" }))
+        #expect(app.section == .generate && app.generate.prompt == "a fox" && app.generate.fixedSeed == 1)
+        #expect(app.generate.modelKey == "z-image-turbo", "an unknown model name leaves the model as it was")
+        #expect(app.generate.stepsOverride == nil, "steps belong to the unknown model")
+    }
+
+    @Test func finishedJobsReachHistory() async throws {
+        let app = AppModel(settings: AppSettings(defaults: UserDefaults(suiteName: "QwartzTests-\(UUID())")!, environment: [:]))
+        let image = try png(try TestSupport.temporaryDirectory(), "gen.png")
+        app.queue.onFinished?(generateResult(image))
+        #expect(app.history.items().map(\.imageURL) == [image])
+    }
+}
