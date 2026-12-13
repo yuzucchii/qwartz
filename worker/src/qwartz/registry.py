@@ -622,15 +622,19 @@ def get_chat_model(key: str, request_id: str | None = None, models_dir: Path | N
 def check_chat_load(spec: ChatModelSpec, working_set_gb: float | None, request_id: str | None = None) -> None:
     """What a chat `load` checks before any weights are read, beyond the completeness `get_chat_model` already
     required (PROTOCOL, Chat worker, load). Both chat engines go through it, so the fake engine refuses what the real
-    one would: a `model_type` mlx-lm doesn't run (`bad_request`; a folder with a complete install record counts as
-    a chat folder whatever its type), a `model_file` key, which needs the folder's own Python code and so
-    `trust_remote_code` (`unsupported`; mlx_lm/utils.py:458-470), and a model larger than this Mac's GPU working set
-    (`too_big`). `working_set_gb` None skips the last."""
+    one would, in this order: a `model_file` key, which needs the folder's own Python code and so
+    `trust_remote_code` (`unsupported`; mlx-lm checks it before resolving `model_type`, mlx_lm/utils.py:458-472), a
+    `model_type` mlx-lm doesn't run (`bad_request`; a folder with a complete install record counts as a chat folder
+    whatever its type), and a model larger than this Mac's GPU working set (`too_big`). `working_set_gb` None skips
+    the last."""
     if spec.path is None:  # get_chat_model sets it; a spec straight from CHAT_MODELS has none
         raise ProtocolError(ErrorCode.MODEL_MISSING, f"{spec.label} isn't installed.", request_id)
     config = _json_file(Path(spec.path) / "config.json")
     if not isinstance(config, dict):
         raise ProtocolError(ErrorCode.BAD_REQUEST, f"{spec.label}: config.json can't be read.", request_id)
+    if config.get("model_file") is not None:  # first, as in mlx-lm, which then never looks up model_type
+        message = f"{spec.label} needs its own Python code to run (model_file in config.json), which Qwartz never runs."
+        raise ProtocolError(ErrorCode.UNSUPPORTED, message, request_id)
     model_type = config.get("model_type")
     if not isinstance(model_type, str) or model_type not in mlx_lm_model_types():
         if isinstance(model_type, str):
@@ -638,9 +642,6 @@ def check_chat_load(spec: ChatModelSpec, working_set_gb: float | None, request_i
         else:
             reason = "config.json has no model_type."
         raise ProtocolError(ErrorCode.BAD_REQUEST, f"{spec.label} can't be used: {reason}", request_id)
-    if config.get("model_file") is not None:
-        message = f"{spec.label} needs its own Python code to run (model_file in config.json), which Qwartz never runs."
-        raise ProtocolError(ErrorCode.UNSUPPORTED, message, request_id)
     if working_set_gb is not None and spec.resident_gb > working_set_gb:
         message = (
             f"{spec.label} needs about {spec.resident_gb:.1f} GB; "

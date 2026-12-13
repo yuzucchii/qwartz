@@ -119,6 +119,8 @@ def decode_request(line: str | bytes, role: str = "image") -> Request:
         obj = json.loads(line)
     except json.JSONDecodeError as e:
         raise ProtocolError(ErrorCode.BAD_REQUEST, f"Request is not valid JSON: {e.msg}.") from None
+    except (ValueError, RecursionError) as e:  # JSON Python can't hold: too many integer digits, deep nesting
+        raise ProtocolError(ErrorCode.BAD_REQUEST, f"Request can't be read: {e}.") from None
     if not isinstance(obj, dict):
         raise ProtocolError(ErrorCode.BAD_REQUEST, "Request must be a JSON object.")
     raw_id = obj.get("id")
@@ -365,6 +367,17 @@ def _parse_chat_params(f: _Fields, cmd: str) -> object | None:
     return None  # hello, stats, unload, shutdown take no parameters
 
 
+def _finite_number(value: Any) -> bool:
+    """A JSON number that is a finite float. An integer too large for a float (a 400-digit literal) is not one:
+    math.isfinite raises OverflowError on it."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 class _Fields:
     """Typed access to a request's arguments, or (with `args` and `prefix`) to an object inside them, such as
     `sampling`. JSON null counts as absent."""
@@ -423,7 +436,7 @@ class _Fields:
         value = self._get(name, False)
         if value is None:
             return default
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        if not _finite_number(value):
             self.fail(name, "must be a finite number")
         self._range(name, value, minimum, maximum)
         return float(value)
@@ -485,7 +498,7 @@ class _Fields:
             if not isinstance(item, dict) or not isinstance(item.get("path"), str):
                 self.fail(name, 'must be a list of {"path", "scale"} objects')
             scale = item.get("scale", 1.0)
-            if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(scale):
+            if not _finite_number(scale):
                 self.fail(name, "has a scale that is not a finite number")
             loras.append(LoraSpec(path=item["path"], scale=float(scale)))
         return tuple(loras)
@@ -498,7 +511,9 @@ class _Fields:
 
     def _message(self, where: str, item: Any) -> ChatMessage:
         """One message. A field of another role (`reasoning_content` or `tool_calls` outside an assistant message,
-        `tool_call_id` outside a tool message) is refused when it holds something; null or empty is not given."""
+        `tool_call_id` outside a tool message) is refused when it holds something; null, or an empty value of the
+        field's own type (`""` for the strings, `[]` for `tool_calls`), is not given. A value of another type is
+        refused whatever the role."""
         if not isinstance(item, dict):
             self.fail(where, 'must be an object with "role" and "content"')
         role = item.get("role")
@@ -518,10 +533,11 @@ class _Fields:
         if calls and role != "assistant":
             self.fail(f"{where}.tool_calls", "is only for assistant messages")
         call_id = item.get("tool_call_id")
-        if role == "tool":
-            if not isinstance(call_id, str) or not call_id:
-                self.fail(f"{where}.tool_call_id", "is required for tool messages: the id of the call it answers")
-        elif call_id is not None and call_id != "":
+        if call_id is not None and not isinstance(call_id, str):
+            self.fail(f"{where}.tool_call_id", "must be a string")
+        if role == "tool" and not call_id:
+            self.fail(f"{where}.tool_call_id", "is required for tool messages: the id of the call it answers")
+        if call_id and role != "tool":
             self.fail(f"{where}.tool_call_id", "is only for tool messages")
         return ChatMessage(
             role=role,

@@ -245,8 +245,8 @@ There is no `families` and no `mflux`. With the fake engine, `mlx` and `mlx_lm` 
 - The worker calls `mlx_lm.load` with that **folder only**, never a repo id, so a load can't start a download. `trust_remote_code` is always off.
 - Before any weights are read, the folder is checked:
   - it is complete ([models](#models), Completeness);
+  - its `config.json` has no `model_file` key, since that needs custom Python code, which Qwartz never runs (`unsupported`). This comes first, as in mlx-lm, which never looks up such a folder's `model_type`;
   - its `model_type` is one mlx-lm 0.32.2 runs;
-  - its `config.json` has no `model_file` key, since that needs custom Python code, which Qwartz never runs (`unsupported`);
   - the model's `resident_gb` is not larger than `gpu_working_set_gb` (`too_big`: "DeepSeek-V4 Qwen3.5 9B needs about 6.1 GB; this Mac's GPU working set is 5.4 GB.").
 - A built-in model that isn't installed gets `model_missing`. An unknown key, or a custom folder that can't be used, gets `bad_request` with the problem.
 - `lazy: false` means the weights are read during `load` (seconds for a 5 GB model), so the `stats` after `loaded` shows the real memory.
@@ -304,7 +304,7 @@ Each message:
 | `tool_calls` | list of `{"id","name","arguments"}`, optional | assistant only. `arguments` is always a JSON object, because the template renders past calls in the trained form only then |
 | `tool_call_id` | string | required for `tool` messages: the `id` of the call it answers |
 
-- A bad `role`, a `tool` message without `tool_call_id`, or `arguments` that isn't an object gets `bad_request`. So does a field on a message of a role it isn't for (`reasoning_content` or `tool_calls` outside an `assistant` message, `tool_call_id` outside a `tool` message) when it holds something; null, `""` and `[]` count as not given.
+- A bad `role`, a `tool` message without `tool_call_id`, or `arguments` that isn't an object gets `bad_request`. So does a field on a message of a role it isn't for (`reasoning_content` or `tool_calls` outside an `assistant` message, `tool_call_id` outside a `tool` message) when it holds something; null, or an empty value of the field's own type (`""` for `reasoning_content` and `tool_call_id`, `[]` for `tool_calls`), counts as not given. A value of another type gets `bad_request` whatever the role.
 - The worker hands the messages to the chat template as they are, only reshaped into the template's `tool_calls` form; it never drops or folds a message. The app converts the transcript before sending it to a model that can't take part of it. Qwen's template uses only the first two system messages; Phi's has no `tool` role, drops empty system messages and has nowhere for reasoning.
 
 Events, in order:

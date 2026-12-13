@@ -136,6 +136,15 @@ class TestLoad:
         error = chat_worker.wait_for("error", chat_worker.send("load", model="custom:remote"))
         assert error["code"] == "unsupported" and "model_file" in error["message"]
 
+    def test_model_file_is_checked_before_model_type(self, chat_worker, models_dir):
+        # mlx-lm reads model_file first and never looks up such a folder's model_type (mlx_lm/utils.py:458-472).
+        record = {"status": "complete", "repo": "someone/mine", "sha": "0" * 40, "kind": "chat", "base": "my_arch"}
+        config = {"model_type": "my_arch", "model_file": "modeling_mine.py", "quantization": {"bits": 4}}
+        files = {"config.json": json.dumps(config), INSTALL_RECORD: json.dumps(record)}
+        make_chat_folder(models_dir, "mine", files=files)
+        error = chat_worker.wait_for("error", chat_worker.send("load", model="custom:mine"))
+        assert error["code"] == "unsupported" and "needs its own Python code" in error["message"]
+
     def test_unsupported_model_type_in_a_recorded_folder(self, chat_worker, models_dir):
         # A complete install record makes it a chat folder whatever its model_type says.
         record = {"status": "complete", "repo": "someone/odd", "sha": "0" * 40, "kind": "chat", "base": "nonesuch"}
@@ -460,6 +469,8 @@ class TestErrors:
                 "messages[0].tool_calls",
             ),
             ([{"role": "user", "content": "x", "tool_call_id": "c1"}], "messages[0].tool_call_id"),
+            ([{"role": "user", "content": "x", "tool_call_id": []}], "messages[0].tool_call_id"),
+            ([{"role": "tool", "content": "x", "tool_call_id": 5}], "messages[0].tool_call_id"),
             (["hello"], "messages[0]"),
             ([], "messages"),
             ("hello", "messages"),
@@ -493,6 +504,7 @@ class TestErrors:
             ({"sampling": {"min_p": 2}}, "sampling.min_p"),
             ({"sampling": {"presence_penalty": "high"}}, "sampling.presence_penalty"),
             ({"sampling": {"repetition_penalty": 0}}, "sampling.repetition_penalty"),
+            ({"sampling": {"temperature": 10**400}}, "sampling.temperature"),  # too large for a float
             ({"cache_key": 5}, "cache_key"),
             ({"cache_key": ""}, "cache_key"),
             ({"model": None}, "model"),
@@ -556,6 +568,8 @@ class TestParams:
         assert self.parse("chat", **args, tools=[]).tools is None
         # Fields of another role count as not given when they are null or empty.
         message = {"role": "user", "content": "hi", "reasoning_content": None, "tool_calls": [], "tool_call_id": None}
+        assert self.parse("chat", **{**args, "messages": [message]}).messages[0] == protocol.ChatMessage("user", "hi")
+        message = {"role": "user", "content": "hi", "reasoning_content": "", "tool_calls": None, "tool_call_id": ""}
         assert self.parse("chat", **{**args, "messages": [message]}).messages[0] == protocol.ChatMessage("user", "hi")
 
     def test_load_params(self):

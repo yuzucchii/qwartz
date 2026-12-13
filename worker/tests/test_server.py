@@ -7,6 +7,7 @@ import threading
 from pathlib import Path
 
 import numpy as np
+import pytest
 from PIL import Image
 
 from conftest import make_model_folder
@@ -78,6 +79,40 @@ class TestBadInput:
         worker.send_raw(b"{this is not json")
         error = worker.next_event()
         assert (error["event"], error["id"], error["code"]) == ("error", None, "bad_request")
+        assert worker.wait_for("ready", worker.send("hello"))
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            b'{"v":1,"id":"n","cmd":"hello","n":' + b"9" * 5000 + b"}",  # past Python's limit on integer digits
+            b"[" * 100_000 + b"]" * 100_000,  # deeper than the json module can nest
+        ],
+    )
+    def test_json_python_cannot_hold_is_a_bad_request_and_the_worker_keeps_going(self, worker, line):
+        worker.send_raw(line)
+        error = worker.next_event()
+        assert (error["event"], error["id"], error["code"]) == ("error", None, "bad_request")
+        assert worker.wait_for("ready", worker.send("hello"))
+
+    def test_an_integer_too_large_for_a_float_is_a_bad_request(self, worker, out):
+        worker.load("z-image-turbo")
+        request_id = worker.send("generate", **gen_args(out, guidance=10**400))
+        error = worker.wait_for("error", request_id)
+        assert error["code"] == "bad_request" and "'guidance' must be a finite number" in error["message"]
+        request_id = worker.send("load", model="z-image-turbo", loras=[{"path": "/x.safetensors", "scale": -(10**400)}])
+        error = worker.wait_for("error", request_id)
+        assert error["code"] == "bad_request" and "not a finite number" in error["message"]
+        assert worker.wait_for("ready", worker.send("hello"))
+
+    def test_a_parser_bug_is_internal_and_never_ends_the_reader(self, worker, monkeypatch):
+        def broken(*_args):
+            raise KeyError("oops")
+
+        monkeypatch.setattr("qwartz.server.parse_params", broken)
+        request_id = worker.send("stats")
+        error = worker.wait_for("error", request_id)
+        assert error["code"] == "internal" and "KeyError" in error["message"]
+        monkeypatch.undo()
         assert worker.wait_for("ready", worker.send("hello"))
 
     def test_unknown_command(self, worker):

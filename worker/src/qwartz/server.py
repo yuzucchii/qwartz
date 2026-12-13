@@ -139,11 +139,16 @@ class Server:
             self._work.put(_EOF)
 
     def _handle_line(self, raw: bytes) -> None:
+        request: Request | None = None
         try:
             request = decode_request(raw, self.role)
             params = parse_params(request, self.role)
         except ProtocolError as e:
             self._emit(_error(e, e.request_id))
+            return
+        except Exception as e:  # a parser bug: answer it, never end the reader thread
+            log.exception("failed to parse a request")
+            self._emit(error_event(ErrorCode.INTERNAL, f"{type(e).__name__}: {e}", request and request.id))
             return
         try:
             if request.cmd == SHUTDOWN:
