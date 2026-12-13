@@ -264,6 +264,32 @@ struct HistoryTests {
         #expect(store.items().map(\.imagePath) == [behindLink.path])
     }
 
+    @Test func rowsInAnUnreadableFolderAreKept() async throws {
+        let store = HistoryStore.inMemory()
+        let day = try TestSupport.temporaryDirectory().appending(path: "2026-12-13")
+        try FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
+        let image = try png(day, "a.png")
+        store.record(generateResult(image))
+        // A folder Qwartz may not read (permissions, privacy, a dead network share): the image may well be there.
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: day.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: day.path) }
+        await store.removeMissing()
+        #expect(store.items().map(\.imagePath) == [image.path])
+    }
+
+    @Test func rowsOnADriveThatIsntMountedAreKept() throws {
+        let volumes = try TestSupport.temporaryDirectory()  // stands in for /Volumes
+        // The drive isn't there at all.
+        #expect(!HistoryStore.isGone(volumes.appending(path: "Drive/Qwartz/2026-12-13/a.png").path, volumes: volumes.path))
+        // A stale mount point: an empty folder left behind after the drive went away.
+        let stale = volumes.appending(path: "Stale")
+        try FileManager.default.createDirectory(at: stale, withIntermediateDirectories: true)
+        #expect(!HistoryStore.isGone(stale.appending(path: "Qwartz/2026-12-13/a.png").path, volumes: volumes.path))
+        // An ordinary folder whose day folder was deleted is gone.
+        let ordinary = try TestSupport.temporaryDirectory()
+        #expect(HistoryStore.isGone(ordinary.appending(path: "2026-12-13/a.png").path, volumes: volumes.path))
+    }
+
     @Test func trashingARowRemovedMeanwhileDoesNothing() async throws {
         let store = HistoryStore(container: try HistoryStore.makeContainer(inMemory: true)) { _ in }
         let app = AppModel(

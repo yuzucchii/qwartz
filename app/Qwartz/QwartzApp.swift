@@ -11,6 +11,8 @@ struct QwartzApp: App {
                 .environment(delegate.app)
         }
         .defaultSize(width: 1200, height: 800)
+        // Tests run hosted in the app (QWARTZ_NO_AUTOSTART=1); its window would sit over the user's work.
+        .defaultLaunchBehavior(ProcessInfo.processInfo.environment["QWARTZ_NO_AUTOSTART"] == "1" ? .suppressed : .automatic)
         .commands {
             WorkerCommands(app: delegate.app)
         }
@@ -42,7 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        app.autostartAllowed  // hosting tests, there's no main window and test windows come and go
     }
 
     /// Give the worker a chance to finish cleanly (it cancels running work and frees the model).

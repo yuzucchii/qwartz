@@ -34,7 +34,8 @@ enum WorkerImage {
     static func readable(_ path: String, folder: URL = defaultFolder) throws -> String {
         guard needsConversion(path) else { return path }
         let url = URL(filePath: path)
-        let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+        // The target's date: a link's own date doesn't change when its image does.
+        let modified = (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
         let key = SHA256.hash(data: Data("\(url.path)|\(modified.timeIntervalSince1970)".utf8))
             .prefix(6).map { String(format: "%02x", $0) }.joined()
         let target = folder.appending(path: "\(url.deletingPathExtension().lastPathComponent)-\(key).png")

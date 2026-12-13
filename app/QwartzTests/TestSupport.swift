@@ -23,16 +23,33 @@ enum TestSupport {
         return url
     }
 
-    /// A window that stays where it's put, off every screen (AppKit moves a titled window onto a screen when it
-    /// is created and again when it's ordered front, unless the frame isn't constrained).
+    /// A window that stays off every screen. AppKit moves a titled window onto a screen when it is created,
+    /// when it's ordered front and while a sheet is up; this one keeps its origin through all of them.
     final class OffscreenWindow: NSWindow {
+        static let origin = NSPoint(x: -20000, y: -20000)
+
         convenience init(size: NSSize) {
             self.init(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
             isReleasedWhenClosed = false
-            setFrameOrigin(NSPoint(x: -20000, y: -20000))
+            setFrameOrigin(Self.origin)
         }
 
         override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+        override func setFrameOrigin(_ point: NSPoint) { super.setFrameOrigin(Self.origin) }
+        override func setFrame(_ frameRect: NSRect, display flag: Bool) {
+            super.setFrame(NSRect(origin: Self.origin, size: frameRect.size), display: flag)
+        }
+        override func setFrame(_ frameRect: NSRect, display displayFlag: Bool, animate animateFlag: Bool) {
+            super.setFrame(NSRect(origin: Self.origin, size: frameRect.size), display: displayFlag, animate: animateFlag)
+        }
+    }
+
+    /// The window, and its sheet if one is up, lie off every screen.
+    static func expectOffscreen(_ window: NSWindow, sourceLocation: SourceLocation = #_sourceLocation) {
+        for shown in [window, window.attachedSheet].compactMap({ $0 }) {
+            let onScreen = NSScreen.screens.contains { $0.frame.intersects(shown.frame) }
+            #expect(!onScreen, "on a display: \(shown.frame)", sourceLocation: sourceLocation)
+        }
     }
 
     /// A settings suite stored in a temporary folder (a suite named by a path is kept at that path), so tests

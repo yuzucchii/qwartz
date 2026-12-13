@@ -184,7 +184,7 @@ final class HistoryStore {
     /// to one, are kept: they come back when the drive does.
     func removeMissing() async {
         let paths = items().map(\.imagePath)
-        let missing = await Task.detached(priority: .utility) { Set(paths.filter(Self.isGone)) }.value
+        let missing = await Task.detached(priority: .utility) { Set(paths.filter { Self.isGone($0) }) }.value
         guard !missing.isEmpty else { return }
         for row in items() where missing.contains(row.imagePath) {
             context.delete(row)
@@ -192,20 +192,56 @@ final class HistoryStore {
         save()
     }
 
-    /// The image is missing and so is nothing that could come back: walking up from it, every missing
-    /// folder is an ordinary folder (deleted), not a volume under /Volumes or a link pointing nowhere.
-    nonisolated static func isGone(_ path: String) -> Bool {
-        let files = FileManager.default
-        if files.fileExists(atPath: path) { return false }
+    /// The image is gone for good: it's missing, and so is a folder above it that's an ordinary folder. A row is
+    /// kept when Qwartz can't tell, because the image may come back or may only be out of reach:
+    /// - a path it can't read (permissions, a privacy prompt that was denied, a network share that times out);
+    /// - a drive that isn't mounted: missing from `volumes`, or a stale empty mount point left in it;
+    /// - a link pointing nowhere (to such a drive).
+    /// Mount points outside /Volumes (sshfs, rclone, autofs) look like ordinary folders: rows on one that isn't
+    /// mounted are dropped.
+    nonisolated static func isGone(_ path: String, volumes: String = "/Volumes") -> Bool {
         var url = URL(filePath: path)
-        while !files.fileExists(atPath: url.path) {
-            if (try? files.destinationOfSymbolicLink(atPath: url.path)) != nil { return false }  // a link to nowhere
-            let parent = url.deletingLastPathComponent()
-            if parent.path == "/Volumes" { return false }  // a drive that isn't mounted
-            if parent.path == url.path { break }
-            url = parent
+        while true {
+            switch FileState(url.path) {
+            case .unknown, .danglingLink:
+                return false
+            case .present:
+                if url.path == path { return false }
+                // The first folder that's there: a stale mount point if it's an empty folder left in /Volumes.
+                if url.deletingLastPathComponent().path == volumes {
+                    let volume = try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isVolumeKey]).isVolume
+                    if volume != true { return false }
+                }
+                return true
+            case .missing:
+                let parent = url.deletingLastPathComponent()
+                if parent.path == volumes { return false }  // a drive that isn't mounted
+                if parent.path == url.path { return true }
+                url = parent
+            }
         }
-        return true
+    }
+
+    /// What `lstat` says about a path. Only "no such file" counts as missing; any other error is unknown.
+    private enum FileState {
+        case present, missing, danglingLink, unknown
+
+        nonisolated init(_ path: String) {
+            var info = stat()
+            guard lstat(path, &info) == 0 else {
+                self = errno == ENOENT || errno == ENOTDIR ? .missing : .unknown
+                return
+            }
+            guard info.st_mode & S_IFMT == S_IFLNK else {
+                self = .present
+                return
+            }
+            guard stat(path, &info) != 0 else {
+                self = .present
+                return
+            }
+            self = errno == ENOENT || errno == ENOTDIR ? .danglingLink : .unknown
+        }
     }
 
     /// Moves the image, its sidecar and its mask to the Trash, then deletes the row. If the image can't be

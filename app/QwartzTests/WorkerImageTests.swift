@@ -59,4 +59,19 @@ struct WorkerImageTests {
         _ = try WorkerImage.readable(second.path, folder: converted)
         #expect(reused == old && FileManager.default.fileExists(atPath: reused))
     }
+
+    @Test func aSymlinkedPhotoFollowsItsTarget() throws {
+        let folder = try TestSupport.temporaryDirectory()
+        let converted = folder.appending(path: "converted")
+        let target = folder.appending(path: "IMG_0004.HEIC")
+        let link = folder.appending(path: "link.HEIC")
+        try TestSupport.writeImage(width: 64, height: 48, to: target, type: .heic)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        let first = try WorkerImage.readable(link.path, folder: converted)
+        #expect(WorkerImage.pixelSize(at: URL(filePath: first)) == CGSize(width: 64, height: 48))
+        try TestSupport.writeImage(width: 30, height: 40, to: target, type: .heic)
+        try FileManager.default.setAttributes([.modificationDate: Date.now.addingTimeInterval(5)], ofItemAtPath: target.path)
+        let second = try WorkerImage.readable(link.path, folder: converted)
+        #expect(WorkerImage.pixelSize(at: URL(filePath: second)) == CGSize(width: 30, height: 40))
+    }
 }

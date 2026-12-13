@@ -53,6 +53,14 @@ struct ViewSmokeTests {
         #expect(await TestSupport.eventually { app.history.items().count == 1 })
     }
 
+    /// Tests run inside the app, which must not open its own window over the user's work.
+    @Test func theTestHostShowsNoWindow() {
+        let shown = NSApp.windows.filter { window in
+            window.isVisible && NSScreen.screens.contains { $0.frame.intersects(window.frame) }
+        }
+        #expect(shown.isEmpty, "on a display: \(shown.map { "\($0.title) \($0.frame)" })")
+    }
+
     @Test func moveToTrashAsksFirst() async throws {
         let app = try makeApp()
         let image = try TestSupport.temporaryDirectory().appending(path: "gen.png")
@@ -69,6 +77,7 @@ struct ViewSmokeTests {
         #expect(await TestSupport.eventually { app.history.items().count == 1 })
         app.requestTrash(app.history.items()[0])
         #expect(await TestSupport.eventually(within: .seconds(5)) { window.attachedSheet != nil })
+        TestSupport.expectOffscreen(window)
         app.cancelTrash()
         #expect(await TestSupport.eventually(within: .seconds(5)) { window.attachedSheet == nil })
         #expect(app.history.items().count == 1)

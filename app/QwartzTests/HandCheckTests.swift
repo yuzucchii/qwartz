@@ -157,6 +157,7 @@ struct HandCheckTests {
         #expect(choose("Move to Trash…", in: olderCell.menu))
         #expect(app.pendingTrash?.prompt == "an older lighthouse")
         #expect(await TestSupport.eventually { window.attachedSheet != nil }, "no confirmation dialog")
+        TestSupport.expectOffscreen(window)
         try press("Cancel", inSheetOf: window)
         #expect(await TestSupport.eventually { window.attachedSheet == nil && app.pendingTrash == nil })
         #expect(FileManager.default.fileExists(atPath: older.path) && app.history.items().count == 2)
