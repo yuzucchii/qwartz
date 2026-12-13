@@ -207,9 +207,11 @@ final class HistoryStore {
                 return false
             case .present:
                 if url.path == path { return false }
-                // The first folder that's there: a stale mount point if it's an empty folder left in /Volumes.
-                if url.deletingLastPathComponent().path == volumes {
-                    let volume = try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isVolumeKey]).isVolume
+                // The first folder that's there (through a link, if it is one): a stale mount point if it's an
+                // empty folder left in /Volumes.
+                let real = url.resolvingSymlinksInPath()
+                if real.deletingLastPathComponent().path == volumes {
+                    let volume = try? real.resourceValues(forKeys: [.isVolumeKey]).isVolume
                     if volume != true { return false }
                 }
                 return true

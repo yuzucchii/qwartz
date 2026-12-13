@@ -375,7 +375,10 @@ This used the Debug build, the fake engine and a scratch output folder, driven i
   - the simulated download dialogs;
   - the Live preview switch in Settings.
 - **Relaunch:** after Quit and a new launch, Live preview was still on, and both new History rows were there and reusable.
-- **Not done on screen:** computer use opens pop-up menus only with full-screen control, and that approval timed out. This covers the detail pane's More menu, the grid's right-click menu and the Settings pickers. `HandCheckTests` drives the right-click menu (Reuse Settings and Move to Trash… with its confirmation) in the test process. The pickers and the More menu have no automated check.
+- **Pop-up menus**, checked later with full-screen control:
+  - **Right-click menu** on a History image: it lists Reuse Settings, Use as Reference, Use as Init Image, Copy Image, Reveal in Finder and Move to Trash…. Move to Trash… asks first, and Cancel keeps the image.
+  - **More menu** in the detail pane: it lists the same actions. Move to Trash… then "Move to Trash" sent the test image and its sidecar to the Trash and removed the row.
+  - **Settings pickers:** idle unload (Never to 60 minutes) and Generate model (built-in models plus the user's Heretic folder under Custom) both changed and saved their values (`idleUnloadMinutes`, `defaultGenerateModel`). Afterwards both were set back and the keys removed.
 
 ## Appendix A: reproducing the API facts
 

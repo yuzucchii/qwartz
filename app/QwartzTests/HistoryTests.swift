@@ -285,9 +285,22 @@ struct HistoryTests {
         let stale = volumes.appending(path: "Stale")
         try FileManager.default.createDirectory(at: stale, withIntermediateDirectories: true)
         #expect(!HistoryStore.isGone(stale.appending(path: "Qwartz/2026-12-13/a.png").path, volumes: volumes.path))
+        // An output folder that's a link to such a stale mount point.
+        let linkedStale = volumes.appending(path: "LinkedStale")
+        try FileManager.default.createDirectory(at: linkedStale, withIntermediateDirectories: true)
+        let output = try TestSupport.temporaryDirectory().appending(path: "Qwartz")
+        try FileManager.default.createSymbolicLink(at: output, withDestinationURL: linkedStale)
+        #expect(!HistoryStore.isGone(output.appending(path: "2026-12-13/a.png").path, volumes: volumes.path))
         // An ordinary folder whose day folder was deleted is gone.
         let ordinary = try TestSupport.temporaryDirectory()
         #expect(HistoryStore.isGone(ordinary.appending(path: "2026-12-13/a.png").path, volumes: volumes.path))
+    }
+
+    /// A drive that is mounted but no longer has the folder: the images are gone.
+    @Test func rowsOnAMountedDriveWhoseFolderWasDeletedAreDropped() {
+        // /System/Volumes/Data is a mounted volume on every Mac, standing in for /Volumes/<drive>.
+        let path = "/System/Volumes/Data/QwartzTests-missing-\(UUID().uuidString)/2026-12-13/a.png"
+        #expect(HistoryStore.isGone(path, volumes: "/System/Volumes"))
     }
 
     @Test func trashingARowRemovedMeanwhileDoesNothing() async throws {

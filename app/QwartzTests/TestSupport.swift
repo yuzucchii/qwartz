@@ -45,7 +45,7 @@ enum TestSupport {
     }
 
     /// The window, and its sheet if one is up, lie off every screen.
-    static func expectOffscreen(_ window: NSWindow, sourceLocation: SourceLocation = #_sourceLocation) {
+    @MainActor static func expectOffscreen(_ window: NSWindow, sourceLocation: SourceLocation = #_sourceLocation) {
         for shown in [window, window.attachedSheet].compactMap({ $0 }) {
             let onScreen = NSScreen.screens.contains { $0.frame.intersects(shown.frame) }
             #expect(!onScreen, "on a display: \(shown.frame)", sourceLocation: sourceLocation)
