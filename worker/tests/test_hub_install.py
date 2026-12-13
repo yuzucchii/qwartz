@@ -213,11 +213,13 @@ def alive(pid: int) -> bool:
     return True
 
 
-def record(repo: str = REPO, sha: str = SHA, status: str = "installing", files=None, pid: int = 4321) -> str:
+def record(
+    repo: str = REPO, sha: str = SHA, status: str = "installing", files=None, pid: int = 4321, include=(), exclude=()
+) -> str:
     return json.dumps({
-        "status": status, "repo": repo, "sha": sha, "kind": "chat", "base": "llama", "include": [], "exclude": [],
-        "files": files if files is not None else {}, "pid": pid, "started": "2026-12-13T10:00:00Z",
-        "finished": "2026-12-13T10:05:00Z" if status == "complete" else None,
+        "status": status, "repo": repo, "sha": sha, "kind": "chat", "base": "llama", "include": list(include),
+        "exclude": list(exclude), "files": files if files is not None else {}, "pid": pid,
+        "started": "2026-12-13T10:00:00Z", "finished": "2026-12-13T10:05:00Z" if status == "complete" else None,
     })  # fmt: skip
 
 
@@ -230,6 +232,18 @@ def paused_folder(models_dir: Path, fake: FakeHub, name: str = NAME, **fields) -
 
 def incomplete_files(folder: Path) -> list[Path]:
     return [p for p in folder.rglob("*.incomplete") if p.is_file()]
+
+
+def patterned(fake: FakeHub) -> dict[str, int]:
+    """What `--include '*.json' --include 'model-*' --exclude 'tokenizer*'` fetches."""
+    return {
+        p: s
+        for p, s in fake.planned.items()
+        if (p.endswith(".json") or p.startswith("model-")) and not p.startswith("tokenizer")
+    }
+
+
+INCLUDE, EXCLUDE = ["*.json", "model-*"], ["tokenizer*"]
 
 
 # The record, the plan, progress and the rename ------------------------------------------------------------------
@@ -389,7 +403,8 @@ def test_sigterm_pauses_and_resume_fetches_only_missing(fake, models_dir, helper
     assert {e["event"] for e in events[1:-1]} <= {"progress"}
     assert "terminated" in [e["event"] for e in fake.log()]
     assert incomplete_files(staging) == []
-    assert (staging / hub.INSTALL_LOCK).exists() and not catalog.lock_held(staging / hub.INSTALL_LOCK)
+    assert not catalog.lock_held(staging / hub.INSTALL_LOCK)
+    assert (staging / hub.INSTALL_LOCK).read_text() == ""  # emptied while still held: no stale pid to signal
     assert json.loads((staging / INSTALL_RECORD).read_text())["status"] == "installing"
     assert not (models_dir / NAME).exists()
     # Resume: only what is missing is fetched.
@@ -447,7 +462,70 @@ def test_stdin_eof_in_process_pauses(fake, models_dir):
     assert not alive(fake.runs()[0]["pid"])
 
 
+def test_a_pause_as_hf_exits_0_lets_the_install_complete(fake, models_dir):
+    def on_event(event: dict) -> None:
+        # The first progress comes as hf starts; the pause is asked for once hf has exited 0 but before the
+        # helper has looked at it again.
+        if event["event"] == "progress" and not asked:
+            wait_until(lambda: fake.runs())
+            hf_pid = fake.runs()[0]["pid"]
+            exited = os.waitid(os.P_PID, hf_pid, os.WEXITED | os.WNOWAIT)  # exited, not yet reaped
+            assert (exited.si_code, exited.si_status) == (os.CLD_EXITED, 0)
+            asked.append(hf_pid)
+            os.kill(os.getpid(), signal.SIGTERM)  # the in-process run's handler asks for a pause
+
+    asked: list[int] = []
+    code, events = run_install(fake, models_dir, Events(on_event))
+    assert asked and code == 0, events
+    assert events[-1] == {"event": "installed", "path": str(models_dir / NAME), "name": NAME, "bytes": fake.total}
+    assert not (models_dir / f".installing-{NAME}").exists()
+
+
 # Resume and the install lock ------------------------------------------------------------------------------------
+
+
+def test_resume_keeps_the_paused_installs_patterns(fake, models_dir):
+    expected = patterned(fake)
+
+    def pause_at_plan(event: dict) -> None:
+        if event["event"] == "plan":
+            os.kill(os.getpid(), signal.SIGTERM)  # the in-process run's handler asks for a pause
+
+    code, events = run_install(fake, models_dir, Events(pause_at_plan), include=INCLUDE, exclude=EXCLUDE)
+    assert code == 0 and events[-1] == {"event": "paused", "done": 0, "total": sum(expected.values())}, events
+    assert fake.runs() == []
+    # Resume as the app does: the repo, sha and name from scan's Paused, and no patterns.
+    [paused] = hub.scan(models_dir)["paused"]
+    events = Events()
+    code = hub_install.install(
+        hub.FixtureBackend(fake.root), paused["repo"], paused["sha"], models_dir, name=paused["name"], emit=events,
+        stdin=None,
+    )  # fmt: skip
+    assert code == 0 and events[-1]["event"] == "installed", events
+    plan = events[0]
+    assert [f["path"] for f in plan["files"]] == sorted(expected) and plan["total_bytes"] == sum(expected.values())
+    assert "--include '*.json' --include 'model-*' --exclude 'tokenizer*'" in plan["command"]
+    assert fake.runs()[0]["argv"][4:10] == ["--include", "*.json", "--include", "model-*", "--exclude", "tokenizer*"]
+    final = models_dir / NAME
+    assert sorted(p.name for p in final.iterdir() if not p.name.startswith(".")) == sorted(expected)
+    written = json.loads((final / INSTALL_RECORD).read_text())
+    assert (written["include"], written["exclude"], written["files"]) == (INCLUDE, EXCLUDE, expected)
+
+
+def test_resume_with_other_patterns_is_refused(fake, models_dir):
+    staging = paused_folder(models_dir, fake, include=INCLUDE, exclude=EXCLUDE)
+    message = (
+        f"The install paused in .installing-{NAME} was started with other --include or --exclude patterns; "
+        "resume it without patterns, or discard it first."
+    )
+    for change in ({"include": [*INCLUDE, "*.txt"]}, {"include": INCLUDE}, {"exclude": EXCLUDE}, {"exclude": ["x"]}):
+        code, events = run_install(fake, models_dir, **change)
+        assert (code, events) == (1, [{"event": "error", "code": "bad_request", "message": message}]), change
+    assert fake.runs() == [] and not (staging / hub.INSTALL_LOCK).exists()
+    # The record's patterns, in another order, resume it.
+    code, events = run_install(fake, models_dir, include=INCLUDE[::-1], exclude=EXCLUDE)
+    assert code == 0 and events[-1]["event"] == "installed", events
+    assert [f["path"] for f in events[0]["files"]] == sorted(patterned(fake))
 
 
 def test_resume_stops_a_live_helper_first(fake, models_dir):
@@ -492,6 +570,47 @@ def test_resume_never_signals_an_unrelated_pid(fake, models_dir):
     finally:
         sleeper.kill()
         sleeper.wait()
+
+
+def test_a_brief_shared_lock_never_gets_a_stale_pid_signalled(fake, models_dir, monkeypatch):
+    """A scan's probe (a shared flock for an instant) at the moment Resume looks makes the lock look held; the
+    stale pid in the file must not be signalled for it."""
+    monkeypatch.setattr(hub_install, "LOCK_RETRY_SECONDS", 2.0, raising=False)  # room for a slow machine
+    sleeper = subprocess.Popen(["sleep", "60"], process_group=0)  # an unrelated app, leading its own group
+    staging = paused_folder(models_dir, fake, pid=sleeper.pid)
+    lock = staging / hub.INSTALL_LOCK
+    lock.write_text(f"{sleeper.pid}\n")  # a stale pid, now someone else's
+    probe = subprocess.Popen(
+        [sys.executable, "-c",
+         "import fcntl, os, sys\n"
+         "fd = os.open(sys.argv[1], os.O_RDONLY)\n"
+         "fcntl.flock(fd, fcntl.LOCK_SH)\n"
+         "print('locked', flush=True)\n"
+         "sys.stdin.read()\n",
+         str(lock)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    real_try_lock = hub_install._try_lock
+
+    def try_lock(fd: int) -> bool:
+        taken = real_try_lock(fd)
+        if not taken and not probe.stdin.closed:
+            probe.stdin.close()  # the probe ends an instant after Resume first finds the lock held
+        return taken
+
+    monkeypatch.setattr(hub_install, "_try_lock", try_lock)
+    try:
+        assert probe.stdout.readline().strip() == "locked"
+        code, events = run_install(fake, models_dir)
+        assert code == 0 and events[-1]["event"] == "installed", events
+        assert probe.stdin.closed  # the lock was found held
+        assert sleeper.poll() is None
+    finally:
+        for proc in (sleeper, probe):
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(5)
+        probe.stdout.close()
 
 
 def test_lock_outlives_a_killed_helper(fake, models_dir, helpers):
@@ -621,6 +740,9 @@ def test_a_paused_install_of_another_repo_is_refused(fake, models_dir):
     assert (code, events) == (1, [{"event": "error", "code": "bad_request", "message": message}])
     (staging / INSTALL_RECORD).write_text(record(sha="f" * 40))  # the same repo at another commit
     assert run_install(fake, models_dir)[1] == [{"event": "error", "code": "bad_request", "message": message}]
+    unreadable = {**json.loads(record()), "include": "*.json"}  # patterns Qwartz can't read back
+    (staging / INSTALL_RECORD).write_text(json.dumps(unreadable))
+    assert run_install(fake, models_dir)[1] == [{"event": "error", "code": "bad_request", "message": message}]
     (staging / INSTALL_RECORD).unlink()  # no record: it can only be discarded
     assert run_install(fake, models_dir)[1] == [{"event": "error", "code": "bad_request", "message": message}]
     assert fake.runs() == [] and not (staging / hub.INSTALL_LOCK).exists()
@@ -647,6 +769,7 @@ def test_hf_errors_pass_through_and_keep_staging(fake, models_dir, fail, code, s
     staging = models_dir / f".installing-{NAME}"
     assert json.loads((staging / INSTALL_RECORD).read_text())["status"] == "installing"  # kept for Resume
     assert incomplete_files(staging) == [] and not catalog.lock_held(staging / hub.INSTALL_LOCK)
+    assert (staging / hub.INSTALL_LOCK).read_text() == ""
     assert not (models_dir / NAME).exists()
     fake.set_plan(**FAST)
     status, events = run_install(fake, models_dir)

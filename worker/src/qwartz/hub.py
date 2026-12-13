@@ -637,20 +637,40 @@ class Resolved:
     classification: catalog.Classification
 
 
-def resolve_repo(
-    backend: HubBackend, repo: str, revision: str | None, include: Sequence[str], exclude: Sequence[str]
-) -> Resolved:
-    """The commit a revision is at, the files `hf download` would fetch there (the patterns and `*.py` applied),
-    and the classification of exactly those files (PROTOCOL, inspect; install, Order 1)."""
+@dataclass(frozen=True)
+class Commit:
+    """A repo at the commit a revision is at, before any file is looked at."""
+
+    info: dict  # the model info answer
+    repo: str  # the Hub's spelling of the id
+    sha: str
+
+
+def resolve_commit(backend: HubBackend, repo: str, revision: str | None) -> Commit:
+    """The commit a revision is at, and the Hub's own spelling of the id (ids are matched without case, and a
+    renamed repo redirects)."""
     if not is_repo_id(repo):
         raise HubError(BAD_REQUEST, f"{repo!r} isn't a repo id like org/name.")
     info = backend.model_info(repo, revision)
     sha = info.get("sha")
     if not isinstance(sha, str) or not COMMIT.fullmatch(sha):
         raise HubError(INTERNAL, f"Hugging Face didn't say which commit {repo} is at.")
-    # The Hub's own spelling of the id (ids are matched without case, and a renamed repo redirects).
     named = info.get("id")
-    repo = named if isinstance(named, str) and is_repo_id(named) else repo
+    return Commit(info, named if isinstance(named, str) and is_repo_id(named) else repo, sha)
+
+
+def resolve_repo(
+    backend: HubBackend, repo: str, revision: str | None, include: Sequence[str], exclude: Sequence[str]
+) -> Resolved:
+    """The commit a revision is at, the files `hf download` would fetch there (the patterns and `*.py` applied),
+    and the classification of exactly those files (PROTOCOL, inspect; install, Order 1)."""
+    return resolve_files(backend, resolve_commit(backend, repo, revision), include, exclude)
+
+
+def resolve_files(backend: HubBackend, commit: Commit, include: Sequence[str], exclude: Sequence[str]) -> Resolved:
+    """The files `hf download` would fetch at `commit` (the patterns and `*.py` applied), and the classification of
+    exactly those files."""
+    info, repo, sha = commit.info, commit.repo, commit.sha
     files = planned_files(backend.tree(repo, sha), include, exclude)
     names = {f.path for f in files}
 

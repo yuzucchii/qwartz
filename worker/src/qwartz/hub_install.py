@@ -55,7 +55,8 @@ from qwartz.hub import (
     folder_name_for,
     hf_command_line,
     is_repo_id,
-    resolve_repo,
+    resolve_commit,
+    resolve_files,
     scrub,
 )
 
@@ -74,6 +75,7 @@ HEARTBEAT_SECONDS = 1.0  # a progress event this often even without new bytes, s
 RATE_WINDOW_SECONDS = 5.0  # bytes_per_s is the rate over this window
 POLL_SECONDS = 0.1
 HF_STOP_SECONDS = 3.0  # SIGTERM to hf, then SIGKILL
+LOCK_RETRY_SECONDS = 0.2  # a held lock: try again this long before reading its pid (a scan probe is an instant)
 PID_WAIT_SECONDS = 1.0  # a held lock whose file shows no pid yet: its holder has only just taken it
 STOP_TERM_SECONDS = 3.0  # stopping a live attempt: SIGTERM, then SIGKILL after this
 STOP_KILL_SECONDS = 2.0  # and then wait this long more
@@ -154,6 +156,8 @@ class _Install:
             self._stop_hf()
             self._close_readers()
             if self.lock_fd is not None:
+                if self.hf is None or self.hf.poll() is not None:
+                    _empty_lock(self.lock_fd)  # no stale pid is left behind to be signalled
                 os.close(self.lock_fd)  # releases the install lock
                 self.lock_fd = None
             self._restore_signals()
@@ -164,23 +168,37 @@ class _Install:
 
     def _install(self) -> int:
         _check_arguments(self.repo, self.sha, self.name, self.include, self.exclude)
-        # 1. What it is, from the tree and config.json.
-        resolved = resolve_repo(self.backend, self.repo, self.sha, self.include, self.exclude)
-        if resolved.sha != self.sha:
+        commit = resolve_commit(self.backend, self.repo, self.sha)
+        if commit.sha != self.sha:
             raise HubError(INTERNAL, f"Hugging Face resolved {self.sha} to another commit of {self.repo}.")
-        repo, classification = resolved.meta.repo, resolved.classification
-        _check_installable(repo, classification, resolved.files)
+        repo = commit.repo
         name = folder_name_for(repo, self.models_dir, self.sha, self.name)
         final = self.models_dir / name
         staging = self.models_dir / f"{STAGING_PREFIX}{name}"
+        # A resume fetches what the paused install planned: a call without patterns takes the record's.
+        paused = _paused_patterns(staging, repo, self.sha) if os.path.lexists(staging) else None
+        if paused is not None and not self.include and not self.exclude:
+            self.include, self.exclude = paused
+        # 1. What it is, from the tree and config.json.
+        resolved = resolve_files(self.backend, commit, self.include, self.exclude)
+        classification = resolved.classification
+        _check_installable(repo, classification, resolved.files)
         planned = {f.path: f.size for f in resolved.files}
         total = sum(planned.values())
         # 2. Not over a folder that is already there.
         if os.path.lexists(final):
             raise HubError(ALREADY_INSTALLED, f"{name} is already in the models folder.")
         if os.path.lexists(staging):
-            # 3. A paused install of the same repo and commit: stop any attempt still running, then resume it.
-            _check_paused(staging, name, repo, self.sha)
+            # 3. A paused install of the same repo, commit and patterns: stop any attempt still running, then
+            # resume it.
+            if paused is None:
+                raise HubError(BAD_REQUEST, _paused_elsewhere(staging))
+            if (set(self.include), set(self.exclude)) != (set(paused[0]), set(paused[1])):
+                raise HubError(
+                    BAD_REQUEST,
+                    f"The install paused in {staging.name} was started with other --include or --exclude "
+                    "patterns; resume it without patterns, or discard it first.",
+                )
             self.lock_fd = take_install_lock(staging, name)
             sweep_incomplete(staging)
             # 4. Room for what is still missing.
@@ -230,20 +248,21 @@ class _Install:
         progress = _Progress(self.emit, staging, planned, total, already)
         progress.tick(0, force=True)
         while True:
-            if self.stop_reason is not None:
-                return self._pause(staging, planned, total)
-            code = self.hf.poll()
+            code = self.hf.poll()  # first: a pause that comes once hf has exited 0 lets the install complete
             if code is not None:
                 break
+            if self.stop_reason is not None:
+                return self._pause(staging, planned, total)
             progress.tick(self.hf_output.done)
             time.sleep(POLL_SECONDS)
         self._join_readers()
         log.info("hf exited with status %d", code)
-        if code != 0 and _killed_by_signal(code):
-            # The app's SIGTERM reaches hf and this helper together; hf may have gone first.
-            deadline = time.monotonic() + SIGNAL_EXIT_GRACE_SECONDS
-            while self.stop_reason is None and time.monotonic() < deadline:
-                time.sleep(0.02)
+        if code != 0:
+            if self.stop_reason is None and _killed_by_signal(code):
+                # The app's SIGTERM reaches hf and this helper together; hf may have gone first.
+                deadline = time.monotonic() + SIGNAL_EXIT_GRACE_SECONDS
+                while self.stop_reason is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
             if self.stop_reason is not None:
                 return self._pause(staging, planned, total)
         sweep_incomplete(staging)  # none is live once hf has exited
@@ -454,7 +473,15 @@ def stop_live_attempt(fd: int, name: str) -> None:
     and return once the lock is taken on `fd`. The pid comes from the lock file, which its holder wrote: never this
     process, never this process's own group, never pid 0 or 1. A pid that leads its process group, or that no
     process has any more (its group can live on in an `hf` that outlived it), is signalled as a group; any other
-    pid alone. SIGTERM, then SIGKILL after STOP_TERM_SECONDS."""
+    pid alone. SIGTERM, then SIGKILL after STOP_TERM_SECONDS.
+
+    The lock is tried again for LOCK_RETRY_SECONDS before the pid is read: a scan's probe holds a shared lock only
+    for an instant, and a new holder takes the lock an instant before it writes its pid over a stale one."""
+    deadline = time.monotonic() + LOCK_RETRY_SECONDS
+    while time.monotonic() < deadline:
+        time.sleep(0.02)
+        if _try_lock(fd):
+            return
     deadline = time.monotonic() + PID_WAIT_SECONDS
     while (pid := _read_pid(fd)) is None:  # the holder has only just taken the lock
         if _try_lock(fd):
@@ -509,6 +536,15 @@ def _try_lock(fd: int) -> bool:
     except OSError as e:
         raise HubError(INTERNAL, f"Qwartz couldn't lock the install: {e.strerror}.") from e
     return True
+
+
+def _empty_lock(fd: int) -> None:
+    """Empty the lock file while the lock is still held, as a helper that exits cleanly does: its pid would be
+    stale once the lock is released."""
+    try:
+        os.ftruncate(fd, 0)
+    except OSError as e:
+        log.warning("couldn't empty the install lock: %s", e.strerror)
 
 
 def _read_pid(fd: int) -> int | None:
@@ -734,7 +770,7 @@ def _check_arguments(
         raise HubError(BAD_REQUEST, f"--name must be a plain folder name that doesn't start with a dot, not {name!r}.")
     for option, patterns in (("--include", include), ("--exclude", exclude)):
         for pattern in patterns:
-            if not pattern or pattern.startswith("-"):
+            if not _usable_pattern(pattern):
                 raise HubError(BAD_REQUEST, f"An {option} pattern can't be empty or start with a dash: {pattern!r}.")
 
 
@@ -768,15 +804,27 @@ def _check_installable(repo: str, classification: Classification, files: Sequenc
             raise HubError(UNSUPPORTED, f"{repo} holds {f.path}, where Qwartz keeps its own install records.")
 
 
-def _check_paused(staging: Path, name: str, repo: str, sha: str) -> None:
-    """A staging folder that already exists must be a paused install of this repo at this commit."""
+def _paused_patterns(staging: Path, repo: str, sha: str) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+    """The `include` and `exclude` of the paused install of this repo at this commit in `staging`, or None when it
+    isn't one: not a folder, no record or an unreadable one, another repo or commit, or patterns that aren't lists
+    of patterns an install takes."""
     if staging.is_symlink() or not staging.is_dir():
-        raise HubError(BAD_REQUEST, _paused_elsewhere(staging))
+        return None
     record = read_install_record(staging)
-    recorded = record.get("repo") if record is not None else None
-    same = isinstance(recorded, str) and recorded.casefold() == repo.casefold() and record.get("sha") == sha
-    if not same:
-        raise HubError(BAD_REQUEST, _paused_elsewhere(staging))
+    if record is None:
+        return None
+    recorded = record.get("repo")
+    if not (isinstance(recorded, str) and recorded.casefold() == repo.casefold() and record.get("sha") == sha):
+        return None
+    include, exclude = record.get("include"), record.get("exclude")
+    for patterns in (include, exclude):
+        if not isinstance(patterns, list) or not all(_usable_pattern(p) for p in patterns):
+            return None
+    return tuple(include), tuple(exclude)
+
+
+def _usable_pattern(pattern: object) -> bool:
+    return isinstance(pattern, str) and bool(pattern) and not pattern.startswith("-")
 
 
 def _paused_elsewhere(staging: Path) -> str:
