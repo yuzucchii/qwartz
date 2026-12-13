@@ -185,6 +185,9 @@ def check_generate(spec: ModelSpec, p: GenerateParams, request_id: str | None = 
         bad(f"{spec.label} cannot start from an init image.")
     if p.image_strength is not None and p.init_image is None:
         bad("image_strength needs an init_image.")
+    if p.image_strength is not None and p.image_strength >= 1.0:
+        # mflux would skip every denoising step (Z-Image) or refuse an edit strength of 0 (Qwen-2.1).
+        bad("image_strength must be below 1 (1 would return the init image unchanged).")
     if p.scheduler not in (None, "linear"):
         bad(f"{spec.label} supports only its default scheduler.")
     bad.check_output(p.output_path)
@@ -205,6 +208,8 @@ def check_edit(spec: ModelSpec, p: EditParams, request_id: str | None = None) ->
         bad(f"{spec.label} does not support masks.")
     bad.check_steps(p.steps)
     bad.check_guidance(p.guidance, p.negative_prompt)
+    if p.strength <= 0.0:
+        bad("strength must be above 0 (0 would change nothing).")
     if p.use_step_cache and not p.use_kv_cache:
         bad("use_step_cache needs use_kv_cache.")
     if p.verify_retries and not p.verify:

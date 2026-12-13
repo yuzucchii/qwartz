@@ -88,6 +88,12 @@ class TestGenerateRules:
     def test_image_strength_needs_init_image(self):
         assert "needs an init_image" in message(registry.check_generate, Z, gen(image_strength=0.5))
 
+    @pytest.mark.parametrize("spec", [Z, QWEN_TURBO])
+    def test_image_strength_must_stay_below_one(self, spec):
+        assert "below 1" in message(registry.check_generate, spec, gen(init_image="/r.png", image_strength=1.0))
+        registry.check_generate(spec, gen(init_image="/r.png", image_strength=0.0))
+        registry.check_generate(spec, gen(init_image="/r.png", image_strength=0.99))
+
     def test_rgba_models_refuse_jpeg(self):
         assert "transparent" in message(registry.check_generate, QWEN_TURBO, gen(output_path="/tmp/q/a.jpg"))
         registry.check_generate(Z, gen(output_path="/tmp/q/a.jpg"))
@@ -115,6 +121,10 @@ class TestEditRules:
 
     def test_verify_retries_need_verify(self):
         assert "needs verify" in message(registry.check_edit, QWEN_TURBO, edit(verify_retries=2))
+
+    def test_strength_must_be_above_zero(self):
+        assert "above 0" in message(registry.check_edit, QWEN_TURBO, edit(strength=0.0))
+        registry.check_edit(QWEN_TURBO, edit(strength=0.01))
 
     def test_output_resolution_multiple(self):
         assert "output_resolution" in message(registry.check_edit, QWEN_TURBO, edit(output_resolution=1000))

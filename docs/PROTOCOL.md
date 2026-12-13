@@ -67,8 +67,9 @@ Every message has `"v": 1`.
 ```
 
 - `checkpoint` is a Hugging Face `org/name`, an absolute local path, or null (the model's default).
-- At most one `download_progress` event is sent every 0.25 s, plus one when the download completes.
-- Before downloading, the worker checks free disk space and answers `disk_full` if there isn't enough.
+- At most one `download_progress` event is sent every 0.25 s, plus one when the download completes. A checkpoint that is already complete on disk sends no progress at all, and it needs no network.
+- Before downloading, the worker checks free disk space (the missing bytes plus 2 GiB of headroom) and answers `disk_full` if there isn't enough.
+- After a cancel or a failure, files that finished downloading are kept, so the next `download` or `load` fetches only what is missing. A file that was cut off starts over, because huggingface_hub doesn't resume.
 
 ### load
 
@@ -113,7 +114,7 @@ Every message has `"v": 1`.
 | `guidance` | number or null | only for models with `guidance: true`, within `guidance_range` |
 | `width`, `height` | int, default 1024 | multiples of `size_multiple`, within `min_size` to `max_size` |
 | `init_image` | path or null | image-to-image. Needs `img2img` in `modes` |
-| `image_strength` | 0 … 1 or null | **how strongly `init_image` shapes the result**: 0 means no influence, higher keeps more of it (mflux img2img semantics; null means 0.4). Needs `init_image` |
+| `image_strength` | 0 ≤ s < 1, or null | **how strongly `init_image` shapes the result**: 0 means no influence, higher keeps more of it (mflux img2img semantics; null means 0.4). Needs `init_image` |
 | `scheduler` | null | only the model's default scheduler for now |
 | `output_path` | path, required | `.png`, `.webp`, `.tif`, `.tiff`, `.jpg` or `.jpeg`. RGBA models (`rgba: true`) refuse JPEG |
 | `preview_every` | int ≥ 0, default 0 | write a preview every N steps (0 means off). Each preview costs a VAE decode |
@@ -136,7 +137,7 @@ Every message has `"v": 1`.
 | `references` | 1 … `max_references` paths, required | the **first** is the image being edited. With no `width` or `height`, the **last** one sets the aspect ratio |
 | `mask_path` | path or null | white is repainted, black is kept. Needs `mask` in `modes` |
 | `auto_mask` | string or null | a **text description** of the region to repaint ("the red shirt"). Ignored when `mask_path` is set |
-| `strength` | 0 … 1, default 1.0 | **amount of change to the first reference**: 1 starts from pure noise, lower keeps more of the source. Note this runs the opposite way to `image_strength` |
+| `strength` | 0 < s ≤ 1, default 1.0 | **amount of change to the first reference**: 1 starts from pure noise, lower keeps more of the source. Note this runs the opposite way to `image_strength` |
 | `output_resolution` | int, default 1024 | pixel budget (side of a square of equal area) for automatic sizing and for resizing references. A multiple of `size_multiple` |
 | `width`, `height` | both or neither | explicit output size |
 | `use_kv_cache` | bool, default true | |

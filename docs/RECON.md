@@ -156,7 +156,13 @@ I checked the loops of every family listed in §4 (FLUX.3 runs its loop in `flux
 ## 7. Downloads and loading
 
 - `PathResolution.resolve(path, patterns)` (in `mflux.models.common.resolution.path_resolution`) uses a local folder, then a **complete** HF-cached snapshot, then `snapshot_download(repo_id, allow_patterns=..., revision=ModelRevisions.get(repo))`. Patterns come from each family's weight definition (`Qwen21WeightDefinition.get_download_patterns()`, `ZImageWeightDefinition…` and so on). Saved mflux exports add `[0-9]*.safetensors` shard patterns.
-- **Plan:** `downloads.py` calls `huggingface_hub.snapshot_download` with the same patterns and revision **before** constructing the model. It uses `dry_run=True` first to get the file list and total bytes for the disk-space check, then `tqdm_class=` for byte progress. When `PathResolution` then runs during construction it finds the complete snapshot and does not download. Byte progress through `hf_xet` is to be **verified in M2**.
+- **As built (M2), `qwartz/downloads.py`:**
+  - `snapshot_download(..., dry_run=True)` (huggingface_hub 1.33) returns `DryRunFileInfo(commit_hash, file_size, filename, local_path, is_cached, will_download)` per file. That gives the commit, the total and the missing bytes for the disk check (missing plus 2 GiB of headroom).
+  - The model is then built with `model_path=<snapshot folder>`, which `PathResolution` treats as a local folder (`exists_locally`). That skips mflux's own `ModelRevisions` pin, which could name a different commit of a community repo and trigger a second download.
+  - **Byte progress:** `snapshot_download` creates a bar named `huggingface_hub.snapshot_download` from `tqdm_class` (it must subclass `huggingface_hub.utils.tqdm`, which pops `name`). Every file's `_AggregatedTqdm.update` feeds that bar, for xet and plain HTTP alike. Counting that bar's `update(n)` gives bytes written to disk.
+  - **Cancel: hf_xet has no per-download abort.** `xet_get` passes `progress.update_progress` to Rust as a callback, and the only abort is `abort_xet_session()` → `sigint_abort()`, which is global and meant for Ctrl-C. So the transfer runs in a **child process** (`python -m qwartz.downloads REPO COMMIT PATTERNS`) that prints `{"done": n}` lines, and cancel terminates its process group (SIGTERM, then SIGKILL after 3 s). Verified on the real repo: `cancelled` within one 0.2 s poll and no process left behind.
+  - **No resume in huggingface_hub 1.33:** `_download_to_tmp_and_move` writes each attempt to a fresh `<blob>.<uuid8>.incomplete` (PR #4228) and deletes it in a `finally`. A killed child never runs that `finally`, so the worker deletes the `.incomplete` files the attempt created, and sweeps any untouched for an hour (crash leftovers) before the next download. Finished files are kept, so a retry only fetches the files still missing.
+  - **Manifest:** after a complete download, the plan (`filename → size`) is saved to `~/Library/Caches/qwartz/manifests/<org>--<name>@<commit>.json`. With a manifest and every file at size, a later `load` skips the network entirely, so it works offline.
 - `ModelRevisions` pins only the official repos. For community repos (`mflux-community/…`), our registry should pin a revision itself for reproducibility.
 - The HF cache (`~/.cache/huggingface/hub`) has **no image weights yet**. The `Qwen--Qwen-Image-2.1` and `vanch007--…Heretic…` folders are empty 4 KB stubs.
 - mflux's own cache is `~/Library/Caches/mflux` (`MFLUX_CACHE_DIR`; LoRAs in `…/loras`). The small text encoder adapter goes there.
@@ -186,6 +192,40 @@ Top-level functions: `mx.get_active_memory()`, `mx.get_peak_memory()`, `mx.get_c
 
 - RGBA comes only from `QwenImage21Edit` (always 4 channels; the prompt decides whether the alpha is transparent) and from Ming. `QwenImage21` decodes RGB (the VAE's alpha channel carries masks, not content). The output must be PNG, WebP or TIFF to keep alpha.
 - `GeneratedImage.save(path, export_json_metadata=True)` writes `<path minus extension>.metadata.json` next to the image, and also embeds the metadata in the file (EXIF and PNG text) unless `ImageUtil.embed_metadata_enabled` is false (the CLI's `--no-exif`). The metadata records seed, steps, guidance, quantization, LoRAs, step cache, scheduler, small encoder and so on, which is enough for "Reuse settings".
+
+### Measured on this Mac (M2, 2026-12-13)
+
+Conditions: on battery, with a VM, Firefox, Finder and Claude open (about 15 GB of the 16 GB used and 5.3 GB already swapped before the worker started). Memory was sampled once a second with `footprint`, `vm.swapusage` and `kern.memorystatus_vm_pressure_level`.
+
+**Z-Image Turbo q4** (`mflux-community/z-image-turbo-mflux-q4`), low-RAM policy on, 768×768, 9 steps:
+
+| | first image (cold) | second image (warm) |
+|---|---|---|
+| total | 30.1 s | 27.0 s |
+| per step | 6.8 s for step 1, then ~2.6 s | ~2.7–2.8 s |
+| `mx.get_peak_memory()` | 6.53 GB | 6.63 GB |
+
+- Construction (`load`) is instant (lazy). MLX active memory is 0 after `load`, 2.31 GB between jobs, and about 6.4 GB during the denoising steps. The worker's footprint peaked at **7.8 GB**.
+- The kernel pressure level briefly reached 2 (warning), and swap grew 5.3 → 9.7 GB as macOS paged out the other apps. It fits, but on a loaded 16 GB Mac it costs the other apps.
+- Cancel landed one step after the request (at step 2). The model stayed loaded, and the next job could run without reloading.
+
+**Qwen-Image-2.1 Turbo q4** (`mflux-community/qwen-image-2-1-turbo-mflux-q4`: text encoder 5.13 GB, transformer 4.15 GB, VAE 0.68 GB), via `QwenImage21Edit`, low-RAM policy on, 8 steps:
+
+| | text-to-image 768² | edit, 1 reference, `output_resolution` 768 |
+|---|---|---|
+| total | 36.1 s | 64.7 s (32 s before step 1: the reference through the VL encoder and VAE) |
+| per step | ~3.3 s | ~3.6 s |
+| `mx.get_peak_memory()` | **14.16 GB** | **15.01 GB** |
+| MLX active between jobs | 9.43 GB | 10.26 GB |
+
+- Outputs are RGBA as expected (alpha 253–255 for an opaque photo prompt).
+- The worker's footprint peaked at **13.3 GB**. The pressure level was at warning (2) for 37 of the 94 one-second samples and critical (4) for one, and swap peaked at 13.4 GB. Step times stayed steady, so the transformer itself isn't thrashing. It **works on 16 GB, but at the edge**, past the 12.7 GB recommended working set.
+- The cause is that every component stays resident between jobs (about 10 GB). The 5.1 GB text encoder only runs once per prompt. **Next step (M5, RAM tiers):** in low-RAM mode, drop the text encoder after encoding and rebuild it lazily for the next prompt. Read from the page cache or SSD, that should cost a few seconds per prompt and cut the steady state to about 5 GB. mflux's `MemorySaver` deletes it for good (`model.text_encoder = None`), which is why the worker can't use it as is.
+- At worker shutdown, Python's `resource_tracker` warns about one leaked semaphore. That's tqdm's multiprocessing lock, skipped by `os._exit`, and the tracker reclaims it. Harmless.
+
+### Hugging Face cache layout (huggingface_hub 1.33)
+
+`models--org--name/blobs/<hash>` entries are **symlinks into a shared content-addressed store**, `~/.cache/huggingface/blobs/<xx>/<sha256>`. So `du` on a repo folder shows kilobytes, not gigabytes. Follow the links (`ls -L`, or `Path.stat()`) to see the real sizes. The disk-space check uses the HF cache's volume, which holds both.
 
 ## 9. Resource monitoring (Swift side, no root needed)
 

@@ -19,7 +19,7 @@ Qwartz is a native macOS app dedicated to local image generation with **mflux** 
 
 ## Status
 
-Milestones 0 (recon; decisions in RECON §13) and 1 (protocol, fake engine, pytest) are done. Next is Milestone 2: the real mflux engine for Z-Image Turbo q4 and Qwen-2.1 Turbo q4 (downloads, load, generate, progress, cancel, memory) and `scripts/worker-repl.py`. Milestones run in the order the brief gives; each ends with tests or builds run, a commit on `main`, and a short note on what works, what's next and known issues.
+Milestones 0 (recon; decisions in RECON §13), 1 (protocol, fake engine, pytest) and 2 (real mflux engine, downloads, `scripts/worker-repl.py`) are done. Z-Image Turbo q4 and Qwen-2.1 Turbo q4 both generate real images on this Mac; timings and memory are in RECON §8. Qwen runs at the edge of 16 GB (about 10 GB resident, 15 GB peak). Next is Milestone 3: the XcodeGen app skeleton, `WorkerClient` and the Generate screen. Milestones run in the order the brief gives; each ends with tests or builds run, a commit on `main`, and a short note on what works, what's next and known issues.
 
 ## Architecture (decided; ask before changing)
 
@@ -44,6 +44,8 @@ cd worker && uv sync                                            # create/refresh
 cd worker && uv run --frozen pytest                             # all worker tests (fake engine only, ~8 s)
 cd worker && uv run --frozen pytest tests/test_server.py::TestConcurrency::test_cancel_stops_between_steps_and_keeps_the_model
 worker/.venv/bin/python -m qwartz --engine fake                 # a worker speaking the protocol, no weights
+scripts/worker-repl.py --engine fake                            # drive a worker by hand (interactive)
+scripts/worker-repl.py -c "load z-image-turbo --low-ram; gen 'a lighthouse' --size 768; stats"   # scripted: each command waits for its final event
 worker/.venv/bin/mflux-capabilities --format json               # flags each mflux CLI honours, per command
 ```
 
@@ -54,7 +56,8 @@ Milestone 3 adds the Xcode project (XcodeGen 2.49.1 is installed) and `xcodebuil
 - `protocol.py`: envelope, error codes and typed `*Params`. Syntactic checks only.
 - `registry.py`: `ModelSpec`/`Checkpoint` entries (pinned repos, sizes, size multiples, modes) and `check_generate`/`check_edit`, the per-model rules. **Both engines share it**, so the fake engine rejects exactly what the real one would.
 - `server.py`: a reader thread answers `hello`/`models`/`stats`/`cancel` immediately; work commands run one at a time on the main thread, and a second one gets `busy`. Cancel sets an `Event` that `JobContext.step()` turns into `Cancelled` at the next step.
-- `engine.py`: the `Engine` interface and `JobContext`. `engine_fake.py`: deterministic placeholder images. `engine_mflux.py`: the real backend (Milestone 2).
+- `engine.py`: the `Engine` interface and `JobContext`. `engine_fake.py`: deterministic placeholder images. `engine_mflux.py`: the real backend. One `_Family` adapter per mflux family (class, weight definition, latent unpacking), and a `_StepReporter` callback that turns each step into `progress` and raises `Cancelled` between steps.
+- `downloads.py`: weights go to the standard HF cache. The transfer runs in a child process (`python -m qwartz.downloads`) because hf_xet can't cancel a single download; cancel kills the child. A manifest in `~/Library/Caches/qwartz/manifests` marks complete snapshots, so cached models load offline.
 - `__main__.py`: protects stdout (fd 1 → stderr, `sys.stdout = sys.stderr`) and exits with `os._exit`, because the stdin reader thread is still blocked at shutdown and normal interpreter finalization aborts (SIGABRT).
 
 ## Ground rules (from the brief)
