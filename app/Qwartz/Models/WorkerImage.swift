@@ -13,6 +13,9 @@ enum WorkerImage {
         "png", "apng", "jpg", "jpeg", "jpe", "jfif", "webp", "avif", "tif", "tiff", "bmp", "gif",
     ]
 
+    /// Copies are capped at this long side; mflux resizes to the output size anyway.
+    static let maxSide = 4096
+
     static var defaultFolder: URL {
         URL.cachesDirectory.appending(path: "Qwartz/converted", directoryHint: .isDirectory)
     }
@@ -35,7 +38,7 @@ enum WorkerImage {
         let key = SHA256.hash(data: Data("\(url.path)|\(modified.timeIntervalSince1970)".utf8))
             .prefix(6).map { String(format: "%02x", $0) }.joined()
         let target = folder.appending(path: "\(url.deletingPathExtension().lastPathComponent)-\(key).png")
-        if FileManager.default.fileExists(atPath: target.path) { return target.path }
+        if pixelSize(at: target) != nil { return target.path }  // a damaged copy is made again
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
             let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
             let width = properties[kCGImagePropertyPixelWidth] as? Int,
@@ -45,11 +48,30 @@ enum WorkerImage {
                 [
                     kCGImageSourceCreateThumbnailFromImageAlways: true,
                     kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: max(width, height),
+                    kCGImageSourceThumbnailMaxPixelSize: min(max(width, height), maxSide),
                 ] as CFDictionary)
         else { throw ConversionFailed(name: url.lastPathComponent) }
-        try writePNG(image, to: target)
+        // Written next to the target, then moved into place: a copy is never seen half written.
+        let partial = folder.appending(path: ".\(UUID().uuidString).png")
+        try writePNG(image, to: partial)
+        _ = try FileManager.default.replaceItemAt(target, withItemAt: partial)
+        prune(folder)
         return target.path
+    }
+
+    /// Copies older than `keepDays` go: they're only needed while their job runs.
+    static let keepDays = 30.0
+
+    static func prune(_ folder: URL, now: Date = .now) {
+        let files = FileManager.default
+        guard let names = try? files.contentsOfDirectory(atPath: folder.path) else { return }
+        for name in names where name.hasSuffix(".png") {
+            let url = folder.appending(path: name)
+            guard let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                now.timeIntervalSince(modified) > keepDays * 86_400
+            else { continue }
+            try? files.removeItem(at: url)
+        }
     }
 
     /// The pixel size as mflux sees it (EXIF orientation applied), or nil if the file isn't a readable image.

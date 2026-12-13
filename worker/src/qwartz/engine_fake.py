@@ -67,6 +67,9 @@ class FakeEngine(Engine):
         return {"bits": checkpoint.bits or params.quantize, "lazy": False}
 
     def unload(self) -> None:
+        # Freeing a real model takes a moment; the app must not send work while it runs.
+        if self._loaded is not None:
+            time.sleep(self.step_delay)
         self._loaded = None
 
     def generate(self, spec: ModelSpec, p: GenerateParams, ctx: JobContext) -> JobResult:

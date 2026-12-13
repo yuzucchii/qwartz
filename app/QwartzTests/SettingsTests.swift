@@ -14,9 +14,16 @@ struct SettingsTests {
     @Test func tiers() {
         #expect(RAMTier(physicalMemoryGB: 16) == .small)
         #expect(RAMTier(physicalMemoryGB: 8) == .small)
+        #expect(RAMTier(physicalMemoryGB: 18) == .small, "18 GB can't hold Qwen's 15 GB peak without low-RAM")
         #expect(RAMTier(physicalMemoryGB: 24) == .medium)
         #expect(RAMTier(physicalMemoryGB: 36) == .medium)
         #expect(RAMTier(physicalMemoryGB: 64) == .large)
+    }
+
+    @Test func peakMemoryNotesFollowTheTier() {
+        #expect(RAMTier(physicalMemoryGB: 18).peakNote(family: "qwen21")?.contains("15 GB") == true)
+        #expect(RAMTier(physicalMemoryGB: 16).peakNote(family: "z_image")?.contains("7 GB") == true)
+        #expect(RAMTier(physicalMemoryGB: 32).peakNote(family: "qwen21") == nil)
     }
 
     @Test func defaultsFollowTheTier() throws {

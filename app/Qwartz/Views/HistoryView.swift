@@ -38,6 +38,15 @@ struct HistoryView: View {
                 }
             }
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let problem = app.history.problem {
+                Label(problem, systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(.yellow.opacity(0.2))
+            }
+        }
         .searchable(text: $search, prompt: "Search prompts")
         .inspector(isPresented: $showInspector) {
             Group {

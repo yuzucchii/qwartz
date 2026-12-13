@@ -100,6 +100,8 @@ final class JobQueue {
     /// The last failure, shown until dismissed or the next success.
     var message: String?
 
+    /// Where PNG copies of images the worker can't open go (tests use a temporary folder).
+    @ObservationIgnored var convertedFolder = WorkerImage.defaultFolder
     @ObservationIgnored private var runner: Task<Void, Never>?
     @ObservationIgnored private var cancelRequested = false
 
@@ -128,7 +130,7 @@ final class JobQueue {
     }
 
     func cancelAll() {
-        pending.removeAll()
+        dropPending()
         cancelCurrent()
     }
 
@@ -144,7 +146,7 @@ final class JobQueue {
             let keepGoing = await run(job)
             if !keepGoing {
                 let dropped = pending.count
-                pending.removeAll()
+                dropPending()
                 if dropped > 0, let message {
                     self.message = message + " \(dropped) queued \(dropped == 1 ? "job was" : "jobs were") dropped."
                 }
@@ -157,10 +159,12 @@ final class JobQueue {
         cancelRequested = false
         running = Running(job: job)
         var previews: Set<URL> = []
+        var finishedImage = false
         defer {
             running = nil
             app?.noteActivity()
             for url in previews { try? FileManager.default.removeItem(at: url) }
+            if !finishedImage { Self.discardMask(of: job) }
         }
         guard let app else { return false }
         app.noteActivity()
@@ -168,6 +172,9 @@ final class JobQueue {
             let client = try await app.ensureWorker()
             try checkCancelled()
             running?.phase = .loadingModel
+            // An idle unload may be running: wait for it, and honour a Cancel pressed meanwhile before loading.
+            await app.finishUnloading()
+            try checkCancelled()
             try await app.ensureLoaded(job.model, lowRam: job.lowRam) { [weak self] event in
                 if case .downloadProgress(let bytes, let total) = event {
                     self?.running?.phase = .downloading(bytes: bytes, total: total)
@@ -178,7 +185,9 @@ final class JobQueue {
             try FileManager.default.createDirectory(
                 at: URL(filePath: job.outputPath).deletingLastPathComponent(), withIntermediateDirectories: true)
             // HEIC and other formats the worker's Pillow can't open become PNG copies (off the main actor).
-            let command = try await Task.detached(priority: .userInitiated) { [job] in try job.workerCommand() }.value
+            let command = try await Task.detached(priority: .userInitiated) { [job, convertedFolder] in
+                try job.workerCommand(convertingInto: convertedFolder)
+            }.value
             let request = try await client.send(command)
             running?.workerRequest = request.id
             if cancelRequested { await client.cancelActiveWork() }
@@ -192,6 +201,7 @@ final class JobQueue {
                         running?.previewURL = url
                     }
                 case .done(let done):
+                    finishedImage = true
                     finished(job, done)
                 default:
                     break
@@ -209,6 +219,22 @@ final class JobQueue {
         } catch {
             message = error.localizedDescription
             return true
+        }
+    }
+
+    /// Queued jobs that won't run: their painted masks go too.
+    private func dropPending() {
+        for job in pending { Self.discardMask(of: job) }
+        pending.removeAll()
+    }
+
+    /// A painted `<stem>.mask.png` is written when the job is made; it only stays if the image is made. If an
+    /// image of that name already exists (same second, same seed), the mask is that image's and stays.
+    private static func discardMask(of job: Job) {
+        if case .edit(let params) = job.work, let path = params.maskPath,
+            !FileManager.default.fileExists(atPath: job.outputPath)
+        {
+            try? FileManager.default.removeItem(atPath: path)
         }
     }
 

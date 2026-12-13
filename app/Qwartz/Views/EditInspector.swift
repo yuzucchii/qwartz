@@ -108,7 +108,7 @@ struct EditInspector: View {
 
     private func sizeNote(_ model: ModelInfo) -> String {
         let form = app.edit
-        if form.hasMask, let first = form.references.first, let pixels = EditModel.imageSize(at: first) {
+        if form.hasMask, let first = form.references.first, let pixels = form.size(of: first) {
             let size = form.maskedSize(for: model, reference: pixels)
             return "Output \(size.width) × \(size.height), the shape of the image being edited."
         }

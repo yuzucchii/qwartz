@@ -294,6 +294,9 @@ def _custom_spec(entry: Path) -> ModelSpec:
     base_key, label = _identify(folder, entry.name)
     base = MODELS[base_key]
     components = COMPONENTS[base.family]
+    locked = [c for c in components if (folder / c).is_dir() and not os.access(folder / c, os.R_OK | os.X_OK)]
+    if locked:
+        raise _NotUsable(f"Qwartz can't read {', '.join(locked)} in this folder (check its permissions).")
     shards = {c: sorted((folder / c).glob("*.safetensors")) if (folder / c).is_dir() else [] for c in components}
     missing = [c for c in components if not shards[c]]
     if missing:

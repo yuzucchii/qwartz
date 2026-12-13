@@ -54,12 +54,34 @@ final class EditModel {
 
     var hasMask: Bool { strokes.contains { !$0.erases } }
 
+    /// Reads an image's pixel size. The form is checked on every redraw (each brush movement), so sizes are
+    /// kept while the file's modification date stays the same (a cheap stat instead of reading the image).
+    @ObservationIgnored private let readSize: (URL) -> CGSize?
+    @ObservationIgnored private var sizes: [URL: (modified: Date, size: CGSize?)] = [:]
+
+    init(readSize: @escaping (URL) -> CGSize? = { WorkerImage.pixelSize(at: $0) }) {
+        self.readSize = readSize
+    }
+
+    /// The pixel size as mflux sees it (EXIF orientation applied), or nil if the file can't be read.
+    func size(of url: URL) -> CGSize? {
+        // A fresh stat each time (URL resource values are cached per URL and would miss a change).
+        guard let modified = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        else { return nil }
+        if let known = sizes[url], known.modified == modified { return known.size }
+        let size = readSize(url)
+        sizes[url] = (modified, size)
+        return size
+    }
+
     // MARK: References
 
-    /// Adds images (other files are skipped), without duplicates, up to `maxReferences`.
+    /// Adds local image files (anything else is skipped), without duplicates, up to `maxReferences`.
     func add(_ urls: [URL]) {
         for url in urls where references.count < Self.maxReferences {
-            guard UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true, !references.contains(url) else {
+            guard url.isFileURL, UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true,
+                !references.contains(url)
+            else {
                 continue
             }
             references.append(url)
@@ -162,7 +184,7 @@ final class EditModel {
         if references.count > model.maxReferences {
             return "\(model.label) takes at most \(model.maxReferences) reference images."
         }
-        for url in references where Self.imageSize(at: url) == nil {
+        for url in references where size(of: url) == nil {
             return "\(url.lastPathComponent) can't be read. Remove it or add it again."
         }
         if hasMask && !model.supportsMask { return "\(model.label) can't use masks. Clear the mask or choose another model." }

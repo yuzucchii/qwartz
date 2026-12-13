@@ -258,7 +258,7 @@ Sizes are download sizes, roughly the resident weight size for pre-quantized rep
 | 24–36 GB | Qwen-2.1 Turbo or base **q8** (17.8 GB) | everything above at q8; Ming q4 or q8 |
 | ≥ 48 GB | bf16 allowed (Qwen-2.1 peak about 46 GB) | originals with quantize-at-load |
 
-**What the app does (M5, `RAMTier`):** ≤ 16.5 GB is small, under 47 GB is medium, and anything larger is large. Small starts Generate on Z-Image Turbo q4 with the low-RAM policy on and no live previews. Medium and large start on Qwen-2.1 Turbo q4 with low-RAM off and previews on. Edit always starts on Qwen-2.1 Turbo q4, because only Qwen-2.1 edits. **The registry has no q8 or bf16 checkpoints yet**, so the 24–36 GB and ≥ 48 GB rows above stay proposals: medium and large give the same defaults until those checkpoints are added and measured. Saved choices in Settings always win over tier defaults. The model is unloaded after 10 minutes without a job (choices: never, 5, 10, 15, 30 or 60 minutes), checked every 30 s, and never while a job is queued or running.
+**What the app does (M5, `RAMTier`):** under 23 GB is small (16 GB, and 18 GB Macs, which can't hold Qwen's 15 GB peak with low-RAM off), under 47 GB is medium, and anything larger is large. Small starts Generate on Z-Image Turbo q4 with the low-RAM policy on and no live previews. Medium and large start on Qwen-2.1 Turbo q4 with low-RAM off and previews on. Edit always starts on Qwen-2.1 Turbo q4, because only Qwen-2.1 edits. **The registry has no q8 or bf16 checkpoints yet**, so the 24–36 GB and ≥ 48 GB rows above stay proposals: medium and large give the same defaults until those checkpoints are added and measured. Saved choices in Settings always win over tier defaults. The model is unloaded after 10 minutes without a job (choices: never, 5, 10, 15, 30 or 60 minutes), checked every 30 s, and never while a job is queued or running.
 
 On M1-family chips (`machdep.cpu.brand_string` contains "M1"), pass `compute_precision=mx.float16` to the classes that accept it. This Mac is an M5, so bf16 stays the default.
 
@@ -360,7 +360,7 @@ These peaks match the 768² Turbo run in §8 (14.16 and 15.01 GB). Peak memory i
 
 ### Image formats
 
-The worker opens references and init images with Pillow (mflux's `open_oriented`). Pillow 12 in the worker venv reads PNG, JPEG, WebP, AVIF, TIFF, BMP and GIF, but **not HEIC/HEIF**, the iPhone's default; `pillow-heif` isn't installed. ImageIO reads HEIC, so the app's own checks passed and the job failed in the worker. The queue now converts any image Pillow can't open into an upright PNG in `~/Library/Caches/Qwartz/converted` just before sending (`WorkerImage`). The job and History keep the original path.
+The worker opens references and init images with Pillow (mflux's `open_oriented`). Pillow 13.0 in the worker venv reads PNG, JPEG, WebP, AVIF, TIFF, BMP and GIF, but **not HEIC/HEIF**, the iPhone's default; `pillow-heif` isn't installed. ImageIO reads HEIC, so the app's own checks passed and the job failed in the worker. The queue now converts any image Pillow can't open into an upright PNG in `~/Library/Caches/Qwartz/converted` just before sending (`WorkerImage`), capped at 4096 px on the long side (mflux resizes to the output size anyway), written atomically and pruned after 30 days. The job and History keep the original path, but the real engine's sidecar records the converted copy's path in `image_paths`.
 
 ## Appendix A: reproducing the API facts
 

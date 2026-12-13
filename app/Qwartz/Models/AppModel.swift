@@ -52,6 +52,8 @@ final class AppModel {
     private(set) var lastActivity = Date.now
     /// A short note for the status bar, such as why the model was unloaded. Cleared by the next job.
     private(set) var statusNote: String?
+    /// The unload in flight, if any: `ensureLoaded` waits for it so a queued job never meets a model that's going away.
+    @ObservationIgnored private var unloading: Task<Void, Never>?
     private(set) var workerStats: WorkerStats?
     private(set) var system: SystemSnapshot?
     private(set) var logTail: [String] = []
@@ -268,6 +270,7 @@ final class AppModel {
     /// Loads `model` unless it's already loaded with the same options. Download progress (when the
     /// weights aren't cached yet) goes to `progress`. Throws `JobCancelled` if the load was cancelled.
     func ensureLoaded(_ model: ModelInfo, lowRam: Bool, progress: (WorkerEvent) -> Void) async throws {
+        await finishUnloading()
         if let loaded, loaded.key == model.key, loaded.lowRam == lowRam { return }
         let client = try await ensureWorker()
         let params = LoadParams(model: model.key, lowRam: lowRam, computePrecision: computePrecision)
@@ -294,14 +297,28 @@ final class AppModel {
         !(model.defaultCheckpoint?.cached ?? true) && loaded?.key != model.key
     }
 
+    /// Waits for an unload in flight: a job queued meanwhile loads again afterwards.
+    func finishUnloading() async {
+        if let unloading { await unloading.value }
+    }
+
+    /// Whether Unload Model can run now: never while jobs are queued or running, even between two of them.
+    var canUnload: Bool { loaded != nil && workerState == .idle && !queue.isWorking }
+
     func unload() async {
-        guard let client, loaded != nil, workerState == .idle else { return }
-        do {
-            _ = try await client.request(.unload)
-            loaded = nil
-        } catch {
-            queue.report(error)
+        if let unloading { return await unloading.value }
+        guard let client, canUnload else { return }
+        let task = Task { @MainActor in
+            do {
+                _ = try await client.request(.unload)
+                self.loaded = nil
+            } catch {
+                self.queue.report(error)
+            }
         }
+        unloading = task
+        await task.value
+        unloading = nil
     }
 
     /// Called when a job starts or finishes: idle unload counts from the last call.

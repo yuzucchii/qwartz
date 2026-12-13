@@ -101,7 +101,7 @@ struct StatusBar: View {
                 Text(modelText(loaded)).foregroundStyle(.secondary)
                 Button("Unload") { Task { await app.unload() } }
                     .buttonStyle(.link)
-                    .disabled(app.workerState != .idle)
+                    .disabled(!app.canUnload)
             } else if let note = app.statusNote {
                 Text(note).foregroundStyle(.secondary).lineLimit(1)
             }

@@ -69,7 +69,7 @@ struct WorkerCommands: Commands {
             Button("Unload Model") {
                 Task { await app.unload() }
             }
-            .disabled(app.loaded == nil || app.workerState != .idle)
+            .disabled(!app.canUnload)
             Divider()
             Button("Show Worker Log") {
                 openWindow(id: WorkerLogView.windowID)

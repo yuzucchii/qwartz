@@ -138,6 +138,16 @@ class Server:
 
     # Immediate commands (reader thread) ---------------------------------------------------------
 
+    def _answer_models(self, request_id: str) -> None:
+        try:
+            custom, unusable = registry.scan_custom(self.models_dir)
+            specs = [*registry.MODELS.values(), *custom]
+            models = [spec.to_json(lambda c, s=spec: self.engine.is_cached(s, c)) for spec in specs]
+            self._emit(encode_event("models", request_id, models=models, unusable=[u.to_json() for u in unusable]))
+        except Exception as e:
+            log.exception("models failed")
+            self._emit(error_event(ErrorCode.INTERNAL, f"{type(e).__name__}: {e}", request_id))
+
     def _answer_now(self, request: Request, params: object) -> None:
         if request.cmd == "hello":
             self._emit(
@@ -152,10 +162,9 @@ class Server:
                 )
             )
         elif request.cmd == "models":
-            custom, unusable = registry.scan_custom(self.models_dir)
-            specs = [*registry.MODELS.values(), *custom]
-            models = [spec.to_json(lambda c, s=spec: self.engine.is_cached(s, c)) for spec in specs]
-            self._emit(encode_event("models", request.id, models=models, unusable=[u.to_json() for u in unusable]))
+            # The custom folder may sit on a slow or sleeping drive: scan it off the reader thread so cancel
+            # and stats are still answered right away.
+            threading.Thread(target=self._answer_models, args=(request.id,), name="models", daemon=True).start()
         elif request.cmd == "stats":
             self._emit(self._stats_event(request.id))
         elif request.cmd == "cancel":

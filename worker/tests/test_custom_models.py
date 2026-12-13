@@ -167,3 +167,14 @@ def test_an_unexpected_error_marks_only_that_folder_unusable(models_dir, monkeyp
     assert [s.key for s in specs] == ["custom:qwen-image-2.1-good"]
     (problem,) = problems
     assert problem.name == "qwen-image-2.1-cursed" and "something nobody planned for" in problem.problem
+
+
+def test_an_unreadable_component_folder_says_so(models_dir):
+    folder = make_model_folder(models_dir, "qwen-image-2.1-locked")
+    (folder / "vae").chmod(0)
+    try:
+        problem = problem_for(models_dir, "qwen-image-2.1-locked")
+    finally:
+        (folder / "vae").chmod(0o755)
+    assert "can't read" in problem and "vae" in problem
+    assert "Missing weights" not in problem

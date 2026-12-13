@@ -14,7 +14,7 @@ struct GenerateInspector: View {
                 ModelPicker(selection: $form.modelKey)
                 Toggle("Low-RAM mode", isOn: $settings.lowRam)
                     .help("Smaller MLX cache and tiled VAE decoding. Recommended on 16 GB Macs. Applies at the next load.")
-                if let model, let note = memoryNote(model) {
+                if let model, let note = app.settings.tier.peakNote(family: model.family) {
                     Text(note).font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -94,16 +94,6 @@ struct GenerateInspector: View {
             }
         }
         .formStyle(.grouped)
-    }
-
-    /// What we measured on a 16 GB M5 (RECON §8).
-    private func memoryNote(_ model: ModelInfo) -> String? {
-        guard AppSettings.physicalMemoryGB <= 16.5 else { return nil }
-        switch model.family {
-        case "qwen21": return "Uses about 15 GB at its peak on this Mac. Close large apps first."
-        case "z_image": return "Uses about 7 GB at its peak."
-        default: return nil
-        }
     }
 
     private func stepsBinding(_ model: ModelInfo) -> Binding<Int> {

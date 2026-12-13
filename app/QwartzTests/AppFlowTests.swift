@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Testing
 
@@ -73,6 +74,8 @@ struct AppFlowTests {
     @Test func heicReferencesAndInitImagesReachTheWorkerAsPNG() async throws {
         let (app, output) = try makeApp()
         await app.startWorker()
+        let converted = output.appending(path: "converted")
+        app.queue.convertedFolder = converted
         let photo = output.appending(path: "IMG_0001.HEIC")
         try TestSupport.writeImage(width: 300, height: 200, to: photo, type: .heic, orientation: 6)
         let model = try #require(app.model("qwen-image-2.1-turbo"))
@@ -96,6 +99,98 @@ struct AppFlowTests {
         })
         #expect(await TestSupport.eventually { app.queue.results.count == 2 && !app.queue.isWorking })
         #expect(app.queue.message == nil)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: converted.path).count == 1, "one copy, reused")
+        await app.stopWorker()
+    }
+
+    @Test func editsThatDontFinishLeaveNoMask() async throws {
+        let (app, output) = try makeApp()
+        await app.startWorker()
+        let model = try #require(app.model("qwen-image-2.1-turbo"))
+        let photo = output.appending(path: "photo.png")
+        try TestSupport.writePNG(width: 256, height: 256, to: photo)
+        app.edit.add([photo])
+        app.edit.prompt = "make it green"
+        app.edit.outputResolution = 512
+        app.edit.stepsOverride = 200
+        app.edit.batchCount = 2
+        app.edit.beginStroke(at: CGPoint(x: 0.4, y: 0.4))
+        app.edit.extendStroke(to: CGPoint(x: 0.6, y: 0.6))
+        let cancelled = try app.edit.makeJobs(model: model, lowRam: true, outputFolder: app.settings.outputFolder)
+        let cancelledMasks = cancelled.compactMap { $0.editParams?.maskPath }
+        #expect(cancelledMasks.count == 2 && cancelledMasks.allSatisfy { FileManager.default.fileExists(atPath: $0) })
+        app.queue.enqueue(cancelled)
+        #expect(await TestSupport.eventually { if case .step = app.queue.running?.phase { true } else { false } })
+        app.queue.cancelAll()
+        #expect(await TestSupport.eventually { !app.queue.isWorking })
+        #expect(cancelledMasks.allSatisfy { !FileManager.default.fileExists(atPath: $0) }, "cancelled and dropped jobs")
+
+        app.edit.stepsOverride = 2
+        app.edit.batchCount = 1
+        let failing = try app.edit.makeJobs(model: model, lowRam: true, outputFolder: app.settings.outputFolder)
+        let failingMask = try #require(failing.first?.editParams?.maskPath)
+        try FileManager.default.removeItem(at: photo)
+        app.queue.enqueue(failing)
+        #expect(await TestSupport.eventually { !app.queue.isWorking })
+        #expect(app.queue.message != nil)
+        #expect(!FileManager.default.fileExists(atPath: failingMask), "a failed job")
+        await app.stopWorker()
+    }
+
+    @Test func cancellingWhileAnUnloadRunsDoesntLoad() async throws {
+        let (app, _) = try makeApp()
+        await app.startWorker()
+        app.queue.enqueue(try jobs(app, steps: 2))
+        #expect(await TestSupport.eventually { app.queue.results.count == 1 && !app.queue.isWorking })
+        let unloading = Task { await app.unloadIfIdle(now: .now.addingTimeInterval(11 * 60)) }
+        await Task.yield()
+        app.queue.enqueue(try jobs(app, steps: 2))
+        // The job waits for the unload; cancel it there.
+        for _ in 0..<10_000 {
+            if case .loadingModel = app.queue.running?.phase { break }
+            await Task.yield()
+        }
+        app.queue.cancelCurrent()
+        _ = await unloading.value
+        #expect(await TestSupport.eventually { !app.queue.isWorking })
+        #expect(app.loaded == nil, "a cancelled job doesn't load the model it was waiting for")
+        #expect(app.queue.results.count == 1 && app.queue.message == nil)
+        await app.stopWorker()
+    }
+
+    @Test func unloadWaitsForTheQueue() async throws {
+        let (app, _) = try makeApp()
+        await app.startWorker()
+        app.queue.enqueue(try jobs(app, steps: 2))
+        #expect(await TestSupport.eventually { app.queue.results.count == 1 && !app.queue.isWorking })
+        app.queue.enqueue(try jobs(app, steps: 2))
+        await app.unload()  // Unload Model while a job is queued, before it reaches the worker
+        #expect(app.loaded != nil, "Unload is refused while jobs are queued or running")
+        #expect(await TestSupport.eventually { app.queue.results.count == 2 && !app.queue.isWorking })
+        #expect(app.queue.message == nil)
+        await app.stopWorker()
+    }
+
+    @Test func aCancelledDuplicateKeepsTheFinishedImagesMask() async throws {
+        let (app, output) = try makeApp()
+        await app.startWorker()
+        let model = try #require(app.model("qwen-image-2.1-turbo"))
+        let photo = output.appending(path: "photo.png")
+        try TestSupport.writePNG(width: 256, height: 256, to: photo)
+        app.edit.add([photo])
+        app.edit.prompt = "make it green"
+        app.edit.outputResolution = 512
+        app.edit.stepsOverride = 200
+        app.edit.beginStroke(at: CGPoint(x: 0.5, y: 0.5))
+        let job = try #require(try app.edit.makeJobs(model: model, lowRam: true, outputFolder: app.settings.outputFolder).first)
+        let mask = try #require(job.editParams?.maskPath)
+        // An image already finished under the same name (same second, same fixed seed) owns this mask.
+        try TestSupport.writePNG(width: 32, height: 32, to: URL(filePath: job.outputPath))
+        app.queue.enqueue([job])
+        #expect(await TestSupport.eventually { if case .step = app.queue.running?.phase { true } else { false } })
+        app.queue.cancelAll()
+        #expect(await TestSupport.eventually { !app.queue.isWorking })
+        #expect(FileManager.default.fileExists(atPath: mask), "the finished image's mask stays")
         await app.stopWorker()
     }
 

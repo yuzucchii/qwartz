@@ -77,6 +77,17 @@ enum TestSupport {
         guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }
     }
 
+    /// Polls until `value` returns something. Returns nil if it never did within `timeout`.
+    @MainActor
+    static func eventuallyValue<T>(within timeout: Duration = .seconds(10), _ value: () -> T?) async -> T? {
+        let deadline = ContinuousClock.now + timeout
+        while true {
+            if let found = value() { return found }
+            if ContinuousClock.now > deadline { return nil }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
     /// Polls until `condition` holds. Returns false if it never did within `timeout`.
     @MainActor
     static func eventually(within timeout: Duration = .seconds(15), _ condition: () -> Bool) async -> Bool {

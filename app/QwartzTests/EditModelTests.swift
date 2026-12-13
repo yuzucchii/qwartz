@@ -56,6 +56,39 @@ struct EditModelTests {
         #expect(form.references == Array(images.prefix(EditModel.maxReferences)))
     }
 
+    @Test func addTakesLocalFilesOnly() throws {
+        let form = EditModel()
+        form.add([try #require(URL(string: "https://example.com/cat.jpg"))])
+        #expect(form.references.isEmpty, "a web image dragged from a browser isn't a file the worker can open")
+    }
+
+    @Test func problemReadsEachReferenceOnce() throws {
+        let folder = try TestSupport.temporaryDirectory()
+        let urls = try (0..<3).map { try reference(64, 48, in: folder, name: "r\($0).png") }
+        var reads: [URL] = []
+        let form = EditModel(readSize: { url in
+            reads.append(url)
+            return WorkerImage.pixelSize(at: url)
+        })
+        form.add(urls)
+        form.prompt = "make it green"
+        for _ in 0..<5 { #expect(form.problem(for: qwen()) == nil) }
+        #expect(form.size(of: urls[0]) == CGSize(width: 64, height: 48))
+        #expect(reads.count == 3, "the form is checked on every redraw; headers are read once")
+        try FileManager.default.removeItem(at: urls[1])
+        #expect(form.problem(for: qwen())?.contains("can't be read") == true, "a deleted reference is still caught")
+    }
+
+    @Test func sizesFollowAnEditedReference() throws {
+        let url = try reference(64, 48)
+        let form = EditModel()
+        form.add([url])
+        #expect(form.size(of: url) == CGSize(width: 64, height: 48))
+        try TestSupport.writePNG(width: 30, height: 40, to: url)  // cropped and saved in place
+        try FileManager.default.setAttributes([.modificationDate: Date.now.addingTimeInterval(5)], ofItemAtPath: url.path)
+        #expect(form.size(of: url) == CGSize(width: 30, height: 40))
+    }
+
     @Test func maskRender() throws {
         let line = MaskStroke(points: [CGPoint(x: 0.1, y: 0.5), CGPoint(x: 0.9, y: 0.5)], width: 0.2, erases: false)
         let image = try #require(EditModel.renderMask([line], pixelSize: CGSize(width: 100, height: 50)))

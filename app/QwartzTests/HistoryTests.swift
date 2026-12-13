@@ -241,6 +241,42 @@ struct HistoryTests {
         #expect(store.items().map(\.imageURL) == [unplugged], "a drive that isn't plugged in doesn't erase History")
     }
 
+    @Test func aStoreThatCantOpenSaysSo() throws {
+        let blocker = try TestSupport.temporaryDirectory().appending(path: "not-a-folder")
+        try Data().write(to: blocker)
+        let store = HistoryStore.forApp(environment: [:], folder: blocker)
+        #expect(store.problem?.contains("this session") == true)
+        store.record(generateResult(try png(try TestSupport.temporaryDirectory(), "a.png")))
+        #expect(store.items().count == 1, "History still works for the session")
+        #expect(HistoryStore.forApp(environment: ["QWARTZ_HISTORY_IN_MEMORY": "1"]).problem == nil, "tests aren't a problem")
+    }
+
+    @Test func rowsBehindAMissingFolderAreKept() async throws {
+        let store = HistoryStore.inMemory()
+        let folder = try TestSupport.temporaryDirectory()
+        // The output folder is a link to a drive that isn't plugged in.
+        let link = folder.appending(path: "Qwartz")
+        try FileManager.default.createSymbolicLink(
+            at: link, withDestinationURL: URL(filePath: "/Volumes/QwartzTests-unplugged-\(UUID().uuidString)/Qwartz"))
+        let behindLink = link.appending(path: "2026-12-13/a.png")
+        store.record(generateResult(behindLink))
+        await store.removeMissing()
+        #expect(store.items().map(\.imagePath) == [behindLink.path])
+    }
+
+    @Test func trashingARowRemovedMeanwhileDoesNothing() async throws {
+        let store = HistoryStore(container: try HistoryStore.makeContainer(inMemory: true)) { _ in }
+        let app = AppModel(
+            settings: AppSettings(defaults: UserDefaults(suiteName: "QwartzTests-\(UUID())")!, environment: [:]), history: store)
+        let image = try png(try TestSupport.temporaryDirectory(), "a.png")
+        store.record(generateResult(image))
+        app.requestTrash(try #require(store.items().first))
+        try FileManager.default.removeItem(at: image)  // removed in Finder while the dialog is up
+        await store.removeMissing()
+        app.confirmTrash()
+        #expect(app.pendingTrash == nil && store.items().isEmpty && app.queue.message == nil)
+    }
+
     @Test func finishedJobsReachHistory() async throws {
         let app = AppModel(settings: AppSettings(defaults: UserDefaults(suiteName: "QwartzTests-\(UUID())")!, environment: [:]))
         let image = try png(try TestSupport.temporaryDirectory(), "gen.png")

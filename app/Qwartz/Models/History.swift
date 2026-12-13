@@ -61,11 +61,14 @@ final class HistoryItem {
 @MainActor
 final class HistoryStore {
     let container: ModelContainer
+    /// Set when the History file couldn't be opened: History then lasts for this session only.
+    let problem: String?
     private let trash: (URL) throws -> Void
     private var context: ModelContext { container.mainContext }
 
-    init(container: ModelContainer, trash: @escaping (URL) throws -> Void = HistoryStore.trashItem) {
+    init(container: ModelContainer, problem: String? = nil, trash: @escaping (URL) throws -> Void = HistoryStore.trashItem) {
         self.container = container
+        self.problem = problem
         self.trash = trash
     }
 
@@ -83,27 +86,29 @@ final class HistoryStore {
         return try ModelContainer(for: HistoryItem.self, configurations: configuration)
     }
 
-    /// `~/Library/Application Support/Qwartz/History.store`.
-    static func onDisk() throws -> HistoryStore {
-        let folder = URL.applicationSupportDirectory.appending(path: "Qwartz", directoryHint: .isDirectory)
+    static var defaultFolder: URL { URL.applicationSupportDirectory.appending(path: "Qwartz", directoryHint: .isDirectory) }
+
+    /// `History.store` in `folder` (`~/Library/Application Support/Qwartz` by default).
+    static func onDisk(folder: URL = defaultFolder) throws -> HistoryStore {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         return HistoryStore(container: try makeContainer(inMemory: false, url: folder.appending(path: "History.store")))
     }
 
-    static func inMemory() -> HistoryStore {
+    static func inMemory(problem: String? = nil) -> HistoryStore {
         // An in-memory SQLite store only fails if Core Data itself can't start.
-        HistoryStore(container: try! makeContainer(inMemory: true))
+        HistoryStore(container: try! makeContainer(inMemory: true), problem: problem)
     }
 
     /// The app's store: on disk, or in memory under tests (QWARTZ_HISTORY_IN_MEMORY=1) or if the file
-    /// can't be opened (History then lasts for this session only; the reason is logged).
-    static func forApp(environment: [String: String]) -> HistoryStore {
+    /// can't be opened (History then lasts for this session only, and `problem` says why).
+    static func forApp(environment: [String: String], folder: URL = defaultFolder) -> HistoryStore {
         guard environment["QWARTZ_HISTORY_IN_MEMORY"] != "1" else { return inMemory() }
         do {
-            return try onDisk()
+            return try onDisk(folder: folder)
         } catch {
             NSLog("Qwartz: History can't be opened, keeping it in memory: %@", String(describing: error))
-            return inMemory()
+            return inMemory(
+                problem: "History can't be saved, so it lasts for this session only (\(error.localizedDescription)).")
         }
     }
 
@@ -172,7 +177,8 @@ final class HistoryStore {
         return added
     }
 
-    /// Drops rows whose image is gone. Rows on a volume that isn't mounted (an unplugged drive) are kept.
+    /// Drops rows whose image is gone from a folder that's still there. When the folder itself is missing (an
+    /// unplugged drive, a link to one, a stale mount point) the rows are kept: Move to Trash removes them.
     func removeMissing() async {
         let paths = items().map(\.imagePath)
         let missing = await Task.detached(priority: .utility) { Set(paths.filter(Self.isGone)) }.value
@@ -185,10 +191,9 @@ final class HistoryStore {
 
     nonisolated private static func isGone(_ path: String) -> Bool {
         let files = FileManager.default
-        if files.fileExists(atPath: path) { return false }
-        let parts = URL(filePath: path).pathComponents  // ["/", "Volumes", "Drive", …]
-        if parts.count > 2, parts[1] == "Volumes", !files.fileExists(atPath: "/Volumes/" + parts[2]) { return false }
-        return true
+        var isFolder: ObjCBool = false
+        let folder = URL(filePath: path).deletingLastPathComponent().path
+        return !files.fileExists(atPath: path) && files.fileExists(atPath: folder, isDirectory: &isFolder) && isFolder.boolValue
     }
 
     /// Moves the image, its sidecar and its mask to the Trash, then deletes the row. If the image can't be

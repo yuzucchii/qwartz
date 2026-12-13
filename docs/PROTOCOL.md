@@ -23,7 +23,7 @@ Every message has `"v": 1`.
 
 | Kind | Commands | Behaviour |
 |---|---|---|
-| Immediate | `hello`, `models`, `stats`, `cancel` | Answered at once by the reader thread, even while work runs. |
+| Immediate | `hello`, `models`, `stats`, `cancel` | Answered at once by the reader thread, even while work runs. `models` scans the custom models folder on a thread of its own, so an immediate command sent after it may be answered first; match answers by `id`. |
 | Work | `download`, `load`, `unload`, `generate`, `edit` | One at a time. A work command sent while another is accepted and unfinished gets `error` with code `busy`. The **app owns the queue.** |
 | Shutdown | `shutdown` | Cancels the running work, waits for it to end, then answers `bye` and exits with code 0. |
 

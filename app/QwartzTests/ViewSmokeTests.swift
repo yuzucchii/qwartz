@@ -65,9 +65,10 @@ struct ViewSmokeTests {
         let window = NSWindow(
             contentRect: NSRect(x: -20000, y: -20000, width: 1200, height: 800), styleMask: [.titled], backing: .buffered,
             defer: false)
+        window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: ContentView().environment(app))
         window.orderFrontRegardless()
-        defer { window.orderOut(nil) }
+        defer { window.close() }
         #expect(await TestSupport.eventually { app.history.items().count == 1 })
         app.requestTrash(app.history.items()[0])
         #expect(await TestSupport.eventually(within: .seconds(5)) { window.attachedSheet != nil })

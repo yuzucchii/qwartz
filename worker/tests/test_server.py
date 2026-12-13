@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
 from conftest import make_model_folder
+from qwartz import registry
 
 
 def gen_args(out: Path, name: str = "a.png", **overrides) -> dict:
@@ -215,6 +217,24 @@ class TestConcurrency:
         assert not any(e["id"] == job and e["event"] == "done" for e in events), "stats waited for the job"
         assert message["mlx_active_gb"] > 0
         assert slow_worker.until_terminal(job)[-1]["event"] == "done"
+
+    def test_a_slow_models_scan_doesnt_hold_up_stats(self, worker, monkeypatch):
+        release = threading.Event()
+        real_scan = registry.scan_custom
+
+        def slow_scan(models_dir):
+            release.wait(5)
+            return real_scan(models_dir)
+
+        monkeypatch.setattr(registry, "scan_custom", slow_scan)
+        models_id = worker.send("models")
+        stats_id = worker.send("stats")
+        try:
+            first = worker.next_event()
+        finally:
+            release.set()
+        assert first["id"] == stats_id, "stats waited for the models scan"
+        worker.wait_for("models", models_id)
 
     def test_cancel_stops_between_steps_and_keeps_the_model(self, slow_worker, out):
         slow_worker.load()
