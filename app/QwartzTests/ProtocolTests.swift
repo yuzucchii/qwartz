@@ -129,6 +129,19 @@ struct ProtocolTests {
         #expect(extra.event == .unloaded)
     }
 
+    @Test func unreadableLinesKeepTheirIdAndWhetherTheyEndTheRequest() {
+        func salvage(_ text: String) -> EventLine.Salvage? { EventLine.Salvage.of(Data(text.utf8)) }
+        let progress = salvage(#"{"v":1,"id":"4","event":"progress","step":"one"}"#)
+        #expect(progress == EventLine.Salvage(id: "4", event: "progress") && progress?.isTerminal == false)
+        #expect(salvage(#"{"v":1,"id":"4","event":"download_progress","bytes":"many"}"#)?.isTerminal == false)
+        #expect(salvage(#"{"v":1,"id":"4","event":"done","path":5}"#)?.isTerminal == true)
+        // No readable event name: taken as terminal, so the request can't hang.
+        let nameless = salvage(#"{"v":1,"id":"4","event":7}"#)
+        #expect(nameless == EventLine.Salvage(id: "4", event: nil) && nameless?.isTerminal == true)
+        #expect(salvage(#"{"v":1,"id":4,"event":"done"}"#)?.id == nil)
+        #expect(salvage("[1,2]") == nil && salvage("not json") == nil)
+    }
+
     @Test func linesSplitOnlyOnNewlineBytes() throws {
         // The worker writes non-ASCII raw (ensure_ascii=False), so U+2028, U+2029 and U+0085 can appear inside a line.
         // (json.dumps escapes \r and \n, so those never appear raw.)

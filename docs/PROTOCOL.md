@@ -22,7 +22,7 @@ Every message has `"v": 1`.
 
 - A request has `"id"` (a non-empty string, chosen by the app and unique per worker session) and `"cmd"`. Every other key is a parameter. JSON `null` means "not given".
 - An event has `"event"` and `"id"`: the id of the request it answers, or `null` for unsolicited events (`stats` after work) and for errors about lines that had no usable id.
-- The app must ignore unknown event types and fields. The worker ignores unknown request fields.
+- The app must ignore unknown event types and fields. The worker ignores unknown request fields. One exception: a command that isn't work gets exactly one reply (`cancel` gets none), so an event of an unknown type that answers one fails that request in the app instead of leaving it to time out.
 - Paths are absolute POSIX paths. The app chooses every output path, and the worker creates missing parent folders.
 
 ## Concurrency

@@ -265,20 +265,12 @@ struct WorkerClientTests {
     @Test func anUnreadableReplyFailsItsRequest() async throws {
         let (client, _) = try await startedStub()
         defer { Task { await client.stop() } }
-        do {
-            _ = try await client.request(.models)
-            Issue.record("an unreadable models reply should fail the request")
-        } catch WorkerError.unexpectedReply(let what) {
-            #expect(what.hasPrefix("unreadable reply: "))
-            #expect(what.contains(#""bad""#))
-        }
+        await #expect(throws: WorkerError.unreadableReply) { try await client.request(.models) }
+        #expect(client.log.tail().contains { $0.hasPrefix("[qwartz] unreadable worker line: ") && $0.contains(#""bad""#) })
 
         // A work command whose terminal event can't be read must not leave the client busy.
-        do {
-            _ = try await client.request(.load(LoadParams(model: "z-image-turbo", lowRam: true)))
-            Issue.record("an unreadable loaded reply should fail the request")
-        } catch WorkerError.unexpectedReply(let what) {
-            #expect(what.hasPrefix("unreadable reply: "))
+        await #expect(throws: WorkerError.unreadableReply) {
+            try await client.request(.load(LoadParams(model: "z-image-turbo", lowRam: true)))
         }
         #expect(await client.state == .idle)
         guard case .unloaded = try await client.request(.unload) else {
@@ -291,12 +283,7 @@ struct WorkerClientTests {
         let (configuration, folder) = try stubConfiguration(arguments: ["--stub-bad-ready"])
         let client = WorkerClient(configuration: configuration)
         let started = ContinuousClock.now
-        do {
-            try await client.start()
-            Issue.record("start should fail on a ready it can't read")
-        } catch WorkerError.unexpectedReply(let what) {
-            #expect(what.hasPrefix("unreadable reply: "))
-        }
+        await #expect(throws: WorkerError.unreadableReply) { try await client.start() }
         #expect(ContinuousClock.now - started < .seconds(10), "fails at once, not after the ready timeout")
         #expect(await client.state == .stopped)
         #expect(await client.pid == nil)
@@ -307,11 +294,8 @@ struct WorkerClientTests {
         let (client, _) = try await startedStub()
         defer { Task { await client.stop() } }
         let started = ContinuousClock.now
-        do {
-            _ = try await client.request(.stats, timeout: .milliseconds(300))
-            Issue.record("the stub never answers stats")
-        } catch WorkerError.unexpectedReply(let what) {
-            #expect(what == "no reply to stats within 300 ms")
+        await #expect(throws: WorkerError.noReply(command: "stats", within: .milliseconds(300))) {
+            try await client.request(.stats, timeout: .milliseconds(300))
         }
         #expect(ContinuousClock.now - started < .seconds(2))
         guard case .unloaded = try await client.request(.unload) else {
@@ -324,7 +308,7 @@ struct WorkerClientTests {
         let folder = try TestSupport.temporaryDirectory()
         let (client, _) = try await startedStub()
         defer { Task { await client.stop() } }
-        await #expect(throws: WorkerError.unexpectedReply("no reply to generate within 200 ms")) {
+        await #expect(throws: WorkerError.noReply(command: "generate", within: .milliseconds(200))) {
             try await client.request(.generate(TestSupport.generate(into: folder)), timeout: .milliseconds(200))
         }
         // The worker is still running it, so the client doesn't claim to be free.
@@ -339,6 +323,73 @@ struct WorkerClientTests {
             Issue.record("the next work command should run")
             return
         }
+    }
+
+    @Test func anUnreadableProgressLineEndsItsJobWhenTheWorkerDoes() async throws {
+        let (client, _) = try await startedStub()
+        defer { Task { await client.stop() } }
+        let started = ContinuousClock.now
+        await #expect(throws: WorkerError.unreadableReply) {
+            try await client.request(.download(DownloadParams(model: "z-image-turbo")))
+        }
+        // The client cancelled the job, and its stream ended when the worker ended it (half a second after the
+        // cancel), not at once: so the next work command finds the worker free, not `busy`.
+        #expect(ContinuousClock.now - started >= .milliseconds(400))
+        #expect(await client.state == .idle)
+        guard case .unloaded = try await client.request(.unload) else {
+            Issue.record("the next work command should run")
+            return
+        }
+    }
+
+    @Test func anUnreadableLateEndOfATimedOutWorkCommandFreesTheClient() async throws {
+        let folder = try TestSupport.temporaryDirectory()
+        let (client, _) = try await startedStub()
+        defer { Task { await client.stop() } }
+        let params = EditParams(
+            prompt: "a red door", negativePrompt: nil, seed: 1, steps: nil, guidance: nil, references: [],
+            maskPath: nil, autoMask: nil, outputPath: folder.appending(path: "a.png").path)
+        await #expect(throws: WorkerError.noReply(command: "edit", within: .milliseconds(200))) {
+            try await client.request(.edit(params), timeout: .milliseconds(200))
+        }
+        await #expect(throws: WorkerError.busy) { try await client.send(.unload) }
+        // Its late `done` can't be read, but it still ends the job.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while await client.state != .idle, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(await client.state == .idle)
+        guard case .unloaded = try await client.request(.unload) else {
+            Issue.record("the next work command should run")
+            return
+        }
+    }
+
+    @Test func anUnknownReplyToANonWorkRequestFailsIt() async throws {
+        let (configuration, _) = try stubConfiguration(arguments: ["--stub-unknown-stats"])
+        let client = WorkerClient(configuration: configuration)
+        try await client.start()
+        defer { Task { await client.stop() } }
+        let started = ContinuousClock.now
+        do {
+            _ = try await client.request(.stats, timeout: .seconds(10))
+            Issue.record("an unknown reply to stats should fail the request")
+        } catch WorkerError.unexpectedReply(let what) {
+            #expect(what == #"an unknown "surprise" event"#)
+        }
+        #expect(ContinuousClock.now - started < .seconds(5), "fails at once, not after the timeout")
+    }
+
+    @Test func replyProblemsSayWhatHappenedAndWhatToDo() {
+        #expect(
+            WorkerError.noReply(command: "models", within: .seconds(30)).localizedDescription
+                == "The worker didn't answer models within 30 s. Restart the worker.")
+        #expect(
+            WorkerError.noReply(command: "stats", within: .milliseconds(1500)).localizedDescription
+                == "The worker didn't answer stats within 1.5 s. Restart the worker.")
+        #expect(
+            WorkerError.unreadableReply.localizedDescription
+                == "The worker sent a reply Qwartz can't read. Restart the worker; the worker log has the line.")
     }
 
     @Test func aMissingEnvironmentIsReportedBeforeLaunch() async throws {

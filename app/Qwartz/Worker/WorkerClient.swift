@@ -82,7 +82,12 @@ enum WorkerError: Error, Equatable, LocalizedError {
     case exited(WorkerExit)
     /// The worker answered with an `error` event.
     case failed(WorkerFailure)
+    /// A reply that decodes but doesn't fit the request: the wrong event, or one this app doesn't know.
     case unexpectedReply(String)
+    /// A command went unanswered for its time limit (`request(_:timeout:)`).
+    case noReply(command: String, within: Duration)
+    /// A line about the request that the app can't decode. The line itself is in the worker log.
+    case unreadableReply
 
     var errorDescription: String? {
         switch self {
@@ -92,13 +97,30 @@ enum WorkerError: Error, Equatable, LocalizedError {
         case .startTimedOut: "The worker didn't answer within the startup time limit."
         case .exited(let exit): exit.summary
         case .failed(let failure): failure.message
-        case .unexpectedReply(let what): "The worker sent an unexpected reply: \(what)."
+        case .unexpectedReply(let what):
+            "The worker sent a reply Qwartz didn't expect (\(what)). Restart the worker; the worker log has the details."
+        case .noReply(let command, let limit):
+            "The worker didn't answer \(command) within \(limit.brief). Restart the worker."
+        case .unreadableReply:
+            "The worker sent a reply Qwartz can't read. Restart the worker; the worker log has the line."
         }
     }
 }
 
+extension Duration {
+    /// "30 s", "300 ms", "1.5 s".
+    fileprivate var brief: String {
+        let milliseconds = Int((Double(components.seconds) * 1000 + Double(components.attoseconds) / 1e15).rounded())
+        if milliseconds < 1000 { return "\(milliseconds) ms" }
+        if milliseconds % 1000 == 0 { return "\(milliseconds / 1000) s" }
+        return "\(Double(milliseconds) / 1000) s"
+    }
+}
+
 /// A request in flight. `events` yields its events in order and ends after the terminal one. It throws
-/// `WorkerError.failed` for an `error` event and `WorkerError.exited` if the worker dies first.
+/// `WorkerError.failed` for an `error` event, `WorkerError.exited` if the worker dies first, and
+/// `WorkerError.unreadableReply` after a line about it that can't be read (for running work, once the worker
+/// has ended it).
 struct WorkerJob: Sendable {
     let id: String
     let events: AsyncThrowingStream<WorkerEvent, any Error>
@@ -138,6 +160,9 @@ actor WorkerClient {
     private var lastRequestNumber = 0
     private var pending: [String: AsyncThrowingStream<WorkerEvent, any Error>.Continuation] = [:]
     private var activeWork: String?
+    /// Running work that sent a line the app can't read: the client has cancelled it, drops its events, and
+    /// ends its stream with `unreadableReply` when the worker ends the job.
+    private var failing: Set<String> = []
     private var stopRequested = false
     private var exitStatus: (status: Int32, signaled: Bool)?
     private var outputClosed = false
@@ -191,6 +216,7 @@ actor WorkerClient {
         input = stdin.fileHandleForWriting
         ready = nil
         activeWork = nil
+        failing = []
         stopRequested = false
         exitStatus = nil
         outputClosed = false
@@ -305,15 +331,16 @@ actor WorkerClient {
     }
 
     /// Sends a command and waits at most `timeout` (nil: no limit) for its terminal event. On timeout it
-    /// throws `unexpectedReply` and stops waiting. A work command that timed out stays the active work until
-    /// the worker ends it or exits, because the worker is still running it.
+    /// throws `noReply` and stops waiting. A work command that timed out stays the active work until the
+    /// worker ends it or exits, because the worker is still running it.
     func request(_ command: WorkerCommand, timeout: Duration?) async throws -> WorkerEvent {
         let job = try send(command)
         guard let timeout else { return try await job.result() }
         do {
             return try await Self.result(of: job, within: timeout)
         } catch is TimedOut {
-            let error = WorkerError.unexpectedReply("no reply to \(command.name) within \(Self.describe(timeout))")
+            log.append("[qwartz] no reply to \(command.name) \(job.id) within \(timeout.brief)")
+            let error = WorkerError.noReply(command: command.name, within: timeout)
             abandon(job.id, with: error)
             throw error
         }
@@ -403,9 +430,25 @@ actor WorkerClient {
             notifier.yield(.event(decoded.event))
             return
         }
+        if failing.contains(id) {
+            // Work cancelled after a line the app couldn't read: its stream ends when the job does.
+            if decoded.event.isTerminal {
+                complete(id)
+                continuation.finish(throwing: WorkerError.unreadableReply)
+            }
+            return
+        }
         if case .error(let failure) = decoded.event {
             complete(id)
             continuation.finish(throwing: WorkerError.failed(failure))
+            return
+        }
+        if case .unknown(let name) = decoded.event, id != activeWork {
+            // A request that isn't work gets exactly one reply, so this is it (work can get events this app
+            // doesn't know before its terminal one, and ignores them).
+            log.append("[qwartz] unknown reply to request \(id): \(String(decoding: line.prefix(300), as: UTF8.self))")
+            complete(id)
+            continuation.finish(throwing: WorkerError.unexpectedReply("an unknown \"\(name)\" event"))
             return
         }
         continuation.yield(decoded.event)
@@ -415,17 +458,28 @@ actor WorkerClient {
         }
     }
 
-    /// A line that doesn't decode. If it carries the id of a request in flight, that request fails now:
-    /// waiting would hang it forever, and a hung work command would keep every later one `busy`.
+    /// A line that doesn't decode. A request it names fails with `unreadableReply` instead of waiting for a
+    /// line it can't read, which would hang it, and hung work would keep every later work command `busy`.
+    /// Running work whose line wasn't terminal is still going: the client cancels it and ends its stream when
+    /// the worker ends the job, so the caller's next work command finds the worker free.
     private func unreadable(_ line: Data, error: any Error) {
         log.append("[qwartz] unreadable worker line: \(String(decoding: line.prefix(300), as: UTF8.self)) (\(error))")
-        guard let id = EventLine.requestID(in: line), let continuation = pending[id] else { return }
-        let wasActiveWork = id == activeWork
+        guard let salvage = EventLine.Salvage.of(line), let id = salvage.id else { return }
+        let isActiveWork = id == activeWork
+        guard let continuation = pending[id] else {
+            // The end of a work command whose caller stopped waiting (a timeout): the worker is free again.
+            if isActiveWork, salvage.isTerminal { complete(id) }
+            return
+        }
+        // Cancelling work that has already ended does nothing (PROTOCOL.md, cancel), so a line taken as
+        // terminal only because its event can't be named still stops the job.
+        if isActiveWork, !failing.contains(id) { _ = try? send(.cancel(target: id)) }
+        if isActiveWork, !salvage.isTerminal {
+            failing.insert(id)
+            return
+        }
         complete(id)
-        // Nobody reads this job's events any more, so let the worker stop it too. Cancelling work that has
-        // already ended does nothing (PROTOCOL.md, cancel).
-        if wasActiveWork { _ = try? send(.cancel(target: id)) }
-        continuation.finish(throwing: WorkerError.unexpectedReply("unreadable reply: \(String(decoding: line.prefix(200), as: UTF8.self))"))
+        continuation.finish(throwing: WorkerError.unreadableReply)
     }
 
     /// Stops waiting for a request: its stream ends with `error`. A work command stays active (see
@@ -438,6 +492,7 @@ actor WorkerClient {
     /// job as soon as the stream ends finds the client idle (the worker guarantees the same).
     private func complete(_ id: String) {
         pending[id] = nil
+        failing.remove(id)
         if id == activeWork {
             activeWork = nil
             if state == .loading || state == .busy { setState(.idle) }
@@ -476,6 +531,7 @@ actor WorkerClient {
         input = nil
         ready = nil
         activeWork = nil
+        failing = []
         let waiting = pending
         pending = [:]
         log.append(expected ? "--- worker stopped ---" : "--- \(exit.summary) ---")
@@ -513,14 +569,6 @@ actor WorkerClient {
             guard let first = try await group.next() else { throw TimedOut() }
             return first
         }
-    }
-
-    /// "30 s", "300 ms", "1.5 s".
-    private static func describe(_ duration: Duration) -> String {
-        let milliseconds = Int((Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15).rounded())
-        if milliseconds < 1000 { return "\(milliseconds) ms" }
-        if milliseconds % 1000 == 0 { return "\(milliseconds / 1000) s" }
-        return "\(Double(milliseconds) / 1000) s"
     }
 }
 

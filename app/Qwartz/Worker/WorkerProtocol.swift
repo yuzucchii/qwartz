@@ -279,6 +279,10 @@ enum WorkerEvent: Sendable, Equatable {
         default: true
         }
     }
+
+    /// The wire names of the known events that aren't terminal; keep in step with `isTerminal`. The client uses
+    /// them for lines it can't decode (an unknown event always decodes, as `.unknown`).
+    static let nonTerminalNames: Set<String> = ["progress", "download_progress"]
 }
 
 /// One decoded line from the worker's stdout.
@@ -327,14 +331,35 @@ struct EventLine: Sendable, Equatable {
         return EventLine(id: header.id, event: event)
     }
 
-    private struct IDOnly: Decodable {
+    /// What can still be read from a line that `decode` rejects: its request id and event name, each when it
+    /// is a string. The client uses them to end that request instead of waiting forever.
+    struct Salvage: Decodable, Equatable {
         var id: String?
-    }
+        var event: String?
 
-    /// The request id of a line that `decode` can't read, if the line is a JSON object with a string `id`.
-    /// The client uses it to fail that request instead of waiting forever.
-    static func requestID(in line: Data) -> String? {
-        (try? JSONDecoder().decode(IDOnly.self, from: line))?.id
+        private enum CodingKeys: String, CodingKey { case id, event }
+
+        init(id: String?, event: String?) {
+            self.id = id
+            self.event = event
+        }
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            id = try? container.decode(String.self, forKey: .id)
+            event = try? container.decode(String.self, forKey: .event)
+        }
+
+        /// Nil when the line isn't a JSON object.
+        static func of(_ line: Data) -> Salvage? {
+            try? JSONDecoder().decode(Salvage.self, from: line)
+        }
+
+        /// Whether the line ended its request. A line without a readable event name counts as terminal:
+        /// waiting for another line could hang the request.
+        var isTerminal: Bool {
+            event.map { !WorkerEvent.nonTerminalNames.contains($0) } ?? true
+        }
     }
 }
 
