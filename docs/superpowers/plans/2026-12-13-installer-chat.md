@@ -92,7 +92,7 @@ App tests (`app/QwartzTests/`): `HubClientTests.swift`, `ModelLibraryTests.swift
     - `inspect --repo R [--revision REV] [--include P]… [--exclude P]… [--models-dir D]` → `{"event":"inspection",…Inspection}`.
     - `install --repo R --revision SHA --models-dir D [--name N] [--include P]… [--exclude P]…` → `{"event":"plan",…}`, then `{"event":"progress","done":int,"total":int,"bytes_per_s":float}`, then `{"event":"installed","path":str,"name":str,"bytes":int}` or `{"event":"paused","done":int,"total":int}`. A pause exits 0.
     - `whoami` → `{"event":"whoami","user":str|null,"source":"settings"|"login"|"none"}`.
-    - `parse --text T` → `{"event":"parsed","repo":str|null,"revision":str|null,"include":[…],"exclude":[…],"ignored":[str]}`.
+    - `parse` (the text on stdin, never in argv) → `{"event":"parsed","repo":str|null,"revision":str|null,"include":[…],"exclude":[…],"ignored":[str]}`.
   - **Errors:** `{"event":"error","code":C,"message":M}`, where C is one of `bad_request`, `not_found`, `gated`, `network`, `disk_full`, `already_installed`, `unsupported`, `download_failed` or `internal`.
   - **Object shapes** (field names exact):
     - **Classification:** `kind` (`chat|image|unsupported|check`), `reason`, `notes[]`, `base`, `bits`, `builtin`.
@@ -141,7 +141,7 @@ App tests (`app/QwartzTests/`): `HubClientTests.swift`, `ModelLibraryTests.swift
 **Interfaces:**
 - Produces:
   - `RepoFile(path: str, size: int)`.
-  - `RepoMeta(repo, sha: str|None, library: str|None, tags: tuple[str,...], pipeline_tag: str|None, gated: bool|str, files: tuple[RepoFile,...]|None, config: dict|None, license: str|None, downloads: int|None, likes: int|None, last_modified: str|None, params: int|None)`.
+  - `RepoMeta(repo, sha: str|None, library: str|None, tags: tuple[str,...], pipeline_tag: str|None, gated: str|None ("auto"/"manual"; the Hub's `false` becomes None), files: tuple[RepoFile,...]|None, config: dict|None, license: str|None, downloads: int|None, likes: int|None, last_modified: str|None, params: int|None)`.
   - `RepoMeta.from_api(d: dict) -> RepoMeta`, from a `/api/models` dict (list or info).
   - `Classification(kind: str, reason: str|None, notes: tuple[str,...], base: str|None, bits: int|None, builtin: str|None)` with `.to_json()`.
   - `classify_repo(meta: RepoMeta) -> Classification`.
@@ -165,10 +165,14 @@ App tests (`app/QwartzTests/`): `HubClientTests.swift`, `ModelLibraryTests.swift
   - `test_unknown_model_type_is_unsupported`: the reason equals `"mlx-lm 0.32.2 doesn't support model type 'nonesuch'."`.
   - `test_awq_is_chat_converted_at_load`: notes contain `"Converted at load, untested in Qwartz"`.
   - `test_search_meta_without_files_or_config_is_check`: `kind == "check"`.
+  - `test_supported_type_without_model_safetensors_is_unsupported`: `model_type` `llama`, files `weights.00.safetensors` and `config.json` → `kind == "unsupported"`, reason `"No model*.safetensors weights; mlx-lm 0.32.2 can't load this layout."` (PROTOCOL rule 6). A repo with known files, no mflux layout and no `model_type` → `unsupported` (rule 7).
+  - `test_gated_false_becomes_none`: `RepoMeta.from_api({"gated": False, …}).gated is None`; `"manual"` stays.
   - `test_mlx_lm_model_types_include_defaults_without_importing_mlx`: `{"qwen3_5", "phi3"} <= types` and `"mlx" not in sys.modules` after the call (run it in a subprocess with `-I`).
   - `test_identify_by_name_matches_registry_rules`: `"Qwen-Image-2.1-Heretic-mlx-4bit" → "qwen-image-2.1"`; a ControlNet name raises `NotIdentified`.
   - `test_inspect_folder_chat_complete` / `test_inspect_folder_chat_missing_shard`: index `weight_map` names `model-00002-of-00002.safetensors`, which is absent → `complete is False` and `missing == ("model-00002-of-00002.safetensors",)`.
   - `test_incomplete_markers_make_a_folder_incomplete`: `.cache/huggingface/download/x.safetensors.abc.incomplete` exists → `complete is False` and `problem == "Incomplete: 1 file still downloading or interrupted."`.
+  - `test_old_empty_marker_is_ignored_only_while_no_lock_is_held`: an empty marker with its mtime set two hours back (`os.utime`) → complete. The same marker while a child process holds an exclusive `flock` on `x.safetensors.lock` in that folder → incomplete.
+  - `test_chat_folder_without_model_safetensors_cannot_load`: `config.json` with `model_type: "llama"` and only `weights.00.safetensors` → `kind == "chat"` and `problem == "No model*.safetensors weights; mlx-lm 0.32.2 can't load this layout."`.
   - `test_inspect_folder_image_uses_component_indexes`: a component index naming a missing shard → incomplete. An empty `weight_map`, as in conftest's `make_model_folder`, → complete.
   - `test_install_record_sets_kind`: a record with `"kind":"chat","status":"complete"` wins over the name rules.
   - `test_fit_label_thresholds_16gb`: chat 5.04e9 on 16 GiB RAM / 12.7e9 → `"fits"`; 9e9 → `"tight"`; 13e9 → `"too_big"`; image peak_gb=15.0 → `"too_big"`; image peak_gb=6.6 → `"fits"`.
@@ -176,7 +180,8 @@ App tests (`app/QwartzTests/`): `HubClientTests.swift`, `ModelLibraryTests.swift
 - [ ] **Step 4: Implement `catalog.py`.**
   - **Classification:** the rules in spec A, "Classification", in order. `builtin` comes from matching `meta.repo` against `registry.MODELS` and `registry.CHAT_MODELS` checkpoints (Task 3 adds `CHAT_MODELS`; until then, guard with `getattr(registry, "CHAT_MODELS", {})`).
   - **`mlx_lm_model_types()`:** use `importlib.util.find_spec("mlx_lm")` to get the package folder, list `models/*.py` stems (minus `base`, `cache`, `rope_utils`, `switch_layers` and other non-model helpers that don't define `class Model`), and add the keys of `MODEL_REMAPPING` parsed from `mlx_lm/utils.py` with `ast`. Cache the result with `functools.cache`.
-  - **Chat folder:** `config.json` has a `model_type` in those types, and `model*.safetensors` exist.
+  - **Chat folder:** no mflux component layout, and `config.json` has a `model_type` in those types. Without top-level `model*.safetensors` it is a chat folder with the problem above.
+  - **Markers:** follow PROTOCOL `models`, Completeness: an empty marker over an hour old is ignored only while no `*.lock` in its folder is held (non-blocking `flock` on an `O_RDONLY` descriptor, released at once; never create a `.lock`).
   - **Image folder:** `transformer/`, `vae/` and `text_encoder/` exist, or the install record says image.
   - **Thresholds for `fit_label` (chat):** `fits` ≤ 0.5 × RAM, `tight` ≤ working set, else `too_big`. Image: `peak_gb*1e9` ≤ working set → `fits`, else `too_big`.
 - [ ] **Step 5: Make `registry._identify` call `catalog.identify_by_name`** for its name step, then run `uv run --frozen pytest -q`. Expected: all pass, including the existing `test_custom_models.py`.
@@ -253,20 +258,25 @@ App tests (`app/QwartzTests/`): `HubClientTests.swift`, `ModelLibraryTests.swift
 - [ ] **Step 1: Write the failing tests** (run `main([...])` in-process with `capsys`; use the `--fake` fixtures):
   - `test_search_emits_results_then_done`: `search --query qwen3.5 --limit 5` → n `result` events with `classification.kind`, then `done` with `count == n`.
   - `test_search_kind_chat_filters`: `--kind chat` leaves out `image` and `unsupported` results.
+  - `test_search_estimates_bytes_per_dtype`: the digiflow result has `bytes == 5950061024` (bits from the trimmed config or the name, group 64), `fit == "fits"` and `gated is None`; an mflux result's `fit` comes from its base's `peak_gb`.
   - `test_inspect_default_chat_model`: `sha == "6471ad9c…"`, `total_bytes` equals the summed fixture sizes minus the `*.py` files, `folder_name == "DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit"`, `fit == "fits"` (with `--ram-bytes 17179869184 --working-set-bytes 12713115648`, test-only flags), and `command == "hf download digiflow/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit --revision 6471ad9cbc5f4de34601d52380bfc0fabdfffc7f --exclude '*.py' --local-dir '<models>/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit'"`.
   - `test_inspect_honours_include_exclude`.
   - `test_inspect_unknown_repo_is_not_found_exit_1`.
-  - `test_scan_lists_installed_paused_and_builtins`: `chat_models` starts with the two built-ins; it covers a complete installed chat folder, a user symlink folder, a paused `.installing-x` with a record (and `pid_alive` false), and `builtin_image` `cached` taken from a monkeypatched `downloads.is_complete`.
+  - `test_scan_lists_installed_paused_and_builtins`: `chat_models` starts with the two built-ins; it covers a complete installed chat folder, a user symlink folder, a paused `.installing-x` with a record whose `pid` is a live process but whose `.qwartz-install.lock` nobody holds (`pid_alive` false), a second paused folder whose lock a child process holds (`pid_alive` true), and `builtin_image` `cached` taken from a monkeypatched `downloads.is_complete`.
   - `test_whoami_none_without_token_file` and `test_whoami_source_settings_when_HF_TOKEN_set` (fake backend, synthetic user).
   - `test_parse_pasted_variants`, a table:
     - `"digiflow/X"` → repo;
     - `"https://huggingface.co/digiflow/X/tree/main"` → repo;
     - `"hf download a/b --revision abc --include '*.json' --exclude '*.md' --local-dir ~/x --quiet"` → repo, revision, include and exclude, with `ignored == ["--local-dir ~/x", "--quiet"]`;
     - `"huggingface-cli download a/b"` → repo;
+    - `"HF_TOKEN=hf_<34 letters> hf download a/b --token=hf_<34 letters>"` → repo `a/b`, `ignored == ["HF_TOKEN=***", "--token=***"]`;
+    - `"hf download --repo-type dataset a/b"`, `"https://huggingface.co/datasets/a/b"` and `"https://huggingface.co/spaces/a/b"` → `bad_request`;
     - garbage → `bad_request`.
+  - `test_parse_reads_stdin`: `main(["parse"])` with `sys.stdin` monkeypatched to the text → `parsed`; `parse` takes no `--text` option.
   - `test_no_token_in_any_output`: with `HF_TOKEN=hf_test_secret`, no stdout or stderr line contains `hf_test_secret`.
 - [ ] **Step 2: Run `uv run --frozen pytest tests/test_hub.py -q`.** Expected: FAIL.
 - [ ] **Step 3: Implement `hub.py`.**
+  - **`parse`** reads its text from stdin to EOF (PROTOCOL `parse`), never from argv, and redacts token forms in `ignored`.
   - **Search** calls `list_models(search=Q, filter="mlx", sort=…, limit=…, expand=[downloads, likes, lastModified, library_name, pipeline_tag, tags, gated, safetensors, config])`; `updated` maps to `last_modified`.
   - **`whoami` source:** `settings` if `HF_TOKEN` is in the environment (the app sets it only from Settings, since all inherited token variables are stripped); `login` if `huggingface_hub.get_token()` finds the file; else `none`.
   - **Network errors** map to `network`; HTTP 401/403 to `gated`; 404 to `not_found`.
@@ -298,7 +308,11 @@ App tests (`app/QwartzTests/`): `HubClientTests.swift`, `ModelLibraryTests.swift
   - `test_progress_then_installed_and_renamed`: `done` is monotonic, the last progress has `done == total`, the `installed` path is `<models>/<name>`, the staging folder is gone, and the record says `complete`.
   - `test_sigterm_pauses_and_resume_fetches_only_missing`: the helper runs as a subprocess, gets SIGTERM after the first file, emits `paused` and exits 0. No `*.incomplete` is left. A second run downloads only the missing files (fake_hf logs which files it wrote).
   - `test_stdin_eof_pauses`: closing the helper's stdin mid-download → `paused`, and the fake hf process is gone (check with `os.kill(pid, 0)` → `ProcessLookupError`).
-  - `test_resume_stops_a_live_helper_first`: the record's pid is a live `sleep 60` process → it is terminated before the new hf starts.
+  - `test_stdin_that_is_not_a_pipe_is_not_watched`: the helper as a subprocess with `stdin=subprocess.DEVNULL` runs to `installed` (a run by hand must not pause at once).
+  - `test_resume_stops_a_live_helper_first`: a stand-in helper, a child started with `process_group=0` that takes an exclusive `flock` on `.installing-<name>/.qwartz-install.lock`, writes its pid there and sleeps → it is terminated (`child.wait(5) == -signal.SIGTERM`) before the new hf starts (fake hf logs its start time).
+  - `test_resume_never_signals_an_unrelated_pid`: the record's `pid` and the lock file's pid are a live `sleep 60` started with `process_group=0` that doesn't hold the lock → the install runs to `installed` and the `sleep` is still running.
+  - `test_lock_outlives_a_killed_helper`: SIGKILL the helper subprocess alone (`os.kill`, not `killpg`) mid-download → the staging lock is still held, because fake hf inherited it. A resume stops the orphaned fake hf (`killpg` on the dead helper's pid) and runs to `installed`.
+  - `test_leftover_incomplete_is_swept`: the staging folder holds its record and a non-empty `.cache/huggingface/download/x.safetensors.deadbeef.incomplete` from a "previous attempt" → resume → `installed`; the final folder holds no `*.incomplete` and no `.qwartz-install.lock`, `catalog.inspect_folder(final).complete is True`, and no progress `done` exceeds `total`.
   - `test_disk_full_refuses_before_starting`: monkeypatch `shutil.disk_usage` → `error` `disk_full`, and no hf is started.
   - `test_collision_names_by_author`: `<models>/<name>` exists with another repo's record → the final folder is `<name>--<author>`.
   - `test_already_installed_errors`.
@@ -308,9 +322,11 @@ App tests (`app/QwartzTests/`): `HubClientTests.swift`, `ModelLibraryTests.swift
 - [ ] **Step 3: Run them.** Expected: FAIL.
 - [ ] **Step 4: Implement `hub_install.py`.**
   - At start, `os.setpgid(0, 0)`, so the app can `killpg` the helper and its hf child together.
-  - A stdin-EOF watcher thread and a SIGTERM handler both set a stop Event. On stop: terminate the hf child, wait 3 s then kill it, delete this attempt's `.incomplete` files, emit `paused`, exit 0.
+  - **The install lock** exactly as PROTOCOL install, "The install lock": `flock` on `.qwartz-install.lock` before touching the staging folder, the pid written into it, hf started with `pass_fds=(lock_fd,)`. Liveness is the lock, never the record's pid. Put the probe and the stop rule in one function that `scan` (`pid_alive`) reuses.
+  - Delete every `*.incomplete` under `.cache/huggingface/download/` (at any depth) once the lock is held and before hf starts, and again after hf exits (0 or paused).
+  - A stdin-EOF watcher thread (only when `stdin`'s fd is a FIFO or socket: `stat.S_ISFIFO`/`S_ISSOCK` of `os.fstat(fd)`; not for `/dev/null`, a file, a terminal or an object without a real fd) and a SIGTERM handler both set a stop Event. On stop: terminate the hf child, wait 3 s then kill it, wait for it to exit, delete the `.incomplete` files, emit `paused`, exit 0.
   - Progress is `max(parsed stderr bytes, bytes on disk)`: on-disk bytes are files plus `.incomplete` under the staging folder, excluding `.cache` metadata files. It is emitted at most every 0.25 s.
-  - Completion: every planned file exists at its tree size. Then the record becomes `complete`, staging is renamed to final with `os.rename`, and `installed` is emitted.
+  - Completion: after the sweep, every planned file exists at its tree size. Then the record becomes `complete`, staging is renamed to final with `os.rename`, the lock file is deleted from the final folder, and `installed` is emitted.
   - A non-zero hf exit: the last `Error: …` line of stderr becomes the error message (`gated` if it contains "Access denied", `not_found` if it contains "not found", else `download_failed`). Staging is kept so the install can resume. Exit 1.
 - [ ] **Step 5: Run the tests**, then `uv run --frozen pytest -q`. Expected: all pass.
 - [ ] **Step 6: Commit:** `git add worker/src/qwartz/hub_install.py worker/src/qwartz/hub.py worker/tests/test_hub_install.py worker/tests/fake_hf.py && git commit -m "hub helper: install with staging, record-first resume, pause on SIGTERM or EOF"`
@@ -346,18 +362,18 @@ App tests (`app/QwartzTests/`): `HubClientTests.swift`, `ModelLibraryTests.swift
 
 **Interfaces:**
 - Produces:
-  - **Codable mirrors of the Task 1 shapes** (snake_case; decoded with `.convertFromSnakeCase`): `HubClassification`, `HubResult`, `HubInspection`, `HubInstalled`, `HubPaused`, `HubBuiltinImage`, `ChatModelInfo` (`key, label, repo, revision, bytes, folderName, thinking, tools, contextLimit, maxTokens, samplingThink: ChatSampling?, samplingPlain: ChatSampling, residentGb, role, custom, path, installed`), `HubScan` (`installed, paused, builtinImage, chatModels: [ChatModelInfo], chatUnusable: [UnusableModel]`), `HubPlan`, `HubPasted`, `HubWhoami`.
+  - **Codable mirrors of the Task 1 shapes** (snake_case; decoded with `.convertFromSnakeCase`): `HubClassification`, `HubResult`, `HubInspection`, `HubInstalled`, `HubPaused`, `HubBuiltinImage`, `ChatModelInfo` (`key, label, repo, revision, bytes, folderName, thinking, tools, contextLimit, maxTokens, samplingThink: ChatSampling?, samplingPlain: ChatSampling, residentGb, role, custom, path, installed`), `HubScan` (`installed, paused, builtinImage, chatModels: [ChatModelInfo], chatUnusable: [UnusableModel]`), `HubPlan`, `HubPasted`, `HubWhoami`. `gated` is `String?` (the helper sends `"auto"`, `"manual"` or null, never a Bool), and `fit` is `String?` in both `HubResult` and `HubInspection`; the fixtures are all ungated, so add one decode test with `"gated":"manual"`.
   - `enum HubEvent { scan, result, done(count), inspection, plan, progress(done: Int64, total: Int64, bytesPerSecond: Double), installed(path: String, name: String, bytes: Int64), paused(done: Int64, total: Int64), whoami, parsed, error(code: String, message: String), unknown(String) }` with `static func decode(_ line: Data) throws -> HubEvent`.
   - `enum HubError: Error, LocalizedError { failed(code: String, message: String), exited(Int32), launchFailed(String), noReply }`.
   - `struct HubConfiguration: Sendable { workerDirectory: URL; fixtures: URL?; hfCommand: String?; token: String?; baseEnvironment: [String:String] }`.
   - `struct HubRun: Sendable { let pid: Int32; let events: AsyncThrowingStream<HubEvent, any Error>; func cancel() }`. `cancel()` sends SIGTERM to the process group, then SIGKILL after 3 s.
   - `actor HubClient`, with `init(configuration:)` and:
-    - `func start(_ args: [String]) throws -> HubRun`;
+    - `func start(_ args: [String], input: Data? = nil) throws -> HubRun`: stdin is always a `Pipe`. With `input`, it is written and stdin closed; without, stdin stays open until the run ends (install pauses on its EOF);
     - `scan(modelsDir: URL) async throws -> HubScan`;
     - `search(query: String, kind: String, sort: String, limit: Int) async throws -> [HubResult]`;
     - `inspect(repo: String, revision: String?, include: [String], exclude: [String], modelsDir: URL) async throws -> HubInspection`;
     - `whoami() async throws -> HubWhoami`;
-    - `parse(_ text: String) async throws -> HubPasted`;
+    - `parse(_ text: String) async throws -> HubPasted`, which sends the text as `input`, never in argv;
     - `install(repo:sha:modelsDir:name:include:exclude:) throws -> HubRun`.
   - `protocol TokenStore: Sendable { func read() -> String?; func write(_ token: String?) throws }`; `FileTokenStore(url:)`, which writes with POSIX permissions 0600 and deletes the file on nil; and `MemoryTokenStore`.
   - `AppSettings`:
@@ -372,6 +388,7 @@ App tests (`app/QwartzTests/`): `HubClientTests.swift`, `ModelLibraryTests.swift
   - `installRunsToInstalled`: uses `fake_hf.py` via `QWARTZ_HF_COMMAND`, plus a plan file with 3 files of 200 KB. Progress events arrive, `installed` comes last, and the folder exists.
   - `cancelPausesTheInstall`: `run.cancel()` after the first progress → the stream yields `paused` and finishes. The staging folder stays.
   - `helperErrorBecomesHubError`: inspecting an unknown repo throws `.failed(code: "not_found", …)`.
+  - `parseSendsTheTextOnStdin`: `parse("hf download a/b --token=hf_" + 34 letters)` → `repo == "a/b"`, `ignored == ["--token=***"]`; the helper's argv holds no part of the text.
   - `tokenReachesOnlyTheHelperEnv`: `whoami` with `token: "hf_test"` → `source == "settings"`; with nil → not `"settings"`.
   - `fileTokenStoreIs0600`: `SettingsTests`.
 - [ ] **Step 2: Run them.** Expected: FAIL.
@@ -401,7 +418,7 @@ App tests (`app/QwartzTests/`): `HubClientTests.swift`, `ModelLibraryTests.swift
   - installs: `private(set) var installs: [Install]`, where `Install: Identifiable { id: UUID; repo; sha; name; state: .queued|.running(done,total,bps)|.failed(String) }`;
   - `var whoami: HubWhoami?`;
   - actions: `func search() async`; `func select(repo: String, revision: String? = nil, include: [String] = [], exclude: [String] = []) async`; `func submit(_ text: String) async`, which runs `parse` first when the text looks like a repo, URL or `hf download` line; `func refresh() async`;
-  - install control: `func install(_ inspection: HubInspection)`, which queues it (one runs at a time); `func cancel(_ id: UUID)`; `func resume(_ paused: HubPaused) async`; `func discard(_ paused: HubPaused) throws`, which trashes it; `func remove(_ item: HubInstalled) throws`, which only works when `installedByQwartz && !symlink`;
+  - install control: `func install(_ inspection: HubInspection)`, which queues it (one runs at a time); `func cancel(_ id: UUID)`; `func resume(_ paused: HubPaused) async`; `func discard(_ paused: HubPaused) async throws`, which first stops a live attempt by PROTOCOL's "The install lock" rule (non-blocking `flock` probe on `.qwartz-install.lock`, the pid read from that file, `killpg` only for a group leader or a dead leader's group, never the app's own group), then trashes it; `func remove(_ item: HubInstalled) throws`, which only works when `installedByQwartz && !symlink`;
   - quitting: `var runningInstall: Install?`; `func pauseAll() async`;
   - callbacks: `var onChange: (() -> Void)?`, called after an install finishes or something is removed, so `AppModel` refreshes the image worker's `models`;
   - built-in images: `func installBuiltinChat(_ key: String) async`, which selects the pinned repo and sha, then installs; `func downloadBuiltinImage(_ key: String)`, which asks `AppModel` to enqueue `Job.Work.download` (the image worker's `download` command; progress shows in the queue).
@@ -415,6 +432,7 @@ App tests (`app/QwartzTests/`): `HubClientTests.swift`, `ModelLibraryTests.swift
   - `removeRefusesSymlinksAndUserFolders`: throws for a symlink or a folder with no record.
   - `removeTrashesQwartzInstalls`: an injected `trash` closure records the URL.
   - `pauseAllPausesARunningInstall`.
+  - `discardStopsALiveAttemptOnly`: a stand-in process holding the staging folder's `.qwartz-install.lock` is stopped before the injected `trash` closure gets the URL; a record `pid` of a live process that doesn't hold the lock is never signalled.
   - `ViewSmokeTests` renders `.models` with an empty and a populated library, and `.chat` with a placeholder `Text` until Task 16.
 - [ ] **Step 2: Run them.** Expected: FAIL.
 - [ ] **Step 3: Implement `ModelLibrary` and `ModelsView`** after spec G "Models".
@@ -438,7 +456,8 @@ Run by the main session, not a subagent. Downloads: about 8.2 GB (both defaults)
   - Rerun it → it resumes and ends `installed`.
   - Record how smooth the progress was (the largest gap between changes in `done` during the 5.3 GB shard).
   - **If `done` stalls for more than 10 s while bytes are arriving**, switch the transfer to in-process `snapshot_download(local_dir=…)` with the tqdm hook from `downloads.py`, keeping the record, folder and command. Rerun Task 5's tests.
-- [ ] **Step 2:** Install Phi the same way, killing the helper with SIGKILL partway (a simulated app crash). Then `scan` shows it under Paused with `pid_alive: false`, and Resume completes it.
+- [ ] **Step 2:** Install Phi the same way, sending SIGKILL to the helper's process group partway (a simulated crash or power loss, which leaves `hf`'s `.incomplete` behind). Then `scan` shows it under Paused with `pid_alive: false`, and Resume completes it: the installed folder holds no `*.incomplete`, and `scan` calls it usable.
+  - A run by hand like Step 1's has stdin that isn't a pipe, so the helper doesn't watch it (PROTOCOL install, Pause); only SIGTERM pauses it.
 - [ ] **Step 3:** `hub scan` lists both as `installed_by_qwartz`, `usable`, with `builtin` set. Then `grep -r "hf_" ~/Library/Logs/Qwartz/ || true` must find nothing token-like.
 - [ ] **Step 4:** Record the timings, gaps and sizes in RECON §17 "Measured". Update CLAUDE.md: the status (M7 done), the layout (hub helper, catalog, Models screen), and the commands (`python -m qwartz.hub …`).
 - [ ] **Step 5: Commit:** `git commit -am "Milestone 7: model installer with Hugging Face search"`

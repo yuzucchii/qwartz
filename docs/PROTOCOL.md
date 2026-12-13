@@ -75,11 +75,13 @@ This is the image worker's table. The chat worker's is in [Chat worker](#chat-wo
 - `guidance: false` means the model runs without CFG. The app must then send `guidance: null` and no negative prompt.
 - The first checkpoint is the default. `cached` says whether its weights are complete on disk.
 - `resident_gb` and `peak_gb` are the model's measured MLX memory between jobs and at its peak, in GB (RECON §8), or null when unknown. A custom model has its base's figures. The app uses them for the memory rule and the hub helper for the fit label.
-- **Custom models** come from the folder in `ready.models_dir`, scanned again on every `models` request. Each folder in it, or symlink to a folder, is one candidate; hidden entries (such as `.installing-*` staging folders) and files are ignored. A folder that holds a **chat model** belongs to the chat worker and appears in neither list: a `config.json` whose `model_type` mlx-lm runs plus `model*.safetensors` files, or a complete `.qwartz-install.json` that says `"kind": "chat"`. A usable image folder is listed with key `custom:<folder name>`, `custom: true`, `base` (the built-in model it was made from) and that model's rules (sizes, steps, guidance, modes). Its one checkpoint is its own folder (resolved through symlinks), with `bits` from the saved quantization and `bytes` the size of its `.safetensors` files. Built-in models have `custom: false` and `base: null`.
+- **Custom models** come from the folder in `ready.models_dir`, scanned again on every `models` request. Each folder in it, or symlink to a folder, is one candidate; hidden entries (such as `.installing-*` staging folders) and files are ignored. A folder that holds a **chat model** belongs to the chat worker and appears in neither list: a folder without mflux's component layout whose `config.json` has a `model_type` mlx-lm runs, or a complete `.qwartz-install.json` that says `"kind": "chat"`. It needs `model*.safetensors` files at its top to load (mlx-lm reads nothing else, `utils.py:449`); without them it is a chat folder that can't load, and the hub helper's `scan` lists it in `chat_unusable` with "No model*.safetensors weights; mlx-lm 0.32.2 can't load this layout." A usable image folder is listed with key `custom:<folder name>`, `custom: true`, `base` (the built-in model it was made from) and that model's rules (sizes, steps, guidance, modes). Its one checkpoint is its own folder (resolved through symlinks), with `bits` from the saved quantization and `bytes` the size of its `.safetensors` files. Built-in models have `custom: false` and `base: null`.
 - How the base is found, first match wins: `qwartz.toml` in the folder (`base = "<registry key>"`, optional `label = "…"`); `mflux_model.json` (`base_model`, else `model_name` when it is a registry key or one of its aliases, compared without case and with spaces or underscores read as hyphens); a complete `.qwartz-install.json` with a non-null `base` (written by the hub helper's `install`); then the folder name (a ControlNet name is unusable before this search), searched for mflux's names for each model (`qwen-image-2.1-turbo`, `qwen-image-2.1`, `z-image-turbo` and their aliases; turbo names win).
 - A candidate that can't run is listed in `unusable` with a `problem` written for the user: base unknown, a family Qwartz doesn't run yet (including ControlNet variants: "ControlNet" in the entry's name or, for a symlink, its target's name, however it's spelled; or an `mflux_model.json` whose `model_name` isn't a model Qwartz knows, in any of its spellings), missing weights (`transformer`, `vae` or `text_encoder` without `.safetensors`), an incomplete download (below), a bad `qwartz.toml`, or a symlink to a missing folder. `unusable` is `[]` when there is nothing to report, including when the folder doesn't exist.
 - **Completeness** applies to every folder, whoever put it there, and the chat worker and the hub helper's `scan` use the same rules (`catalog.inspect_folder`):
-  - `*.incomplete` files under the folder's `.cache/huggingface/download/` mean an `hf download` is running or was interrupted: "Incomplete: 1 file still downloading or interrupted." ("2 files", and so on). An **empty** `.incomplete` file last modified more than an hour ago doesn't count. It is a leftover from an attempt that ended long ago (a working folder on this Mac holds eight of them, RECON §17), and the shard checks below still catch a file that never arrived.
+  - `*.incomplete` files under the folder's `.cache/huggingface/download/` (at any depth) mean an `hf download` is running or was interrupted: "Incomplete: 1 file still downloading or interrupted." ("2 files", and so on).
+  - One kind doesn't count: an **empty** `.incomplete` file last modified more than an hour ago, **while no `*.lock` file in the same folder is held**. Age alone doesn't show that a download ended: a live xet download can keep its marker empty, at its start time, for the whole transfer (RECON §17). huggingface_hub holds a file's `.lock` for its whole download (`file_download.py:1503`), so a free lock means no download of that folder is running. "Held" is tested with a non-blocking `flock` on a read-only descriptor, released at once; a missing `.lock` counts as free. Such a marker is a leftover from an attempt that ended (a working folder on this Mac holds eight of them, RECON §17), and the shard checks below still catch a file that never arrived.
+  - This is a heuristic. A live download by a tool that doesn't hold those locks, of a file no index names, reads as complete once its empty marker is an hour old.
   - An image folder needs every shard named in each component's `model.safetensors.index.json`, where there is one. A chat folder needs every file named in `model.safetensors.index.json`'s `weight_map`, or a single `model.safetensors`. Otherwise: "Incomplete: 2 files missing (interrupted download?)" ("1 file missing", and so on). An index with an empty `weight_map` names nothing.
 
 ### download
@@ -283,7 +285,7 @@ The next `chat` in that tool loop sends the whole transcript again, now ending w
 |---|---|---|
 | `model` | string, required | the loaded model's key. With no model loaded, or another one: `not_loaded` |
 | `messages` | non-empty list, required | the whole transcript, oldest first (next table). The app owns it; between requests the worker keeps only the prompt cache |
-| `tools` | list or null | OpenAI-style function objects, passed to the chat template unchanged (keys included). Only for models with tool calling (`chat_models[].tools`); otherwise `unsupported` |
+| `tools` | list or null | OpenAI-style function objects, passed to the chat template unchanged (keys included). Only for models with tool calling (`chat_models[].tools`); otherwise `unsupported`. An empty list counts as null, for every model |
 | `think` | bool, default false | passed to the template as `enable_thinking` on every request. No effect on a model without thinking |
 | `sampling` | object or null | `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repetition_penalty`, each a number or null. A null or missing key takes the model's default for this `think` (`sampling_think` or `sampling_plain`) |
 | `max_tokens` | int 1 … 32768, required | cap on generated tokens, reasoning included |
@@ -310,7 +312,7 @@ Events, in order:
 | event | fields | meaning |
 |---|---|---|
 | `prompt_progress` | `done`, `total` | prefill progress in tokens, counting only the part of the prompt that isn't in the prompt cache. It starts at 0 and ends at `done == total`. mlx-lm reports every 2048 tokens |
-| `chat_delta` | `channel` (`reasoning` or `answer`), `text` | the reply as it is generated. A channel's texts, joined, are that channel's full text. The think markers and tool-call markup never appear in it |
+| `chat_delta` | `channel` (`reasoning` or `answer`), `text` | the reply as it is generated. A channel's texts, joined, are that channel's full text. The think markers never appear in it, and neither does tool-call markup outside the reasoning (inside it, markers are plain reasoning text; see Reasoning below) |
 | `tool_call` | `call_id`, `name`, `arguments` (object) | a tool call that parsed. `call_id` is unique within the worker session; the app uses it as the call's `id` and as the result's `tool_call_id` |
 | `tool_call_error` | `raw`, `reason` | a tool call that didn't parse: `raw` is the model's text from the start marker on, `reason` is the parser's message |
 | `chat_done` | `finish_reason`, `prompt_tokens`, `generation_tokens`, `prompt_tps`, `generation_tps`, `peak_memory` | terminal. The counts are ints. The speeds (tokens per second) and `peak_memory` (GB, `mx.get_peak_memory()`) are numbers, or null when there is nothing to measure |
@@ -385,7 +387,7 @@ These codes apply to both workers. The hub helper has its own list ([Hub helper]
 | `download_failed` | network or Hugging Face error |
 | `disk_full` | not enough free space for a download |
 | `oom` | an allocation failure the worker caught. If macOS kills the process instead, the app sees the process exit |
-| `unsupported` | chat worker: `tools` sent for a model without tool calling, or a model folder that needs custom code (`model_file` in `config.json`) |
+| `unsupported` | chat worker: a non-empty `tools` sent for a model without tool calling, or a model folder that needs custom code (`model_file` in `config.json`) |
 | `too_big` | chat worker: the model can't fit this Mac's GPU working set, so `load` is refused rather than swapping for minutes |
 | `context_full` | chat worker: the prompt is longer than `context_limit`. The event also carries `prompt_tokens` and `limit` (ints) |
 | `internal` | anything else |
@@ -409,6 +411,7 @@ The hub helper feeds the Models screen and the Chat screen's model list. It list
 - The app launches it like a worker: the venv's python directly, never a shell or `uv`.
 - **stdout:** one JSON object per line, `{"event": …, …}`, `\n`-terminated, flushed per line, written with `ensure_ascii=False`. There is no `v` and no `id`. The helper protects stdout the way the workers do, so only events reach it.
 - **stderr:** logs only. The helper never logs its environment, request headers or a token.
+- **stdin:** read only by `parse` (the pasted text) and watched only by `install` (EOF pauses it). Other commands ignore it.
 - **Exit status:** 0 on success, a paused install included. 1 after an `error` event, which is then the last line. A usage error (an unknown command or option) exits 2 with argparse's message on stderr and no event. Any other exit is a crash.
 - **Process group:** run as a program, the helper makes itself a process-group leader at start (`setpgid(0, 0)`). The app stops a run with SIGTERM to that group, then SIGKILL after 3 s, which also reaches `hf`.
 - **Token:** huggingface_hub's own order applies: `HF_TOKEN`, else the token file from `hf auth login`. The app strips `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN` and `HUGGING_FACE_API` from the helper's environment and adds back only the Settings token, as `HF_TOKEN`. A token never appears in argv, stdout or stderr.
@@ -426,7 +429,7 @@ The hub helper feeds the Models screen and the Chat screen's model list. It list
 
 | code | meaning |
 |---|---|
-| `bad_request` | a bad argument, or pasted text that isn't a repo id, a Hugging Face link or an `hf download` line |
+| `bad_request` | a bad argument, or pasted text that isn't a repo id, a Hugging Face link or an `hf download` line, or that names a dataset or a Space |
 | `not_found` | no such repo or revision (a private repo without access looks the same) |
 | `gated` | the repo needs approval, or a token with access (HTTP 401 or 403) |
 | `network` | Hugging Face couldn't be reached |
@@ -461,6 +464,10 @@ The rules, first match wins:
    Separately, a `vision_tower` in the weights or a `*ForConditionalGeneration` architecture adds the note "Vision part unused".
 4. A `model_type` mlx-lm doesn't implement: unsupported, "mlx-lm 0.32.2 doesn't support model type 'X'."
 5. Only `.bin` or `.pth` weights: unsupported, "PyTorch-only weights."
+6. A `model_type` mlx-lm implements, with the file list known but no `model*.safetensors` at the top of the repo (older layouts such as `weights.00.safetensors` or `consolidated.safetensors`, or adapters only): unsupported, "No model*.safetensors weights; mlx-lm 0.32.2 can't load this layout." mlx-lm loads only `model*.safetensors` (`utils.py:449`).
+7. Anything else: `check` while the file list or `config.json` is unknown (a search result), else unsupported, "Qwartz can't tell how to run this repo: it has neither mflux's layout nor a config.json model_type."
+
+In a search result, which has no file list, rule 3 takes any safetensors weights (the Hub's `safetensors` field) for `model*.safetensors`; `inspect` applies it exactly. So every repo gets a kind.
 
 **Result**, one per search hit:
 
@@ -471,10 +478,10 @@ The rules, first match wins:
 | `last_modified` | string or null | ISO 8601 |
 | `library` | string or null | as the Hub reports it, which is unreliable (some MLX repos say `transformers`) |
 | `pipeline_tag` | string or null | |
-| `gated` | `false`, `"auto"` or `"manual"` | |
+| `gated` | `"auto"`, `"manual"` or null | null when the repo isn't gated. The Hub says `false` then; the helper turns that into null, so the field has one type |
 | `params` | int or null | the Hub's safetensors parameter count (for MLX-quantized repos it counts unpacked parameters) |
-| `bytes` | int or null | an estimate of the weights' size from `params` and the config's quantization (RECON §17); null when it can't be estimated |
-| `fit` | string or null | from `bytes`; null when `bytes` is |
+| `bytes` | int or null | an estimate of the weights' size from the Hub's per-dtype counts (`safetensors.parameters`, RECON §17): `U32` × (bits / 8 + 4 / group size), plus `BF16` and `F16` × 2, plus `F32` × 4. The bits and group size come from the config's `quantization` or `quantization_config`; without bits there, from a `<n>bit` in the repo name; the group size defaults to 64, mlx-lm's. Null when there are no counts, when `U32` appears with the bits unknown, or when any other dtype appears |
+| `fit` | string or null | chat (and `check`): from `bytes`, null when `bytes` is. Image: from the base's `peak_gb`, null when the base is unknown. Unsupported: null |
 | `classification` | Classification | preliminary |
 
 **Inspection**:
@@ -487,9 +494,9 @@ The rules, first match wins:
 | `files` | list of `{"path","size"}` | what `install` would fetch, after the patterns and the `*.py` exclusion |
 | `total_bytes` | int | their sum |
 | `folder_name` | string | the folder it would install to (see install) |
-| `fit` | string | for this Mac |
+| `fit` | string or null | for this Mac. A chat model: from the weights' exact size (the `.safetensors` files in `files`). An image model: from its base's `peak_gb`, null when the base is unknown. Unsupported: null |
 | `license` | string or null | from the model card |
-| `gated` | `false`, `"auto"` or `"manual"` | |
+| `gated` | `"auto"`, `"manual"` or null | as in Result |
 | `command` | string | the exact `hf download` line, with the final folder (see install) |
 
 **Installed**, one per entry of the models folder (hidden entries and files skipped):
@@ -517,7 +524,7 @@ The rules, first match wins:
 | `repo`, `sha` | string or null | from its record. Null when the record is missing or unreadable; then it can only be discarded |
 | `done_bytes` | int | the planned files already present at their full size (what Resume keeps) |
 | `total_bytes` | int | all planned files |
-| `pid_alive` | bool | the record's pid is a running process: a helper from that attempt may still be writing |
+| `pid_alive` | bool | the staging folder's install lock is held (see install, "The install lock"): a helper from that attempt, or an `hf` that outlived it, is still writing. The record's `pid` isn't consulted, since pids are reused |
 
 **BuiltinImage**, one per built-in image model: `key`, `label`, `repo` (its default checkpoint), `bytes`, and `cached` (complete in the Hugging Face cache, by the worker's manifest, `downloads.is_complete`).
 
@@ -580,7 +587,7 @@ python -m qwartz.hub search --query Q [--kind any|chat|image] [--sort downloads|
 
 ```json
 {"event":"result","repo":"digiflow/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit","downloads":6850,"likes":…,"last_modified":"…",
- "library":"mlx","pipeline_tag":"text-generation","gated":false,"params":9409813744,"bytes":5293020231,"fit":"fits",
+ "library":"mlx","pipeline_tag":"text-generation","gated":null,"params":9409813744,"bytes":5950061024,"fit":"fits",
  "classification":{"kind":"chat","reason":null,"notes":["Vision part unused"],"base":"qwen3_5","bits":4,"builtin":"deepseek-v4-qwen3.5-9b"}}
 {"event":"done","count":1}
 ```
@@ -601,7 +608,7 @@ python -m qwartz.hub inspect --repo R [--revision REV] [--include P]… [--exclu
 {"event":"inspection","repo":"digiflow/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit","sha":"6471ad9cbc5f4de34601d52380bfc0fabdfffc7f",
  "classification":{"kind":"chat","reason":null,"notes":["Vision part unused"],"base":"qwen3_5","bits":4,"builtin":"deepseek-v4-qwen3.5-9b"},
  "files":[{"path":"config.json","size":3874},…],"total_bytes":5975599072,
- "folder_name":"DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit","fit":"fits","license":"apache-2.0","gated":false,
+ "folder_name":"DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit","fit":"fits","license":"apache-2.0","gated":null,
  "command":"hf download digiflow/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit --revision 6471ad9cbc5f4de34601d52380bfc0fabdfffc7f --exclude '*.py' --local-dir '/Users/me/.config/qwartz/models/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit'"}
 ```
 
@@ -634,18 +641,23 @@ or, when paused (exit 0):
 - **Arguments.** `--revision` must be the full 40-character commit sha from `inspect`; anything else gets `bad_request`. `--name` defaults to the repo's name. If a folder of that name already holds **another** repo (by its record, or, without one, by a `.cache/huggingface` commit that isn't this sha), the name becomes `<name>--<author>`.
 - **The command that runs** is `<venv python> -m huggingface_hub.cli.hf download R --revision SHA [--include 'P']… [--exclude 'P']… --exclude '*.py' --local-dir '<D>/.installing-<name>' --format json`. `plan.command` and `inspect`'s `command` show the same line with `hf` for the interpreter, the final folder for the staging folder, and no `--format json`. Patterns and the folder are always single-quoted (POSIX shell quoting). `QWARTZ_HF_COMMAND` (a JSON list, tests only) replaces `<venv python> -m huggingface_hub.cli.hf`.
 - **The child's environment** is the helper's own plus `TQDM_POSITION=-1` (byte progress bars on a pipe), `HF_HUB_DISABLE_PROGRESS_BARS=0` and `HF_HUB_DISABLE_UPDATE_CHECK=1`, without `AI_AGENT`, `AGENT`, `CLAUDECODE` and `CLAUDE_CODE` (agent detection, RECON §17). Pinned to a full sha, `hf` writes nothing into the Hugging Face cache.
+- **The install lock.** `.qwartz-install.lock`, at the top of the staging folder, tells a running attempt from a dead one. The record's `pid` can't: a paused folder can wait through reboots, pids are reused, and on macOS every app launchd starts leads its own process group, so signalling a stale pid could stop an unrelated app.
+  - The helper takes an exclusive `flock` on the lock file before it changes anything else in the staging folder, then at once truncates it and writes its pid (decimal, then `\n`). It holds the lock until it exits. `hf` inherits the descriptor (`pass_fds`), so the lock stays held while either of them runs, including an `hf` that outlived a SIGKILLed helper.
+  - **Live** means the lock file exists and a non-blocking exclusive `flock` on it fails. `scan`'s `pid_alive` is this test.
+  - **Stopping a live attempt** (the helper on Resume, the app on Discard). Read the pid P from the lock file; while it is empty, the holder has only just taken the lock, so read again for up to 1 s. Never signal the caller itself or the caller's own process group. If P leads its process group (`getpgid(P) == P`), or no process P exists (its group can live on in an `hf` that outlived it, and a pid isn't reused while a group of that number exists), send SIGTERM to group P with `killpg`, ignoring `ESRCH`. Otherwise send it to P alone. The attempt has stopped once the lock can be taken. If it can't be within 3 s, send SIGKILL the same way and wait up to 2 s more. If the lock is still held, or the file never shows a pid, the result is `internal`: "An earlier install of <name> is still running and couldn't be stopped."
+  - After the final rename, the helper deletes the lock file from the final folder. A paused or failed attempt leaves it in the staging folder, unlocked.
 - **Order:**
   1. The repo is classified from its tree and `config.json`. A repo that is `unsupported`, or a built-in image model, gets `unsupported`.
   2. If the final folder exists, the result is `already_installed`.
-  3. If the staging folder exists, its record must be for the same repo and sha. If not, the result is `bad_request` ("Another install is paused in .installing-<name>; resume or discard it first."). If its record's pid is a live process other than this one, that process group gets SIGTERM, then SIGKILL after 3 s, before going on, so two `hf` never share a folder.
-  4. The volume holding `D` needs the missing bytes plus 2 GiB free; otherwise the result is `disk_full`, and nothing has been written or started.
-  5. The record is written into the staging folder (`status: "installing"`, this helper's pid), then `plan` is sent, then `hf` starts.
+  3. If the staging folder exists, its record must be for the same repo and sha. If not (or the record is missing or unreadable), the result is `bad_request` ("Another install is paused in .installing-<name>; resume or discard it first."). Then the helper takes the install lock, first stopping a live attempt (above), so two `hf` never share a folder.
+  4. The volume holding `D` needs the missing bytes plus 2 GiB free; otherwise the result is `disk_full`, and nothing has been started or downloaded.
+  5. A new staging folder is created and its lock taken. Every `*.incomplete` under its `.cache/huggingface/download/` is deleted: none can belong to a live download while this helper holds the lock, and `hf` never sweeps the ones a killed attempt left (RECON §17). Then the record is written (`status: "installing"`, this helper's pid), `plan` is sent, and `hf` starts.
 - **Progress.** `done` is the larger of the bytes `hf` reports on stderr (tqdm) and the bytes in the staging folder (finished files plus `*.incomplete`, without other `.cache` files). It never goes down, `total` is `total_bytes`, and the event comes at most every 0.25 s. `bytes_per_s` is the recent rate.
-- **Completion.** When every planned file is present at its tree size, the record becomes `complete` (with `finished`), the staging folder is renamed to `<D>/<name>`, and `installed` is sent. `hf` exiting 0 with files missing or the wrong size gets `download_failed`.
+- **Completion.** When `hf` exits 0, the helper deletes every `*.incomplete` still under `.cache/huggingface/download/` (none is live once `hf` has exited), then checks that every planned file is present at its tree size. If so, the record becomes `complete` (with `finished`), the staging folder is renamed to `<D>/<name>`, and `installed` is sent. `hf` exiting 0 with files missing or the wrong size gets `download_failed`.
 - **Failure.** If `hf` exits non-zero, its last `Error: …` line on stderr becomes the message. The code is `gated` if the line says "Access denied", `not_found` if it says "not found", and `download_failed` otherwise. The staging folder is kept, and the helper exits 1.
-- **Pause.** SIGTERM to the helper, or **EOF on its stdin**, pauses the install. That happens when the app quits or dies, so the app keeps the helper's stdin open for the whole install. The helper then:
-  1. stops `hf` (SIGTERM, then SIGKILL after 3 s);
-  2. deletes this attempt's `*.incomplete` files and keeps the finished files and the record, since `hf` resumes per file;
+- **Pause.** SIGTERM to the helper pauses the install, and so does **EOF on its stdin** when stdin is a pipe or a socket (`S_ISFIFO` or `S_ISSOCK` on fd 0). The app always passes a pipe and keeps it open for the whole install, so the helper pauses when the app quits or dies. With `/dev/null`, a file or a terminal as stdin (a run by hand), the helper doesn't watch stdin, and only SIGTERM pauses it. The helper then:
+  1. stops `hf` (SIGTERM, then SIGKILL after 3 s) and waits for it to exit;
+  2. deletes every `*.incomplete` under `.cache/huggingface/download/` (none is live now) and keeps the finished files, the record and the lock file, since `hf` resumes per file;
   3. sends `paused` with `done` (the bytes of finished files) and `total`, and exits 0.
 - **The install record**, `.qwartz-install.json` at the top of the staging and then the final folder:
 
@@ -655,8 +667,8 @@ or, when paused (exit 0):
    "started":"2026-12-13T10:00:00Z","finished":null}
   ```
 
-  `files` maps each planned path to its size. `status` becomes `"complete"` and `finished` a time when the install completes. A complete record decides the folder's kind and base in every scan.
-- **What the app may delete.** It moves to the Trash only an `installed` entry with `installed_by_qwartz: true` and `symlink: false`, after a confirmation that names it and its size, and a paused install's staging folder (Discard), after stopping a live helper. It never changes the user's own folders or links.
+  `files` maps each planned path to its size. `status` becomes `"complete"` and `finished` a time when the install completes. A complete record decides the folder's kind and base in every scan. `pid` is for logs only: whether an attempt still runs is decided by the install lock.
+- **What the app may delete.** It moves to the Trash only an `installed` entry with `installed_by_qwartz: true` and `symlink: false`, after a confirmation that names it and its size, and a paused install's staging folder (Discard), after stopping a live attempt by the rule in "The install lock" (with the record's `pid` alone it could signal an unrelated app). It never changes the user's own folders or links.
 
 ### whoami
 
@@ -674,18 +686,20 @@ python -m qwartz.hub whoami
 ### parse
 
 ```
-python -m qwartz.hub parse --text T
+python -m qwartz.hub parse < TEXT
 ```
 
 ```json
 {"event":"parsed","repo":"a/b","revision":"abc","include":["*.json"],"exclude":["*.md"],"ignored":["--local-dir ~/x","--quiet"]}
 ```
 
-- The text is split with shell rules. It may be:
+- **The text comes on stdin** (UTF-8, read to EOF), never in argv, so a token pasted along with a command (`--token hf_…`, `--token=hf_…`, `HF_TOKEN=hf_… hf download a/b`) never shows in `ps`. The app writes the text and closes stdin; it doesn't need to edit it first.
+- The text is split with shell rules. Leading `NAME=value` words (environment assignments) go to `ignored`. It may then be:
   - a repo id `org/name`;
   - a link, `https://huggingface.co/org/name/…` or `hf.co/…`, where the path after `org/name` is ignored;
   - an `hf download …` or `huggingface-cli download …` line.
 - From a line, `--revision`, `--include` and `--exclude` (repeatable, with `=` or a space) are honoured. File names after the repo become `include` patterns.
+- Qwartz installs models only. `--repo-type model` is accepted. `--repo-type dataset` or `space` (with `=` or a space), and a link under `/datasets/` or `/spaces/`, get `bad_request`: "Qwartz installs models; this is a dataset." ("… a Space.").
 - Every other flag goes to `ignored`, with its value when it takes one. `--local-dir` is one: Qwartz installs into the models folder.
-- A `--token` value is never echoed: it shows as `--token ***`. The app also removes `--token` and its value from the text before calling `parse`, so a pasted token never reaches argv.
+- **Tokens are never echoed.** In `ignored`, these show as `***`: the value of `--token` (`--token ***`, `--token=***`), the value of an `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN` or `HUGGING_FACE_API` assignment (`HF_TOKEN=***`), and any word that looks like a token (`hf_` followed by 30 or more letters and digits).
 - Anything else gets `bad_request`: "Paste a repo id like org/name, a Hugging Face link, or an hf download line."
