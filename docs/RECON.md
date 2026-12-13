@@ -362,6 +362,21 @@ These peaks match the 768² Turbo run in §8 (14.16 and 15.01 GB). Peak memory i
 
 The worker opens references and init images with Pillow (mflux's `open_oriented`). Pillow 13.0 in the worker venv reads PNG, JPEG, WebP, AVIF, TIFF, BMP and GIF, but **not HEIC/HEIF**, the iPhone's default; `pillow-heif` isn't installed. ImageIO reads HEIC, so the app's own checks passed and the job failed in the worker. The queue now converts any image Pillow can't open into an upright PNG in `~/Library/Caches/Qwartz/converted` just before sending (`WorkerImage`), capped at 4096 px on the long side (mflux resizes to the output size anyway), written atomically and pruned after 30 days. The job and History keep the original path, but the real engine's sidecar records the converted copy's path in `image_paths`.
 
+## 16. Hand check on screen (M4–M5, 2026-12-13)
+
+This used the Debug build, the fake engine and a scratch output folder, driven in the background through computer use. History was backed up first and restored afterwards.
+
+- **Worked by mouse or button:**
+  - selecting a History cell, which fills the detail pane;
+  - Reuse Settings for a generate (the form gets the prompt, 768×768, the fixed seed and 9 steps) and for an edit (the reference, prompt and model come back, and the mask starts empty, as intended);
+  - Use as Reference into Edit;
+  - painting a mask with the brush and cutting it with the eraser (the `.mask.png` matched the strokes, gap included);
+  - running the masked edit (`<stem>.mask.png` written next to the image, and the History row marked as an edit with a painted mask);
+  - the simulated download dialogs;
+  - the Live preview switch in Settings.
+- **Relaunch:** after Quit and a new launch, Live preview was still on, and both new History rows were there and reusable.
+- **Not done on screen:** computer use opens pop-up menus only with full-screen control, and that approval timed out. This covers the detail pane's More menu, the grid's right-click menu and the Settings pickers. `HandCheckTests` drives the right-click menu (Reuse Settings and Move to Trash… with its confirmation) in the test process. The pickers and the More menu have no automated check.
+
 ## Appendix A: reproducing the API facts
 
 Run these from the repo root with the worker venv:
