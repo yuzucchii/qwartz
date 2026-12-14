@@ -161,6 +161,37 @@ def test_qwen_text_to_image_has_no_references(engine, tmp_path):
     assert "image_paths" not in kwargs and "strength" not in kwargs
 
 
+def test_qwen_guidance_above_one_without_a_negative_prompt_sends_an_empty_one(engine, tmp_path):
+    # mflux's QwenImage21Edit raises "Provide negative_prompt (which may be empty)" when guidance > 1 and the negative
+    # prompt is None; its CLI defaults --negative-prompt to "". Seen on the user's Heretic folder (worker.log).
+    kwargs, _ = _run(engine, registry.MODELS["qwen-image-2.1-turbo"], _gen(tmp_path, guidance=4.0), "generate")
+    assert kwargs["guidance"] == 4.0 and kwargs["negative_prompt"] == ""
+
+
+def test_qwen_guidance_one_leaves_the_negative_prompt_unset(engine, tmp_path):
+    kwargs, _ = _run(engine, registry.MODELS["qwen-image-2.1-turbo"], _gen(tmp_path), "generate")
+    assert kwargs["guidance"] == 1.0 and kwargs["negative_prompt"] is None
+
+
+def test_qwen_keeps_a_given_negative_prompt(engine, tmp_path):
+    params = _gen(tmp_path, guidance=4.0, negative_prompt="blurry")
+    kwargs, _ = _run(engine, registry.MODELS["qwen-image-2.1-turbo"], params, "generate")
+    assert kwargs["negative_prompt"] == "blurry"
+
+
+def test_qwen_edit_with_guidance_above_one_sends_an_empty_negative_prompt(engine, tmp_path):
+    from qwartz.protocol import EditParams
+
+    params = EditParams(
+        prompt="make it blue", negative_prompt=None, seed=3, steps=None, guidance=3.5, references=("/a.png",),
+        mask_path=None, auto_mask=None, strength=1.0, output_resolution=768, width=None, height=None,
+        use_kv_cache=True, use_step_cache=False, enhance_prompt=False, verify=False, verify_retries=0,
+        output_path=str(tmp_path / "e.png"), preview_every=0,
+    )  # fmt: skip
+    kwargs, _ = _run(engine, registry.MODELS["qwen-image-2.1-turbo"], params, "edit")
+    assert kwargs["guidance"] == 3.5 and kwargs["negative_prompt"] == ""
+
+
 def test_qwen_edit_forwards_every_option(engine, tmp_path):
     from qwartz.protocol import EditParams
 

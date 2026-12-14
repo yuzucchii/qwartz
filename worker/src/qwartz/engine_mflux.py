@@ -221,7 +221,8 @@ class MfluxEngine(Engine):
             if p.init_image is not None:
                 kwargs.update(image_path=p.init_image, image_strength=strength)
         elif spec.family == "qwen21":
-            kwargs.update(guidance=p.guidance if p.guidance is not None else 1.0, negative_prompt=p.negative_prompt)
+            guidance = p.guidance if p.guidance is not None else 1.0
+            kwargs.update(guidance=guidance, negative_prompt=_negative_prompt(guidance, p.negative_prompt))
             if p.init_image is not None:
                 # Edit `strength` is the amount of change; image_strength is the influence (RECON §13).
                 kwargs.update(image_paths=[p.init_image], strength=1.0 - strength)
@@ -230,14 +231,15 @@ class MfluxEngine(Engine):
 
     def edit(self, spec: ModelSpec, p: EditParams, ctx: JobContext) -> JobResult:
         model = self._require(ctx)
+        guidance = p.guidance if p.guidance is not None else 1.0
         kwargs = {
             "seed": p.seed,
             "prompt": p.prompt,
             "num_inference_steps": p.steps or spec.default_steps,
             "width": p.width,
             "height": p.height,
-            "guidance": p.guidance if p.guidance is not None else 1.0,
-            "negative_prompt": p.negative_prompt,
+            "guidance": guidance,
+            "negative_prompt": _negative_prompt(guidance, p.negative_prompt),
             "image_paths": list(p.references),
             "output_resolution": p.output_resolution,
             "use_kv_cache": p.use_kv_cache,
@@ -330,3 +332,12 @@ def _sysctl(name: str) -> str | None:
         return subprocess.run(["/usr/sbin/sysctl", "-n", name], capture_output=True, text=True, check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         return None
+
+
+def _negative_prompt(guidance: float, negative_prompt: str | None) -> str | None:
+    """Qwen-Image-2.1 refuses guidance above 1 without a negative prompt ("Provide negative_prompt (which may be empty)");
+    mflux's CLI defaults it to "". At guidance 1 it is never encoded, so None keeps those runs and their metadata as
+    before."""
+    if negative_prompt is None and guidance > 1:
+        return ""
+    return negative_prompt
