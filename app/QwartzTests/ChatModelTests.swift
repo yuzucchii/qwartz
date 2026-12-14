@@ -859,6 +859,31 @@ struct ChatModelTests {
     }
 
     /// New Chat takes the latest chat's model only while it is installed; otherwise the first installed one.
+    /// Saved chats keep the prompt they were made with, so one made with an earlier default would keep calling the
+    /// tool unasked (RECON §17). Opening the chats moves those to today's default; an edited prompt stays as written.
+    @Test func savedChatsWithAnEarlierDefaultPromptGetTheCurrentOne() throws {
+        let store = ChatStore.inMemory()
+        let made = Date(timeIntervalSince1970: 1_800_000_000)
+        let earlier = try #require(ChatModel.earlierDefaultSystemPrompts.first)
+        #expect(earlier != ChatModel.defaultSystemPrompt)
+        let old = ChatThread(modelKey: Self.big, think: true, imageTool: true, systemPrompt: earlier, created: made)
+        let edited = ChatThread(modelKey: Self.big, think: true, imageTool: true, systemPrompt: "Talk like a pirate.", created: made)
+        store.insert(old)
+        store.insert(edited)
+        store.save()
+
+        let chat = ChatModel(store: store)
+        #expect(chat.chats.count == 2)
+        #expect(old.systemPrompt == ChatModel.defaultSystemPrompt && edited.systemPrompt == "Talk like a pirate.")
+        let saved = try #require(store.threads().first { $0.id == old.id })
+        #expect(saved.systemPrompt == ChatModel.defaultSystemPrompt)
+        #expect(saved.updated == made, "the chat list (sorted by updated) keeps its order")
+
+        // The default rule still applies to it: without a tool the plain prompt goes instead.
+        let payload = ChatModel.payload(for: TestSupport.chatModel(Self.small), thread: old)
+        #expect(payload.first?.content == ChatModel.plainSystemPrompt)
+    }
+
     @Test func newChatSkipsALatestModelThatIsNoLongerInstalled() async throws {
         let (app, _) = try await makeApp()
         app.chat.newChat(modelKey: Self.big)

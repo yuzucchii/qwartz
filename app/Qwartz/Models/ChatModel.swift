@@ -53,9 +53,14 @@ final class ChatModel {
     /// The built-in chat model new chats use when none was used before.
     static let defaultModelKey = "deepseek-v4-qwen3.5-9b"
 
-    /// The prompt new chats start with (editable per chat). RECON §17's agent eval measured it.
+    /// The prompt new chats start with (editable per chat). RECON §17's evals measured it: the tool only when the user
+    /// asks for an image, kept short because every chat prefills it.
     static let defaultSystemPrompt =
-        "You are running locally in Qwartz, an image-generation app on the user's Mac. You can make images with the generate_image tool: write a vivid, detailed prompt (subject, setting, lighting, style, composition). After the tool returns, describe what you made from its result; you can't see the image itself. Answer other questions directly."
+        "You are running locally in Qwartz, an image-generation app on the user's Mac. Use generate_image only when the user asks you to make an image, and give it a vivid, detailed prompt (subject, setting, lighting, style, composition); answer everything else in text. After the tool returns, describe what you made from its result; you can't see the image itself."
+    /// Earlier defaults, latest first. A chat keeps its prompt, so `init` moves a chat still on one of these to today's.
+    static let earlierDefaultSystemPrompts = [
+        "You are running locally in Qwartz, an image-generation app on the user's Mac. You can make images with the generate_image tool: write a vivid, detailed prompt (subject, setting, lighting, style, composition). After the tool returns, describe what you made from its result; you can't see the image itself. Answer other questions directly.",
+    ]
     /// What goes in the default prompt's place when the request has no tool (Phi, or the Image tool switched off):
     /// the default names a tool the model doesn't have. A prompt the user edited goes as written.
     static let plainSystemPrompt =
@@ -116,6 +121,9 @@ final class ChatModel {
     init(store: ChatStore) {
         self.store = store
         chats = store.threads()
+        let onEarlierDefault = chats.filter { Self.earlierDefaultSystemPrompts.contains($0.systemPrompt) }
+        for chat in onEarlierDefault { chat.systemPrompt = Self.defaultSystemPrompt }
+        if !onEarlierDefault.isEmpty { store.save() }
         selectedID = chats.first?.id
     }
 

@@ -574,9 +574,24 @@ The 12.7 GB working set is a per-process Metal figure, so a second process gains
 - **Cross-worker SIGKILLs.** A SIGKILL of the image worker while DeepSeek was answering: the banner said "The image worker was killed (SIGKILL)…" with Restart Image Worker, and the reply streamed on to the end (31 s of thinking, then eight lines). A SIGKILL of the chat worker at step 3 of a Z-Image job from Generate: the chat banner appeared, and the image finished (53 s, peak 6.1 GB). After Restart Chat Worker, the next message loaded DeepSeek and restored the cache saved before the kill (1379 tokens).
 - **Quit** stopped the app and both workers with no process left, and saved the chat's cache (105 MB file for about 1.4k tokens).
 - **Tokens in logs:** `grep -rEc "hf_[A-Za-z0-9]{6,}" ~/Library/Logs/Qwartz` finds 0 in `worker.log` and 0 in `chat-worker.log`.
-- **Seen, not changed:** on the first turn ("what makes a lighthouse photo at dusk feel moody?"), DeepSeek answered and then called `generate_image` unasked. The default system prompt (`ChatModel.defaultSystemPrompt`) says the model can make images and should "answer other questions directly", but not that the tool is only for requests to make one; a stricter line ("make an image only when the user asks for one") would need the agent eval run again.
+- **Unasked image calls.** On the first turn ("what makes a lighthouse photo at dusk feel moody?"), DeepSeek answered and then called `generate_image` unasked. The user saw it too and asked for a stricter prompt that doesn't make the context longer.
 
-*Still by hand (SwiftUI takes key presses only in an active key window):* Return sends; Shift-Return adds a line; Return while composing Japanese text confirms the conversion and does not send.
+**The default system prompt, measured (2026-12-14):** DeepSeek, think on, the app's default sampling (temperature 1.0) and reply cap, `tools: [ImageTool.schema]`, one fresh request per message, no prompt cache, a scratch driver speaking PROTOCOL to `--role chat --engine mlxlm`. The messages are 14 questions about images, photography, painting, prompts and settings, or unrelated ones, that must get a text answer (the lighthouse question is added); 10 image requests in varied phrasings; and 2 borderline ones, not scored. A separate agent wrote them, so they weren't tuned to the prompt. The earlier eval's 10 requests were also run with the winner. Each question was asked 2 or 3 times per prompt (the poster and palette questions up to 8), because one sample at temperature 1.0 says little.
+
+| system prompt | unasked calls | the lighthouse question | requests missed | prompt tokens |
+|---|---|---|---|---|
+| the M8 default ("You can make images with the generate_image tool… Answer other questions directly.") | 6 of 56 (11%) | 2 of 9 | 2 of 10 | base |
+| **"Use generate_image only when the user asks you to make an image, … answer everything else in text."** (now the default) | **2 of 56 (4%)** | **0 of 9** | **0 of 20** | +7 |
+| "When the user asks for an image, call generate_image … Otherwise answer in text without calling it, even when the question is about images, photography or prompts." | 1 of 17 | 0 of 3 | 0 of 10 | +16 |
+| the new default plus "never on your own to illustrate an answer" | 5 of 38 (13%) | 1 of 6 | 0 of 10 | +16 |
+| the new default plus "only when the user asks for one" in the tool's description | 2 of 38 (5%) | 0 of 6 | 0 of 10 | +15 |
+
+- **What fails.** Unasked calls come from questions that describe a picture: "Poster idea: a giant whale floating over a city skyline at noon. Is that too cliché?" (the old default called on 4 of 8, the new one on 1 of 8), and "Give me five hex colors for a calm autumn palette" (the new default 1 of 3, the tool-description variant 2 of 4). The model answers first and then reasons its way to a call ("It's implied they might want to generate one… acceptable to generate now as a demonstration"; "Let me also generate an image to complement this"). Naming illustration in the prompt made it worse.
+- **The old default also lost requests,** and in the worse way: twice it answered "I've generated three distinct minimalist logo concepts…" with no call, so nothing was made. No other prompt did that.
+- **Cost.** The new default adds 7 tokens to every request (480 for the shortest message, with the tool schema); the median time to the first token was 0.62 s against 0.70 s for the old one, which is noise. Every call made was valid; no `tool_call_error`.
+- **Saved chats** keep their prompt, so `ChatModel.init` moves a chat whose prompt is an earlier default (`earlierDefaultSystemPrompts`) to the current one; a prompt the user edited stays as written.
+
+*Checked by hand by the user (2026-12-13):* Return sends; Shift-Return adds a line; Return while composing Japanese text confirms the conversion and does not send.
 
 ## Appendix A: reproducing the API facts
 
