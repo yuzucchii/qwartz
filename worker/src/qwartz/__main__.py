@@ -2,8 +2,9 @@
 
 The app launches this with the venv's Python directly (never through a shell or uv). Protocol lines go
 to the original stdout; everything else that writes to fd 1 (print, tqdm, C libraries) lands on stderr.
-`--role image` (the default) runs mflux image models; `--role chat` runs mlx-lm language models
-(docs/PROTOCOL.md: Transport, Chat worker).
+Requests are read from the original stdin; everything else that reads fd 0 or sys.stdin (input(), C
+libraries) gets /dev/null. `--role image` (the default) runs mflux image models; `--role chat` runs mlx-lm
+language models (docs/PROTOCOL.md: Transport, Chat worker).
 """
 
 from __future__ import annotations
@@ -25,6 +26,20 @@ def protect_stdout() -> BinaryIO:
     # and are not lost in a block buffer when the worker exits with os._exit.
     sys.stdout = sys.stderr
     return os.fdopen(protocol_fd, "wb")
+
+
+def protect_stdin() -> BinaryIO:
+    """Keep the real stdin for the protocol reader and point fd 0 and sys.stdin at /dev/null for everyone else.
+
+    Library code may read stdin: transformers asks `[y/N]` with input() before it runs a model folder's own code.
+    On the shared pipe that read would take requests, or block for good on the lock the reader thread holds while
+    it waits in readline(). Now it gets end of file at once. Call this before any engine is imported."""
+    protocol_fd = os.dup(0)  # not inheritable, so child processes don't get the request pipe either
+    devnull_fd = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(devnull_fd, 0)
+    os.close(devnull_fd)
+    sys.stdin = open(os.devnull, encoding="utf-8")
+    return os.fdopen(protocol_fd, "rb")
 
 
 # The engines each role runs; the first is the default. Any other pair is an argparse error (exit 2).
@@ -103,22 +118,28 @@ def create_engine(args: argparse.Namespace):
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     protocol_out = protect_stdout()
+    protocol_in = protect_stdin()
     logging.basicConfig(
         stream=sys.stderr,
         level=args.log_level.upper(),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    log = logging.getLogger("qwartz")
     from qwartz.server import Emitter, Server
 
     engine = create_engine(args)
-    logging.getLogger("qwartz").info("%s worker %d started with the %s engine", args.role, os.getpid(), engine.name)
+    log.info("%s worker %d started with the %s engine", args.role, os.getpid(), engine.name)
     from qwartz.registry import default_models_dir
 
     models_dir = args.models_dir or default_models_dir()
-    code = Server(engine, sys.stdin.buffer, Emitter(protocol_out), models_dir=models_dir, role=args.role).run()
-    # The reader thread may still be blocked in stdin.readline() (after `shutdown` the app keeps the pipe
-    # open). Normal interpreter shutdown then aborts with "could not acquire lock for <stdin> at
-    # interpreter shutdown" (SIGABRT). Every event is already flushed, so flush the logs and leave now.
+    try:
+        code = Server(engine, protocol_in, Emitter(protocol_out), models_dir=models_dir, role=args.role).run()
+    except BaseException:  # a server bug or an engine failure outside a work item: never reach finalization
+        log.exception("the worker loop failed; exiting with code 1")
+        code = 1
+    # The reader thread may still be blocked in readline() on the request pipe (after `shutdown` the app keeps
+    # the pipe open). Normal interpreter shutdown can then abort on that stream's lock ("could not acquire lock
+    # for <stdin> at interpreter shutdown", SIGABRT). Every event is already flushed, so flush the logs and leave.
     logging.shutdown()
     for stream in (sys.__stdout__, sys.stderr):
         if stream is not None:

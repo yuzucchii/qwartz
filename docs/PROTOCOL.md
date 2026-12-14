@@ -15,12 +15,14 @@ Change this file first, then `worker/src/qwartz/protocol.py` (and `server.py`, `
 - Split lines on the `\n` byte only. The worker writes non-ASCII text unescaped (`ensure_ascii=False`), so a string can contain U+2028, U+2029 or U+0085, which line APIs such as Swift's `AsyncLineSequence` treat as line breaks.
 - **stderr:** human-readable logs only (Python logging, tqdm bars, `print`, tracebacks). The app writes it to a rolling log file and never parses it.
 - At startup the worker duplicates fd 1 for the protocol, points fd 1 at stderr, and sets `sys.stdout = sys.stderr`. Anything else that writes to stdout ends up in the log.
+- In the same way, before any engine is imported, the worker duplicates fd 0 for its request reader (a descriptor child processes don't inherit), points fd 0 at `/dev/null` and sets `sys.stdin` to `/dev/null`. Library code that reads stdin (`input()`, such as transformers' remote-code prompt) gets end of file at once, so it can never take a request or block the worker. The app still writes requests to the worker's stdin pipe as before.
 
 ## Envelope
 
 Every message has `"v": 1`.
 
 - A request has `"id"` (a non-empty string, chosen by the app and unique per worker session) and `"cmd"`. Every other key is a parameter. JSON `null` means "not given".
+- Every reply echoes the id, so it must be valid Unicode. JSON escapes can write a lone surrogate (`"\ud800"`), which can't be written as UTF-8. Such an id counts as no usable id: the line gets `bad_request` with `id` null and the message `Request "id" is not valid Unicode.`, and the worker keeps serving.
 - An event has `"event"` and `"id"`: the id of the request it answers, or `null` for unsolicited events (`stats` after work) and for errors about lines that had no usable id.
 - The app must ignore unknown event types and fields. The worker ignores unknown request fields. One exception: a command that isn't work gets exactly one reply (`cancel` gets none), so an event of an unknown type that answers one fails that request in the app instead of leaving it to time out.
 - Paths are absolute POSIX paths. The app chooses every output path, and the worker creates missing parent folders.
@@ -39,6 +41,7 @@ This is the image worker's table. The chat worker's is in [Chat worker](#chat-wo
 - After every `load`, `unload`, `generate` and `edit`, whether it succeeded or not, the worker sends an unsolicited `stats` event.
 - The worker accepts the next work command **before** it sends a terminal event, so the app can send its next job as soon as it reads one. (The unsolicited `stats` may then arrive after the next job's first events.)
 - If stdin closes, the worker cancels any running work and exits with code 0.
+- If an unexpected exception escapes the worker's request loop, the worker logs it to stderr and exits with code 1 at once, so the app sees an unexpected exit (a crash it can restart) rather than an abort at interpreter shutdown.
 
 ## Commands
 

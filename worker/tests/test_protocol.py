@@ -61,6 +61,23 @@ class TestDecode:
         error = rejected(decode_request, b'{"v":1,"id":"a","cmd":"paint"}')
         assert (error.code, error.request_id) == (ErrorCode.UNKNOWN_COMMAND, "a")
 
+    @pytest.mark.parametrize(
+        "line",
+        [
+            b'{"v":1,"id":"\\ud800","cmd":"hello"}',  # valid JSON, but a lone surrogate can't be written as UTF-8
+            b'{"v":1,"id":"a\\udfff","cmd":"unload"}',
+            b'{"v":2,"id":"\\ud800","cmd":"hello"}',  # checked before the version: that error would echo the id too
+        ],
+    )
+    def test_an_id_with_a_lone_surrogate_is_refused_without_an_id(self, line):
+        error = rejected(decode_request, line)
+        assert (error.code, error.request_id) == (ErrorCode.BAD_REQUEST, None)
+        assert error.message == 'Request "id" is not valid Unicode.'
+
+    def test_an_id_with_an_escaped_surrogate_pair_is_valid(self):
+        r = decode_request(b'{"v":1,"id":"\\ud83d\\ude00","cmd":"hello"}')
+        assert r.id == "\N{GRINNING FACE}"
+
 
 class TestEncode:
     def test_event_is_one_json_line_with_envelope(self):

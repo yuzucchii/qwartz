@@ -94,6 +94,27 @@ class TestBadInput:
         assert (error["event"], error["id"], error["code"]) == ("error", None, "bad_request")
         assert worker.wait_for("ready", worker.send("hello"))
 
+    @pytest.mark.parametrize("role_worker", ["worker", "chat_worker"])
+    @pytest.mark.parametrize(
+        "line",
+        [
+            b'{"v":1,"id":"\\ud800","cmd":"hello"}',  # an immediate command (reader thread)
+            b'{"v":2,"id":"\\ud800","cmd":"hello"}',  # the bad-version error path
+            b'{"v":1,"id":"\\ud800","cmd":"unload"}',  # a work command (main thread)
+        ],
+    )
+    def test_an_id_that_is_not_valid_unicode_is_a_bad_request_and_the_worker_keeps_going(
+        self, request, role_worker, line
+    ):
+        # The id is echoed in every reply, and a lone surrogate can't be written as UTF-8: treated as no id.
+        w = request.getfixturevalue(role_worker)
+        w.send_raw(line)
+        error = w.next_event()
+        assert (error["event"], error["id"], error["code"]) == ("error", None, "bad_request")
+        assert error["message"] == 'Request "id" is not valid Unicode.'
+        assert w.wait_for("ready", w.send("hello"))
+        assert w.exit_code is None and not w.finished
+
     def test_an_integer_too_large_for_a_float_is_a_bad_request(self, worker, out):
         worker.load("z-image-turbo")
         request_id = worker.send("generate", **gen_args(out, guidance=10**400))

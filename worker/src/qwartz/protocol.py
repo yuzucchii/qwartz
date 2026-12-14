@@ -108,6 +108,15 @@ def commands_for(role: str) -> frozenset[str]:
     return immediate | work | {SHUTDOWN}
 
 
+def _is_valid_unicode(text: str) -> bool:
+    """False for a string holding a lone surrogate, which JSON escapes such as "\\ud800" can produce."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def decode_request(line: str | bytes, role: str = "image") -> Request:
     commands = commands_for(role)
     if isinstance(line, bytes):
@@ -125,6 +134,9 @@ def decode_request(line: str | bytes, role: str = "image") -> Request:
         raise ProtocolError(ErrorCode.BAD_REQUEST, "Request must be a JSON object.")
     raw_id = obj.get("id")
     request_id = raw_id if isinstance(raw_id, str) and raw_id else None
+    if request_id is not None and not _is_valid_unicode(request_id):
+        # Every reply echoes the id, and encode_event can't write a lone surrogate: answer as if there were no id.
+        raise ProtocolError(ErrorCode.BAD_REQUEST, 'Request "id" is not valid Unicode.')
     version = obj.get("v")
     if isinstance(version, bool) or version != PROTOCOL_VERSION:
         raise ProtocolError(
