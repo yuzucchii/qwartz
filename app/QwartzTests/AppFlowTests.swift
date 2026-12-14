@@ -531,7 +531,7 @@ struct AppFlowTests {
         let stopped = Task { await app.prepareForChat(chat) }
         #expect(await TestSupport.eventually { app.chatStatusNote == waiting })
         stopped.cancel()
-        await stopped.value
+        _ = await stopped.value
         #expect(app.loaded?.key == qwen.key && app.chatStatusNote == nil && app.statusNote == nil)
         #expect(await TestSupport.eventually { outcomes["z-image-turbo"] != nil && !app.queue.isWorking })
 
@@ -541,7 +541,7 @@ struct AppFlowTests {
         let prepare = Task { await app.prepareForChat(chat) }
         #expect(await TestSupport.eventually { app.chatStatusNote == waiting })
         #expect(app.loaded?.key == qwen.key, "Qwen stays loaded while the download runs")
-        await prepare.value
+        _ = await prepare.value
         #expect(app.loaded == nil && app.chatStatusNote == nil)
         #expect(app.statusNote == "Unloaded \(qwen.label) to make room for \(chat.label).")
         #expect(await TestSupport.eventually { outcomes.count == 2 })
@@ -759,5 +759,79 @@ struct AppFlowTests {
         await app.restartChatWorker()
         #expect(app.chatWorkerState.isRunning)
         await stopBoth(app)
+    }
+
+    // MARK: Overlapping restarts
+
+    /// The pids of live workers of `role` that this test launched: those whose arguments name its models folder.
+    private func livePIDs(role: String, app: AppModel) throws -> Set<Int32> {
+        let ps = Process()
+        ps.executableURL = URL(filePath: "/bin/ps")
+        ps.arguments = ["-axww", "-o", "pid=,args="]
+        let pipe = Pipe()
+        ps.standardOutput = pipe
+        try ps.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        ps.waitUntilExit()
+        let folder = app.settings.customModelsFolder.path(percentEncoded: false)
+        let lines = String(decoding: data, as: UTF8.self).split(separator: "\n")
+        return Set(lines.compactMap { line -> Int32? in
+            guard line.contains("--role \(role)"), line.contains(folder) else { return nil }
+            return Int32(line.trimmingCharacters(in: .whitespaces).prefix { $0.isNumber })
+        })
+    }
+
+    /// Two Restart Chat Worker clicks at once (or one during the turn's own restart), then a stop during a restart:
+    /// the worker the app holds is the only one left running, never one started and then forgotten.
+    @Test func overlappingChatRestartsLeaveOneWorker() async throws {
+        let (app, _, _) = try makeChatApp()
+        await app.startChatWorker()
+        let first = try #require(await app.chatClient?.pid)
+
+        let one = Task { await app.restartChatWorker() }
+        let two = Task { await app.restartChatWorker() }
+        await one.value
+        await two.value
+        #expect(app.chatClient != nil && app.chatWorkerState == .idle, "\(app.chatWorkerState)")
+        let pid = try #require(await app.chatClient?.pid)
+        #expect(pid != first && kill(first, 0) != 0)
+        #expect(try livePIDs(role: "chat", app: app) == [pid], "one worker, the one the app holds")
+
+        let restarting = Task { await app.restartChatWorker() }
+        let stopping = Task { await app.stopChatWorker() }
+        await restarting.value
+        await stopping.value
+        let held = await app.chatClient?.pid
+        #expect(try livePIDs(role: "chat", app: app) == Set([held].compactMap { $0 }), "nothing runs that the app forgot")
+        #expect((held != nil) == app.chatWorkerState.isRunning, "\(app.chatWorkerState)")
+        await stopBoth(app)
+        #expect(try livePIDs(role: "chat", app: app).isEmpty)
+    }
+
+    /// The same for the image worker: Restart Image Worker twice at once, then a stop during a restart.
+    @Test func overlappingImageRestartsLeaveOneWorker() async throws {
+        let (app, _) = try makeApp()
+        await app.startWorker()
+        let first = try #require(await app.client?.pid)
+
+        let one = Task { await app.restartWorker() }
+        let two = Task { await app.restartWorker() }
+        await one.value
+        await two.value
+        #expect(app.client != nil && app.workerState == .idle, "\(app.workerState)")
+        let pid = try #require(await app.client?.pid)
+        #expect(pid != first && kill(first, 0) != 0)
+        #expect(try livePIDs(role: "image", app: app) == [pid], "one worker, the one the app holds")
+        #expect(app.model("z-image-turbo") != nil, "the new worker's models are listed")
+
+        let restarting = Task { await app.restartWorker() }
+        let stopping = Task { await app.stopWorker() }
+        await restarting.value
+        await stopping.value
+        let held = await app.client?.pid
+        #expect(try livePIDs(role: "image", app: app) == Set([held].compactMap { $0 }), "nothing runs that the app forgot")
+        #expect((held != nil) == app.workerState.isRunning, "\(app.workerState)")
+        await app.stopWorker()
+        #expect(try livePIDs(role: "image", app: app).isEmpty)
     }
 }

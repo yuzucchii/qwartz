@@ -41,10 +41,11 @@ struct ChatView: View {
                 } else {
                     ProgressView("Reading the models folder…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
+            } else if let thread = app.chat.selected {
+                // A saved chat stays readable without a chat model; the offer takes the composer's place.
+                Conversation(thread: thread).id(thread.id)
             } else if app.chat.chatModels.isEmpty {
                 InstallOffer()
-            } else if let thread = app.chat.selected {
-                Conversation(thread: thread).id(thread.id)
             } else {
                 ContentUnavailableView {
                     Label("No chats yet", systemImage: AppSection.chat.icon)
@@ -105,31 +106,51 @@ private struct ChatList: View {
     }
 }
 
-/// No chat model is installed: the two defaults, each with Install (spec G), or its install's progress.
+/// No chat model is installed: the two defaults, each with Install (spec G), or its install's progress. It fills the
+/// screen when no chat is open, and is `compact` in place of the composer under a saved chat.
 private struct InstallOffer: View {
     @Environment(AppModel.self) private var app
+    var compact = false
 
     var body: some View {
         let library = app.library
         let builtins = library.scan?.chatModels.filter { !$0.custom } ?? []
-        VStack(spacing: 14) {
-            ContentUnavailableView {
-                Label("No chat model is installed", systemImage: AppSection.chat.icon)
-            } description: {
-                Text("Chat runs a language model on this Mac. The larger one thinks and can make images; the smaller one is faster but can't use tools.")
+        if compact {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("No chat model is installed. Install one to go on with this chat.").foregroundStyle(.secondary)
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(builtins) { model in
+                        row(model)
+                    }
+                    Button("Open the Models Screen") { app.section = .models }
+                        .buttonStyle(.link)
+                }
+                if let message = library.message {
+                    Text(message).foregroundStyle(.red).textSelection(.enabled)
+                }
             }
-            .frame(maxHeight: 220)
-            ForEach(builtins) { model in
-                row(model)
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            VStack(spacing: 14) {
+                ContentUnavailableView {
+                    Label("No chat model is installed", systemImage: AppSection.chat.icon)
+                } description: {
+                    Text("Chat runs a language model on this Mac. The larger one thinks and can make images; the smaller one is faster but can't use tools.")
+                }
+                .frame(maxHeight: 220)
+                ForEach(builtins) { model in
+                    row(model)
+                }
+                if let message = library.message {
+                    Text(message).foregroundStyle(.red).textSelection(.enabled)
+                }
+                Button("Open the Models Screen") { app.section = .models }
+                    .buttonStyle(.link)
             }
-            if let message = library.message {
-                Text(message).foregroundStyle(.red).textSelection(.enabled)
-            }
-            Button("Open the Models Screen") { app.section = .models }
-                .buttonStyle(.link)
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     @ViewBuilder private func row(_ model: ChatModelInfo) -> some View {
@@ -160,6 +181,7 @@ private struct InstallOffer: View {
 // MARK: One chat
 
 private struct Conversation: View {
+    @Environment(AppModel.self) private var app
     let thread: ChatThread
 
     var body: some View {
@@ -168,7 +190,11 @@ private struct Conversation: View {
             Divider()
             Transcript(thread: thread)
             Divider()
-            Composer(thread: thread)
+            if app.chat.chatModels.isEmpty, !app.chat.isRunning(thread) {
+                InstallOffer(compact: true)
+            } else {
+                Composer(thread: thread)
+            }
             ChatFooter(thread: thread)
         }
     }
@@ -274,7 +300,7 @@ private struct Transcript: View {
     var body: some View {
         let messages = thread.transcript
         let running = app.chat.isRunning(thread)
-        let shownInCards = Self.resultsShownInCards(messages)
+        let shownInCards = ChatModel.resultsPairedWithCalls(messages)
         // Only the latest calls can still be making images: an older card with no result was cut short.
         let latestCalls = messages.lastIndex { $0.kind == .assistant && $0.toolCallsJSON != nil }
         ScrollViewReader { proxy in
@@ -283,7 +309,7 @@ private struct Transcript: View {
                     ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
                         if !shownInCards.contains(message.id) {
                             MessageView(
-                                message: message, following: Self.results(after: index, in: messages), thread: thread,
+                                message: message, following: ChatModel.results(after: index, in: messages), thread: thread,
                                 isLast: index == messages.count - 1, running: running,
                                 makingImages: running && index == latestCalls)
                         }
@@ -299,23 +325,6 @@ private struct Transcript: View {
                 proxy.scrollTo(Self.bottom, anchor: .bottom)
             }
         }
-    }
-
-    /// The tool messages right after `index`: where a reply's results are (ids alone can repeat in older chats).
-    static func results(after index: Int, in messages: [ChatMessage]) -> [ChatMessage] {
-        Array(messages[(index + 1)...].prefix { $0.kind == .tool })
-    }
-
-    /// The tool messages that answer a call of the reply before them: they show in its card, not on their own.
-    static func resultsShownInCards(_ messages: [ChatMessage]) -> Set<UUID> {
-        var shown: Set<UUID> = []
-        for (index, message) in messages.enumerated() where message.kind == .assistant {
-            let following = results(after: index, in: messages)
-            for call in message.toolCalls {
-                if let result = following.first(where: { $0.toolCallID == call.id }) { shown.insert(result.id) }
-            }
-        }
-        return shown
     }
 
     /// Changes whenever the bottom of the transcript grows.
@@ -355,7 +364,7 @@ private struct MessageView: View {
                     MarkdownText(text: message.text)
                 }
                 ForEach(message.toolCalls, id: \.id) { call in
-                    ToolCard(call: call, result: following.first { $0.toolCallID == call.id }, thread: thread, running: makingImages)
+                    ToolCard(call: call, result: ChatModel.result(of: call, in: following), thread: thread, running: makingImages)
                 }
                 if let error = message.error {
                     ErrorRow(error: error, thread: thread, canRetry: isLast && app.chat.turn == nil)
@@ -506,30 +515,14 @@ private struct ToolCard: View {
     /// The chat's image job while it waits or runs.
     @ViewBuilder private var progress: some View {
         if let job = app.queue.running, job.job.owner == .chat(thread.id) {
-            if case .step(let step) = job.phase, step.of > 0 {
-                ProgressView(value: Double(step.step) / Double(step.of)) {
-                    Text("Step \(step.step) of \(step.of)").font(.caption).foregroundStyle(.secondary)
-                }
+            let label = Text(job.phase.text(model: job.job.model.label)).font(.caption).foregroundStyle(.secondary)
+            if let fraction = job.phase.fraction {
+                ProgressView(value: fraction) { label }
             } else {
-                ProgressView {
-                    Text(Self.phaseText(job.phase, model: job.job.model.label)).font(.caption).foregroundStyle(.secondary)
-                }
-                .progressViewStyle(.linear)
+                ProgressView { label }.progressViewStyle(.linear)
             }
         } else if app.chat.turn?.phase == .waitingForImage {
             Text("Waiting for the images ahead of it…").font(.caption).foregroundStyle(.secondary)
-        }
-    }
-
-    private static func phaseText(_ phase: JobQueue.Phase, model: String) -> String {
-        switch phase {
-        case .waitingForChat: "Waiting for the chat reply to finish…"
-        case .freeingChatMemory: "Freeing the chat model's memory…"
-        case .waitingForWorker: "Starting the image worker…"
-        case .downloading: "Downloading…"
-        case .loadingModel: "Loading \(model)…"
-        case .preparing: "Preparing…"
-        case .step(let step): "Step \(step.step) of \(step.of)"
         }
     }
 
@@ -602,7 +595,8 @@ private struct Composer: View {
         HStack(alignment: .bottom, spacing: 8) {
             PromptEditor(text: $draft, placeholder: "Message…")
                 .onKeyPress(.return, phases: .down) { press in
-                    guard !press.modifiers.contains(.shift) else { return .ignored }
+                    // While an input method composes (Japanese, Chinese, Korean), Return confirms the conversion.
+                    guard !press.modifiers.contains(.shift), !Self.composing else { return .ignored }
                     send()
                     return .handled
                 }
@@ -620,10 +614,11 @@ private struct Composer: View {
         .padding(12)
     }
 
-    private var problem: String? {
-        if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Write a message first." }
-        if app.chat.turn != nil { return "Another chat is answering. Wait for it, or stop it." }
-        return nil
+    private var problem: String? { app.chat.sendProblem(draft, in: thread) }
+
+    /// Whether the focused text view holds marked text: an input method's conversion not yet confirmed.
+    private static var composing: Bool {
+        (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true
     }
 
     private func send() {
@@ -673,6 +668,7 @@ private struct ChatFooter: View {
         var parts: [String] = []
         if let turn = app.chat.turn, turn.chatID == thread.id {
             parts.append(ChatText.phase(turn.phase, model: model?.label ?? thread.modelKey))
+            if let note = turn.note { parts.append(note) }
         }
         if let note = app.chatStatusNote { parts.append(note) }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")

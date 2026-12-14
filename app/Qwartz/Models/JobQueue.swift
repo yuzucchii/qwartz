@@ -97,6 +97,30 @@ final class JobQueue {
         case loadingModel
         case preparing
         case step(StepProgress)
+
+        /// What the job is doing, for the Generate screen's progress panel and the chat's image cards. `model` is the
+        /// job's model label.
+        func text(model: String) -> String {
+            switch self {
+            case .waitingForChat: "Waiting for the chat reply to finish…"
+            case .freeingChatMemory: "Freeing the chat model's memory…"
+            case .waitingForWorker: "Starting the image worker…"
+            case .downloading(let bytes, let total):
+                "Downloading \(bytes.formatted(.byteCount(style: .file))) of \(total.formatted(.byteCount(style: .file)))"
+            case .loadingModel: "Loading \(model)…"
+            case .preparing: "Preparing (reading weights and the prompt)…"
+            case .step(let progress): "Step \(progress.step) of \(progress.of)"
+            }
+        }
+
+        /// How far the download or the steps have come, from 0 to 1, when that is known.
+        var fraction: Double? {
+            switch self {
+            case .downloading(let bytes, let total) where total > 0: Double(bytes) / Double(total)
+            case .step(let progress) where progress.of > 0: Double(progress.step) / Double(progress.of)
+            default: nil
+            }
+        }
     }
 
     struct Running: Equatable {

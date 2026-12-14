@@ -177,26 +177,9 @@ struct ProgressPanel: View {
         }
     }
 
-    private var title: String {
-        switch running.phase {
-        case .waitingForChat: "Waiting for the chat reply to finish…"
-        case .freeingChatMemory: "Freeing the chat model's memory…"
-        case .waitingForWorker: "Starting the worker…"
-        case .downloading(let bytes, let total):
-            "Downloading \(bytes.formatted(.byteCount(style: .file))) of \(total.formatted(.byteCount(style: .file)))"
-        case .loadingModel: "Loading \(running.job.model.label)…"
-        case .preparing: "Preparing (reading weights and the prompt)…"
-        case .step(let progress): "Step \(progress.step) of \(progress.of)"
-        }
-    }
+    private var title: String { running.phase.text(model: running.job.model.label) }
 
-    private var fraction: Double? {
-        switch running.phase {
-        case .downloading(let bytes, let total) where total > 0: Double(bytes) / Double(total)
-        case .step(let progress) where progress.of > 0: Double(progress.step) / Double(progress.of)
-        default: nil
-        }
-    }
+    private var fraction: Double? { running.phase.fraction }
 
     private func timing(now: Date) -> String {
         let elapsed = now.timeIntervalSince(running.startedAt)

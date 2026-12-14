@@ -782,6 +782,7 @@ Run by the main session, with the models from Task 9 and no further downloads. R
 - [ ] **Step 4:** Qwen-Image-2.1 Turbo selected as "Images from chat use", plus the big chat model: the chat load unloads Qwen (status note), no process is killed, and swap is noted.
 - [ ] **Step 5:** A greedy continuation (temp 0) after unload and reload, with the prompt cache restored, equals one without the unload. Then decide whether to keep the cache file (Task 12, step 3).
 - [ ] **Step 6:** SIGKILL each worker during the other's work → the other carries on. Then `grep -rE "hf_[A-Za-z0-9]{6,}" ~/Library/Logs/Qwartz` finds nothing.
+- [ ] **Step 6b: The composer's keys, by hand** (SwiftUI takes key presses only in an active key window, so the tests can't press them): Return sends; Shift-Return adds a line; Return while composing Japanese text (an input method's marked text) confirms the conversion and does not send.
 - [ ] **Step 7:** Update CLAUDE.md (the status: M7 and M8 done; the layout; the commands; the override of the brief's "one model in memory" rule). Then **commit:** `git commit -am "Milestone 8: chat with an image tool, second worker, one GPU lease"`
 
 ### Task 18: Whole-branch review

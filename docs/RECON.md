@@ -571,7 +571,8 @@ The 12.7 GB working set is a per-process Metal figure, so a second process gains
 - the memory rule's timing in the app (chat `unloaded` before the image job's first step, and the chat worker's footprint then);
 - Qwen-Image-2.1 Turbo with the big chat model;
 - both cross-worker SIGKILLs;
-- the grep for `hf_` in the logs.
+- the grep for `hf_` in the logs;
+- the composer's keys by hand: Return sends, Shift-Return adds a line, and Return while composing Japanese text confirms the conversion and does not send.
 
 ## Appendix A: reproducing the API facts
 

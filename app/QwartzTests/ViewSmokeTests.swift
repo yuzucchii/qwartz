@@ -175,6 +175,28 @@ struct ViewSmokeTests {
         #expect(!labels.contains("Send"), "nothing to chat with yet")
     }
 
+    /// Saved chats stay readable after every chat model is removed: the transcript shows, and the install offer takes
+    /// the composer's place.
+    @Test func aSavedChatStaysReadableWithNoChatModel() async throws {
+        let (app, _) = try await TestSupport.chatApp(chatModels: [])
+        #expect(app.chat.chatModels.isEmpty, "\(app.library.scanError ?? "")")
+        let chat = app.chat.newChat(modelKey: Self.big)
+        let turn = UUID()
+        app.chat.store.append(ChatMessage(role: .user, text: "what is a lighthouse for", turnID: turn), to: chat)
+        app.chat.store.append(ChatMessage(role: .assistant, text: "It guides ships at night.", turnID: turn), to: chat)
+        app.chat.store.save()
+
+        app.section = .chat
+        let host = render(app)
+        let shown = texts(in: host)
+        #expect(shown.contains("what is a lighthouse for"), "texts: \(shown)")
+        #expect(shown.contains { $0.contains("It guides ships at night.") }, "the reply")
+        let labels = buttons(in: host)
+        #expect(labels.contains { $0.hasPrefix("Install DeepSeek-V4 Qwen3.5 9B (") }, "buttons: \(labels)")
+        #expect(labels.contains { $0.hasPrefix("Install Phi-3.5 mini (") }, "buttons: \(labels)")
+        #expect(!labels.contains("Send"), "nothing to answer with")
+    }
+
     /// A saved chat: a reply with its reasoning folded under "Thought for N s", Markdown with a code block, an image
     /// card with its picture and details, and a reply that failed, with Retry.
     @Test func chatRendersReasoningAnImageCardAndAnError() async throws {

@@ -36,6 +36,8 @@ final class ChatModel {
         var chatID: UUID
         var phase: Phase
         var startedAt: Date
+        /// What the turn did to make room, for the chat's status line: the image model it unloaded (spec E).
+        var note: String?
     }
 
     /// The tool call a reply ended with (PROTOCOL.md: `tool_call`, `tool_call_error`).
@@ -168,10 +170,18 @@ final class ChatModel {
 
     // MARK: Turns
 
+    /// Why `draft` can't be sent in `chat` now, written for the user; nil when it can. `send` holds to the same rules.
+    func sendProblem(_ draft: String, in chat: ChatThread) -> String? {
+        if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Write a message first." }
+        if turn != nil { return "Another chat is answering. Wait for it, or stop it." }
+        if !chat.isLive || deleting.contains(chat.id) { return "This chat was deleted." }
+        return nil
+    }
+
     /// Sends a message and runs the turn to its end. Nothing happens while another turn runs.
     func send(_ text: String, in chat: ChatThread) async {
+        guard sendProblem(text, in: chat) == nil else { return }
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, turn == nil, chat.isLive, !deleting.contains(chat.id) else { return }
         let turnID = UUID()
         store.append(ChatMessage(role: .user, text: text, turnID: turnID), to: chat)
         if chat.title == ChatThread.untitled { chat.title = Self.title(from: text) }
@@ -334,7 +344,7 @@ final class ChatModel {
             run.client = nil
             lease.release()
         }
-        await app.prepareForChat(model)
+        if let note = await app.prepareForChat(model) { turn?.note = note }
         guard !run.stopped else { return .stopped }
         do {
             // Starting the worker and loading run to their end even when Stop comes meanwhile (a start can't be cut
@@ -714,11 +724,9 @@ final class ChatModel {
                         role: .assistant, content: message.text, reasoningContent: reasoning,
                         toolCalls: calls.isEmpty ? nil : calls))
             case .assistant:
-                // A call's result is among the tool messages right after its reply. Ids alone can repeat in chats
-                // saved before `uniqueCallID`, so whatever pairs calls with results (the tool cards too) looks there.
-                let following = sent[(index + 1)...].prefix { $0.kind == .tool }
+                let following = results(after: index, in: sent)
                 let lines = message.toolCalls.map { call in
-                    foldedLine(call, result: following.first { $0.toolCallID == call.id })
+                    foldedLine(call, result: result(of: call, in: following))
                 }
                 let text = ([message.text].filter { !$0.isEmpty } + lines).joined(separator: "\n")
                 if let previous = payload.last, previous.role == .assistant {
@@ -734,6 +742,32 @@ final class ChatModel {
             }
         }
         return payload
+    }
+
+    // MARK: Calls and their results
+
+    /// The tool messages right after `index`: where the results of that reply's calls are. Ids alone can repeat in
+    /// chats saved before `uniqueCallID`, so whatever pairs calls with results (the request, the tool cards) looks here.
+    static func results(after index: Int, in messages: [ChatMessage]) -> [ChatMessage] {
+        Array(messages[(index + 1)...].prefix { $0.kind == .tool })
+    }
+
+    /// The result of `call`, among `following` (from `results(after:in:)`).
+    static func result(of call: ToolCallPayload, in following: [ChatMessage]) -> ChatMessage? {
+        following.first { $0.toolCallID == call.id }
+    }
+
+    /// The tool messages that answer a call of the reply before them: a transcript shows them with their call, not on
+    /// their own.
+    static func resultsPairedWithCalls(_ messages: [ChatMessage]) -> Set<UUID> {
+        var paired: Set<UUID> = []
+        for (index, message) in messages.enumerated() where message.kind == .assistant {
+            let following = results(after: index, in: messages)
+            for call in message.toolCalls {
+                if let answer = result(of: call, in: following) { paired.insert(answer.id) }
+            }
+        }
+        return paired
     }
 
     /// A tool call and its result as one line, for a model that can't take tool turns.

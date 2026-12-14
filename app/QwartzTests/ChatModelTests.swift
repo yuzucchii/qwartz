@@ -657,6 +657,87 @@ struct ChatModelTests {
         await stopBoth(app)
     }
 
+    /// A chat model that doesn't fit beside the loaded image model unloads it first, and the chat's status line says
+    /// so for the rest of the turn (the turn's note), as the status bar does (spec E).
+    @Test func makingRoomForTheChatModelShowsInTheChat() async throws {
+        let (app, output) = try await makeApp(chatDelay: 0.05)
+        await app.startWorker()
+        let qwen = try #require(app.model("qwen-image-2.1-turbo"))
+        let params = TestSupport.generate(into: output, name: "q.png", steps: 2, width: 256, height: 256)
+        app.queue.enqueue([JobQueue.Job(model: qwen, lowRam: true, work: .generate(params))])
+        #expect(await TestSupport.eventually { app.queue.results.count == 1 && !app.queue.isWorking })
+        #expect(app.loaded?.key == qwen.key)
+
+        let chat = app.chat.newChat(modelKey: Self.big)
+        let label = try #require(app.chat.chatModels.first { $0.key == Self.big }?.label)
+        let sending = Task { await app.chat.send("tell me a story about the sea and the keeper", in: chat) }
+        #expect(await TestSupport.eventually { replyStreaming(chat) })
+        #expect(app.chat.turn?.note == "Unloaded \(qwen.label) to make room for \(label).")
+        #expect(app.statusNote == app.chat.turn?.note, "the status bar says so too")
+        await sending.value
+        #expect(app.chat.turn == nil && app.loaded == nil)
+
+        // Nothing to make room for: no note.
+        let next = Task { await app.chat.send("hello again", in: chat) }
+        #expect(await TestSupport.eventually { app.chat.turn != nil })
+        #expect(app.chat.turn?.note == nil)
+        await next.value
+        await stopBoth(app)
+    }
+
+    /// The composer's rules are `send`'s: an empty message, another chat answering and a deleted chat each say why,
+    /// and `send` does nothing then.
+    @Test func sendProblemFollowsTheRulesOfSend() async throws {
+        let (app, _) = try await makeApp(chatDelay: 0.1)
+        let chat = app.chat.newChat(modelKey: Self.big)
+        let other = app.chat.newChat(modelKey: Self.big)
+        #expect(app.chat.sendProblem(" \n ", in: chat) == "Write a message first.")
+        #expect(app.chat.sendProblem("hello", in: chat) == nil)
+
+        let sending = Task { await app.chat.send("tell me a long story about the sea and the keeper", in: chat) }
+        #expect(await TestSupport.eventually { app.chat.turn != nil })
+        #expect(app.chat.sendProblem("hello", in: other) == "Another chat is answering. Wait for it, or stop it.")
+        await app.chat.send("hello", in: other)
+        #expect(other.transcript.isEmpty, "nothing sent while another chat answers")
+        app.chat.stop(chat)
+        await sending.value
+
+        app.chat.delete(other)
+        #expect(app.chat.sendProblem("hello", in: other) == "This chat was deleted.")
+        await stopBoth(app)
+    }
+
+    /// A reply's calls pair with the tool messages right after it, by id (ids can repeat across replies in chats saved
+    /// before `uniqueCallID`): the transcript shows those results in their cards, and the request carries the same.
+    @Test func resultsPairWithTheCallsRightBeforeThem() async throws {
+        let (app, _) = try await makeApp()
+        let chat = app.chat.newChat(modelKey: Self.big)
+        let store = app.chat.store
+        func reply(_ id: String) -> ChatMessage {
+            let message = ChatMessage(role: .assistant, text: "", turnID: nil)
+            message.toolCalls = [ToolCallPayload(id: id, name: ImageTool.name, arguments: ["prompt": "a lighthouse"])]
+            return message
+        }
+        func result(_ id: String?, _ text: String) -> ChatMessage {
+            let message = ChatMessage(role: .tool, text: text, turnID: nil)
+            message.toolCallID = id
+            return message
+        }
+        let messages = [
+            ChatMessage(role: .user, text: "draw", turnID: nil), reply("call_1"), result("call_1", "first"),
+            ChatMessage(role: .user, text: "again", turnID: nil), reply("call_1"), result("call_1", "second"),
+            result("unreadable_1", "couldn't read it"),
+        ]
+        for message in messages { store.append(message, to: chat) }
+        let transcript = chat.transcript
+        #expect(ChatModel.results(after: 1, in: transcript).map(\.text) == ["first"])
+        #expect(ChatModel.results(after: 4, in: transcript).map(\.text) == ["second", "couldn't read it"])
+        let call = try #require(transcript[4].toolCalls.first)
+        #expect(ChatModel.result(of: call, in: ChatModel.results(after: 4, in: transcript))?.text == "second")
+        let paired = ChatModel.resultsPairedWithCalls(transcript)
+        #expect(paired == [transcript[2].id, transcript[5].id], "the unreadable call's result shows on its own")
+    }
+
     /// Quitting: the chat's turn stops (no restart, no error), then both workers stop and their processes are gone.
     @Test func quittingStopsTheTurnAndBothWorkers() async throws {
         let (app, _) = try await makeApp(chatDelay: 0.1)

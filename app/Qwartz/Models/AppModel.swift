@@ -92,6 +92,8 @@ final class AppModel {
     @ObservationIgnored private var samplerTask: Task<Void, Never>?
     @ObservationIgnored private var sampler = SystemSampler()
     @ObservationIgnored private var starting = false
+    /// The image worker's restart in flight, if any: a second restart joins it.
+    @ObservationIgnored private var restarting: Task<Void, Never>?
 
     // The chat worker (PROTOCOL.md, Chat worker): a second process with its own state, model, log and idle clock.
     // Its exits and errors never reach `queue`, so they never drop image jobs.
@@ -112,6 +114,8 @@ final class AppModel {
     @ObservationIgnored var chatUnloadTimeout: Duration = .seconds(10)
     @ObservationIgnored private var chatNotificationsTask: Task<Void, Never>?
     @ObservationIgnored private var chatStarting = false
+    /// The chat worker's restart in flight, if any: a second restart joins it.
+    @ObservationIgnored private var chatRestarting: Task<Void, Never>?
     /// The chat model's unload in flight, if any: a load waits for it, and a second unload joins it.
     @ObservationIgnored private var chatUnloading: Task<Void, Never>?
 
@@ -152,6 +156,12 @@ final class AppModel {
 
     func model(_ key: String) -> ModelInfo? { models.first { $0.key == key } }
 
+    /// The image models Settings → Chat offers for the chat's images: those that make an image from a prompt and are
+    /// on this Mac (downloaded built-ins, custom folders). The chat never downloads one without asking.
+    var chatImageModels: [ModelInfo] {
+        models.filter { $0.modes.contains("txt2img") && ($0.defaultCheckpoint?.cached ?? true) }
+    }
+
     // MARK: Worker lifecycle
 
     func startWorker() async {
@@ -183,13 +193,23 @@ final class AppModel {
         guard let client else { return }
         queue.dropAll()
         await client.stop()
+        // A restart that overlapped this stop may have started a new worker meanwhile: that one stays.
+        guard client === self.client else { return }
         detach()
         workerState = .stopped
     }
 
+    /// Stops the worker and starts a new one. A second call while one runs (a double click, the banner and the menu)
+    /// joins it, rather than stopping the worker it is starting.
     func restartWorker() async {
-        await stopWorker()
-        await startWorker()
+        if let restarting { return await restarting.value }
+        let task = Task { @MainActor in
+            await self.stopWorker()
+            await self.startWorker()
+        }
+        restarting = task
+        await task.value
+        if restarting == task { restarting = nil }
     }
 
     /// Settings saved or cleared the token: a worker started with another one needs a restart to use it.
@@ -415,15 +435,25 @@ final class AppModel {
     /// Stops the chat worker. Image jobs carry on.
     func stopChatWorker() async {
         await chatUnloading?.value
-        guard let chatClient else { return }
-        await chatClient.stop()
+        guard let client = chatClient else { return }
+        await client.stop()
+        // A restart that overlapped this stop may have started a new worker meanwhile: that one stays.
+        guard client === chatClient else { return }
         detachChat()
         chatWorkerState = .stopped
     }
 
+    /// Stops the chat worker and starts a new one. A second call while one runs (a double click, Restart Chat Worker
+    /// during the turn's own restart) joins it, rather than stopping the worker it is starting.
     func restartChatWorker() async {
-        await stopChatWorker()
-        await startChatWorker()
+        if let chatRestarting { return await chatRestarting.value }
+        let task = Task { @MainActor in
+            await self.stopChatWorker()
+            await self.startChatWorker()
+        }
+        chatRestarting = task
+        await task.value
+        if chatRestarting == task { chatRestarting = nil }
     }
 
     /// Restart Chat Worker (the banner and the Worker menu). The chat's turn stops first: a turn that saw its worker go
@@ -662,11 +692,14 @@ final class AppModel {
     /// unload until it ends. So when the image model has to go, the chat waits for the download to finish (its
     /// status line says so) rather than loading beside it (call). Cancelling the calling task (the chat's Stop)
     /// ends the wait without unloading; the caller checks for cancellation afterwards.
-    func prepareForChat(_ chat: ChatModelInfo) async {
+    ///
+    /// Returns the note when it unloaded the image model, for the chat's status line (the status bar has it too).
+    @discardableResult
+    func prepareForChat(_ chat: ChatModelInfo) async -> String? {
         await finishUnloading()
         guard arbiter.holder?.isChat == true, let current = loaded, workerState.isRunning,
             !Self.fits(model(current.key)?.residentGb ?? 10, chat.residentGb, in: budgetGB)
-        else { return }
+        else { return nil }
         let label = model(current.key)?.label ?? current.key
         let note = "Waiting for the download to finish, then \(label) is unloaded to make room for \(chat.label)."
         defer { if chatStatusNote == note { chatStatusNote = nil } }
@@ -674,10 +707,13 @@ final class AppModel {
             chatStatusNote = note
             try? await Task.sleep(for: .milliseconds(50))
             // Stopped, or the worker exited (its model went with it).
-            guard !Task.isCancelled, loaded == current, workerState.isRunning else { return }
+            guard !Task.isCancelled, loaded == current, workerState.isRunning else { return nil }
         }
         await unloadForChat()
-        if loaded == nil { statusNote = "Unloaded \(label) to make room for \(chat.label)." }
+        guard loaded == nil else { return nil }
+        let unloaded = "Unloaded \(label) to make room for \(chat.label)."
+        statusNote = unloaded
+        return unloaded
     }
 
     /// Whether the image worker runs nothing: its client's own state, and `workerState`, which follows it a moment

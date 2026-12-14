@@ -181,15 +181,14 @@ struct SettingsView: View {
     }
 }
 
-/// Settings → Chat, "Images from chat use": image models that are on this Mac (downloaded built-ins, custom folders)
-/// and make images from a prompt. A choice that isn't downloaded yet (the default, before its download) stays shown,
-/// marked, rather than blank.
+/// Settings → Chat, "Images from chat use": `AppModel.chatImageModels`. A choice that isn't downloaded yet (the
+/// default, before its download) stays shown, marked, rather than blank.
 private struct ChatImageModelPicker: View {
     @Environment(AppModel.self) private var app
     @Binding var selection: String
 
     var body: some View {
-        let usable = app.models.filter { $0.modes.contains("txt2img") && ($0.defaultCheckpoint?.cached ?? true) }
+        let usable = app.chatImageModels
         Picker("Images from chat use", selection: $selection) {
             ForEach(usable) { model in
                 Text(model.label).tag(model.key)
