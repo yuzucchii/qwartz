@@ -6,11 +6,13 @@ process (it lowers RLIMIT_NOFILE for good at import); the one check of the real 
 from __future__ import annotations
 
 import contextlib
+import gc
 import json
 import os
 import subprocess
 import sys
 import threading
+import weakref
 from collections import deque
 from dataclasses import replace
 from pathlib import Path
@@ -230,16 +232,23 @@ class FakeBackend:
     def __init__(self, tokenizer: FakeTokenizer | None = None, trimmable: bool = False):
         self.tokenizer = tokenizer or FakeTokenizer()
         self.trimmable = trimmable
+        # Like a RotatingKVCache (is_trimmable: offset < max_size): a trimmable cache stops being trimmable once it
+        # holds this many tokens.
+        self.trimmable_below: int | None = None
         self.replies: deque[list[str]] = deque()
         self.loads: list[str] = []
         self.prefilled: list[list] = []  # the tokens of each phase-one prefill
         self.generated_from: list[list] = []  # the prompt tail each generation started from
         self.penalty_contexts: list[list] = []  # the prompt tokens before that tail, for the penalties
+        self.cache_at_generate: list[list] = []  # the tokens the cache held when each generation started
         self.closed = 0
         self.consumed = 0  # pieces the engine pulled from the stream
         self.frees = 0
         self.saved: dict[str, dict] = {}
         self.copies = 0
+        self.clears = 0  # mx.clear_cache calls outside free()
+        self.live_caches: list[weakref.ref] = []  # every cache new_cache made
+        self.caches_alive_at_clear: list[int] = []  # how many of them were still referenced at each clear_cache
         self.on_piece = None  # called with each piece's index before it is yielded
 
     def info(self) -> dict:
@@ -262,7 +271,14 @@ class FakeBackend:
         self.frees += 1
 
     def new_cache(self, model) -> FakeCache:
-        return FakeCache(trimmable=self.trimmable)
+        cache = FakeCache(trimmable=self.trimmable)
+        self.live_caches.append(weakref.ref(cache))
+        return cache
+
+    def clear_cache(self) -> None:
+        gc.collect()
+        self.clears += 1
+        self.caches_alive_at_clear.append(sum(ref() is not None for ref in self.live_caches))
 
     def session(self, model):
         return contextlib.nullcontext()
@@ -277,6 +293,7 @@ class FakeBackend:
                  on_progress):  # fmt: skip
         self.generated_from.append(list(tokens))
         self.penalty_contexts.append(list(penalty_context))
+        self.cache_at_generate.append(list(cache.tokens))
         pieces = self.replies.popleft()
 
         def stream():
@@ -300,7 +317,7 @@ class FakeBackend:
         return stream()
 
     def trimmable_cache(self, cache) -> bool:
-        return cache.trimmable
+        return cache.trimmable and (self.trimmable_below is None or len(cache.tokens) < self.trimmable_below)
 
     def cache_tokens(self, cache) -> int | None:
         return len(cache.tokens)
@@ -412,6 +429,48 @@ def test_a_cancel_that_arrives_during_load_frees_the_model(engine, backend, big)
     with pytest.raises(ProtocolError) as info:
         run_chat(engine, big, params(user("hi")))
     assert info.value.code == ErrorCode.NOT_LOADED
+
+
+class Weights:
+    """Stands in for the model mlx_lm.load holds while it reads the tokenizer (weakref-able)."""
+
+
+def test_a_load_that_fails_after_reading_the_weights_frees_them(engine, backend, big):
+    # With lazy=False, mlx_lm.load reads every weight and only then loads the tokenizer (utils.py: load). If that
+    # raises, the weights go to MLX's buffer cache, which only clear_cache returns. Until the error is handled, its
+    # traceback holds load's frame and the model in it, so the engine clears those frames before it frees.
+    weights: list[weakref.ref] = []
+
+    def tokenizer_fails(path):
+        model = Weights()
+        weights.append(weakref.ref(model))
+        raise OSError(f"Can't load tokenizer for '{path}'.")
+
+    held_at_free: list[bool] = []
+
+    def free() -> None:
+        gc.collect()
+        held_at_free.append(bool(weights) and weights[-1]() is not None)
+
+    backend.load, backend.free = tokenizer_fails, free
+    with pytest.raises(OSError):
+        load(engine, big)
+    assert held_at_free and held_at_free[-1] is False  # freed after the model was let go
+    with pytest.raises(ProtocolError) as info:
+        run_chat(engine, big, params(user("hi")))
+    assert info.value.code == ErrorCode.NOT_LOADED
+
+
+def test_unload_frees_memory_even_with_no_model_loaded(engine, backend, big):
+    # After a failed load the app believes nothing is loaded; an unload must still return MLX's cache to the OS.
+    engine.unload()
+    assert backend.frees == 1
+    backend.load = lambda path: (_ for _ in ()).throw(MemoryError())
+    with pytest.raises(MemoryError):
+        load(engine, big)
+    frees = backend.frees
+    engine.unload()
+    assert backend.frees == frees + 1
 
 
 def test_info_names_the_engine(engine):
@@ -531,6 +590,37 @@ def test_a_call_left_open_at_the_end_of_the_reply_is_still_parsed(engine, backen
     backend.replies.append(['<tool_call>{"name": "generate_image", "arguments": {"prompt": "x"}}'])
     result, events = run_chat(engine, big, params(user("draw"), tools=TOOLS))
     assert result.finish_reason == "tool_calls" and len(events.of("tool_call")) == 1
+
+
+class MistralTokenizer(FakeTokenizer):
+    """mlx-lm's mistral tool parser: `[TOOL_CALLS]` with an empty end marker (tool_parsers/mistral.py), so a call runs
+    to the end of the reply; the body is a JSON list of calls."""
+
+    def __init__(self):
+        super().__init__(thinking=False)
+        self.tool_call_start, self.tool_call_end = "[TOOL_CALLS]", ""
+        self.tool_parser = self._parse_list
+
+    @staticmethod
+    def _parse_list(text: str, tools) -> dict | list:
+        calls = [{"name": c["name"], "arguments": c["arguments"]} for c in json.loads(text)]
+        return calls[0] if len(calls) == 1 else calls
+
+
+def test_a_tool_call_without_an_end_marker_is_parsed_at_the_end_of_the_reply(engine, backend, big):
+    backend.tokenizer = MistralTokenizer()
+    load(engine, big)
+    body = '[{"name": "generate_image", "arguments": {"prompt": "a cat"}}]'
+    backend.replies.append(["Sure.", " [TOOL_CALLS]", body[:20], body[20:]])
+    result, events = run_chat(engine, big, params(user("draw a cat"), tools=TOOLS))
+    assert events.of("tool_call_error") == []
+    assert [(e["name"], e["arguments"]) for e in events.of("tool_call")] == [("generate_image", {"prompt": "a cat"})]
+    assert result.finish_reason == "tool_calls" and events.text("answer") == "Sure."
+    assert backend.consumed == 4  # the reply ran to its end
+    # Cut off by max_tokens, the same call is dropped (PROTOCOL: finish_reason length).
+    backend.replies.append(["Sure.", " [TOOL_CALLS]", body[:20], body[20:]])
+    result, events = run_chat(engine, big, params(user("draw a cat"), tools=TOOLS, max_tokens=3))
+    assert result.finish_reason == "length" and events.of("tool_call") == [] and events.of("tool_call_error") == []
 
 
 def test_tool_markup_without_tools_is_answer_text(engine, backend, big):
@@ -656,6 +746,51 @@ def test_the_kept_cache_holds_exactly_the_transcript(engine, backend, big):
         assert snapshot.tokens == ["<|im_start|>", "user", "hello", "there", "<|im_end|>"]
         assert snapshot.cache.tokens == snapshot.tokens  # no generation prompt, no reply
         engine.unload()
+
+
+def test_a_cache_that_stops_being_trimmable_during_the_reply_is_never_kept_with_the_reply_in_it(engine, backend, big):
+    # A RotatingKVCache can be trimmed only until its window fills (is_trimmable: offset < max_size). Trimmable at
+    # the snapshot point, it is kept without a copy; if the reply fills the window, it can't be trimmed back, and
+    # keeping it would leave the generation prompt and the reply ahead of the next turn's new tokens.
+    backend.trimmable, backend.trimmable_below = True, 8
+    load(engine, big)
+    backend.replies.append(["a", " b", " c"])
+    run_chat(engine, big, params(*transcript("hello there"), cache_key="k"))  # 5 transcript tokens, 12 after the reply
+    snapshot = engine._snapshot
+    assert snapshot is None or snapshot.cache.tokens == snapshot.tokens
+    backend.replies.append(["ok"])
+    run_chat(engine, big, params(*transcript("hello there", "a b c", "more"), cache_key="k"))
+    assert not any(str(t).startswith("gen") for t in backend.cache_at_generate[-1])  # no stale reply in the cache
+    assert backend.cache_at_generate[-1][:4] == ["<|im_start|>", "user", "hello", "there"]
+
+
+@pytest.mark.parametrize("trimmable", [False, True], ids=["arrays-cache", "kv-cache"])
+def test_generation_always_starts_from_a_cache_holding_exactly_the_prompt_before_it(engine, backend, big, trimmable):
+    backend.trimmable = trimmable
+    load(engine, big)
+    turns = ["how are you"]
+    for reply in (["Fine", " thanks."], ["Sure."], ["Bye."]):
+        backend.replies.append(reply)
+        run_chat(engine, big, params(*transcript(*turns), cache_key="k"))
+        prompt = backend.tokenizer.apply_chat_template(build_template_messages(params(*transcript(*turns))),
+                                                       add_generation_prompt=True, enable_thinking=False)  # fmt: skip
+        assert backend.cache_at_generate[-1] + backend.generated_from[-1] == prompt
+        turns += ["".join(reply), "go on"]
+
+
+def test_the_buffer_cache_is_cleared_after_each_chat_with_the_live_cache_let_go(engine, backend, big):
+    # The live cache and the prefill's arrays go to MLX's buffer cache when the chat ends; mlx-lm clears it during a
+    # reply but not at its end, so the worker would hold it while the model stays loaded.
+    load(engine, big)
+    backend.replies.extend([["ok"], ["ok"], ["a", " b"]])
+    run_chat(engine, big, params(user("hi")))  # no cache key: nothing is kept
+    assert backend.clears == 1 and backend.caches_alive_at_clear[-1] == 0
+    run_chat(engine, big, params(*transcript("hi"), cache_key="k"))  # the copy is kept; the live cache is not
+    assert backend.clears == 2 and backend.caches_alive_at_clear[-1] == 0 and engine._snapshot.cache.copied
+    cancel = threading.Event()
+    backend.on_piece = lambda i: cancel.set() if i == 1 else None
+    result, _ = run_chat(engine, big, params(*transcript("hi", "ok", "more"), cache_key="k"), cancel)
+    assert result.finish_reason == "cancelled" and backend.clears == 3
 
 
 def test_a_different_transcript_rebuilds_the_cache(engine, backend, big):

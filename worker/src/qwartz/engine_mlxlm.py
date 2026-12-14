@@ -8,8 +8,9 @@ facts behind each call, with their sources in mlx_lm/, are in RECON §17.
   when it is left out), `tools` only when there are some, and the generation prompt.
 - **Prompt cache.** The engine keeps the cache of the last conversation, holding exactly the transcript: the prompt
   without the generation prompt and thinking tail. A Qwen3.5 cache can't be trimmed (`ArraysCache`), so it is copied
-  at that point, as mlx-lm's server does in `LRUPromptCache`; a cache that can be trimmed (Phi's `KVCache`) is
-  trimmed back to it after the reply instead, which costs no memory. The next request with the same `cache_key`
+  at that point, as mlx-lm's server does in `LRUPromptCache`; a cache that can be trimmed there (Phi's `KVCache`) is
+  trimmed back to it after the reply instead, which costs no memory, and let go if the reply made it untrimmable (a
+  `RotatingKVCache` whose window filled). The next request with the same `cache_key`
   whose prompt starts with those tokens prefills only the rest; anything else rebuilds the cache. `unload` saves it
   to `<cache_dir>/<cache_key>.safetensors` and the next `chat` with that key reads it back (once).
 - **Generation** runs in two steps: a prefill of the transcript up to the snapshot point, the way `generate_step`
@@ -17,6 +18,9 @@ facts behind each call, with their sources in mlx_lm/, are in RECON §17.
   with the generation prompt. The penalties still see the prompt's last tokens before that point
   (`PENALTY_CONTEXT`), as they would in one `stream_generate` over the whole prompt. Every reply piece goes through `ChatTextRouter`; cancel is checked on every token, and
   the stream is closed at a cancel or at the end of the first tool call, which `tokenizer.tool_parser` reads.
+- **Memory.** A load that fails after mlx-lm read the weights, `unload` (even with nothing loaded) and the end of each
+  chat return MLX's buffer cache to the OS, so the chat worker holds only the model and the kept prompt cache while
+  an image job runs.
 
 Everything that touches mlx or mlx-lm goes through `MlxLmBackend`, so the tests drive this engine with a fake one
 and never import mlx-lm (it lowers RLIMIT_NOFILE for good at import, RECON §17).
@@ -34,6 +38,7 @@ import os
 import platform
 import subprocess
 import time
+import traceback
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
@@ -150,11 +155,14 @@ def _common_prefix(a: list, b: list) -> int:
 
 @dataclass
 class _Snapshot:
-    """A prompt cache that holds exactly `tokens`, for the conversation `cache_key`."""
+    """A prompt cache that holds exactly `tokens`, for the conversation `cache_key`. A `live` one is the cache the
+    reply goes into, kept without a copy because it could be trimmed at the snapshot point: until `_keep` trims it
+    back, it also holds the generation prompt and the reply."""
 
     cache_key: str
     tokens: list
     cache: Any
+    live: bool = False
 
 
 class _PromptProgress:
@@ -217,11 +225,15 @@ class MlxChatEngine(ChatEngine):
         ctx.check_cancel()
         self._backend.reset_peak()
         started = time.monotonic()
-        model, tokenizer = self._backend.load(spec.path)
         try:
+            model, tokenizer = self._backend.load(spec.path)
             ctx.check_cancel()  # loading can't stop halfway: a cancel that came meanwhile frees the model now
-        except Cancelled:
-            del model, tokenizer
+        except BaseException as e:
+            # mlx_lm.load reads every weight before the tokenizer (lazy=False), so a failure there, or a cancel, leaves
+            # them to MLX's buffer cache. The traceback holds load's frame and the model in it until the server has
+            # reported the error: clear those frames first, so the free returns the weights to the OS now.
+            model = tokenizer = None
+            traceback.clear_frames(e.__traceback__)
             self._backend.free()
             raise
         self._model, self._tokenizer, self._spec = model, tokenizer, spec
@@ -229,14 +241,16 @@ class MlxChatEngine(ChatEngine):
         return {"bits": saved_chat_bits(Path(spec.path))}
 
     def unload(self) -> None:
-        if self._model is None:
-            self._snapshot = None
-            return
-        self._save_snapshot()
+        """Save the kept prompt cache, drop the model and free MLX's memory. The free runs with nothing loaded too:
+        after a failed load the app believes no model is loaded, and its unload must still release what's left."""
+        loaded = self._model is not None
+        if loaded:
+            self._save_snapshot()
         self._model = self._tokenizer = self._spec = None
         self._snapshot = None
         self._backend.free()
-        log.info("chat model unloaded; memory %s", self._backend.memory())
+        if loaded:
+            log.info("chat model unloaded; memory %s", self._backend.memory())
 
     # Chat --------------------------------------------------------------------------------------------------
 
@@ -288,8 +302,8 @@ class MlxChatEngine(ChatEngine):
                 if mark > start:
                     backend.prefill(model, cache, prompt[start:mark], lambda done: progress(done))
                 if key is not None and mark > 0:
-                    kept = cache if backend.trimmable_cache(cache) else backend.copy(cache)
-                    snapshot = _Snapshot(key, prompt[:mark], kept)
+                    live = backend.trimmable_cache(cache)
+                    snapshot = _Snapshot(key, prompt[:mark], cache if live else backend.copy(cache), live=live)
                 offset = mark - start
                 stream = backend.generate(
                     model,
@@ -332,6 +346,11 @@ class MlxChatEngine(ChatEngine):
             raise
         finally:
             self._keep(snapshot)
+            # mlx-lm clears MLX's buffer cache during a reply but not at its end: let go of the live cache (unless it
+            # was kept) and the stream, then return what they held, so a loaded model costs only its weights and the
+            # kept cache.
+            cache = snapshot = stream = None
+            backend.clear_cache()
         prefill_seconds = (first_token_at - started) if first_token_at is not None else None
         processed = len(prompt) - start
         return ChatResult(
@@ -422,12 +441,17 @@ class MlxChatEngine(ChatEngine):
         return None, 0
 
     def _keep(self, snapshot: _Snapshot | None) -> None:
-        """Keep the snapshot for the next request. A cache that can be trimmed was used for the reply itself, so it
-        is trimmed back to the snapshot's tokens first; one whose length can't be read is let go."""
+        """Keep the snapshot for the next request. A copy holds its tokens already. A live one was used for the reply
+        itself, so it is trimmed back to the snapshot's tokens first. It is let go when it can no longer be trimmed (a
+        `RotatingKVCache` is trimmable only while `offset < max_size`, and the reply can fill its window), when its
+        length can't be read, or when the trim doesn't land exactly on the snapshot's tokens."""
         if snapshot is None:
             return
         backend = self._backend
-        if backend.trimmable_cache(snapshot.cache):
+        if snapshot.live:
+            if not backend.trimmable_cache(snapshot.cache):
+                log.info("the prompt cache can't be trimmed back after the reply; the next turn prefills it all")
+                return
             held = backend.cache_tokens(snapshot.cache)
             extra = held - len(snapshot.tokens) if held is not None else -1
             if extra < 0:
@@ -566,6 +590,12 @@ class MlxLmBackend:
         import mlx.core as mx
 
         gc.collect()
+        mx.clear_cache()
+
+    def clear_cache(self) -> None:
+        """Return MLX's buffer cache to the OS (the arrays still referenced stay)."""
+        import mlx.core as mx
+
         mx.clear_cache()
 
     def new_cache(self, model: Any) -> list:

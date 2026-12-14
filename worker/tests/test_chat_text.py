@@ -146,6 +146,30 @@ def test_any_split_gives_the_same_result(split):
         assert tools(items) == ["<tool_call>x</tool_call>"]
 
 
-def test_tool_markers_come_in_pairs():
+def test_an_end_marker_needs_a_start_marker():
     with pytest.raises(ValueError):
-        ChatTextRouter(False, START, None)
+        ChatTextRouter(False, None, END)
+
+
+@pytest.mark.parametrize("end", ["", None])
+def test_a_tool_start_without_an_end_marker_runs_to_the_end_of_the_reply(end):
+    # mlx-lm's mistral parser has tool_call_end = "": its state machine keeps the call open until the reply ends
+    # (generate.py: an empty end adds no way out of the "tool" state). An empty end must not close the call at once.
+    router = ChatTextRouter(False, "[TOOL_CALLS]", end)
+    assert router.feed("Sure. [TOOL_CALLS]") == [("delta", "answer", "Sure.")]
+    assert not router.tool_complete
+    assert router.feed('[{"name": "generate_image", ') == []
+    assert router.feed('"arguments": {"prompt": "a cat"}}]') == []
+    assert router.finish() == [("tool", '[TOOL_CALLS][{"name": "generate_image", "arguments": {"prompt": "a cat"}}]')]
+    assert not router.tool_complete
+
+
+def test_whitespace_between_two_runs_of_one_channel_is_kept():
+    # Only the start and the end of each channel's whole text lose their whitespace: an answer split by a stray
+    # <think>…</think> keeps the whitespace on both sides of the cut, so its texts joined are its text.
+    items = run(ChatTextRouter(False, None, None), "Hello <think>x</think> world")
+    assert channel(items, "answer") == "Hello  world"
+    assert channel(items, "reasoning") == "x"
+    items = run(ChatTextRouter(True, None, None), "one\n</think>\n\nA.<think>\ntwo\n</think>\nB.\n")
+    assert channel(items, "reasoning") == "one\n\ntwo"
+    assert channel(items, "answer") == "A.\nB."

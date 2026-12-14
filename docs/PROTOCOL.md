@@ -312,7 +312,7 @@ Events, in order:
 | event | fields | meaning |
 |---|---|---|
 | `prompt_progress` | `done`, `total` | prefill progress in tokens, counting only the part of the prompt that isn't in the prompt cache. It starts at 0 and ends at `done == total`. mlx-lm reports every 2048 tokens |
-| `chat_delta` | `channel` (`reasoning` or `answer`), `text` | the reply as it is generated. A channel's texts, joined, are that channel's full text. The think markers never appear in it, and neither does tool-call markup outside the reasoning (inside it, markers are plain reasoning text; see Reasoning below) |
+| `chat_delta` | `channel` (`reasoning` or `answer`), `text` | the reply as it is generated. A channel's texts, joined, are that channel's full text, less the whitespace at its very start and end (models write `\n</think>\n\n` around the switch; whitespace where the other channel cut in is kept). The think markers never appear in it, and neither does tool-call markup outside the reasoning (inside it, markers are plain reasoning text; see Reasoning below) |
 | `tool_call` | `call_id`, `name`, `arguments` (object) | a tool call that parsed. `call_id` is unique within the worker session; the app uses it as the call's `id` and as the result's `tool_call_id` |
 | `tool_call_error` | `raw`, `reason` | a tool call that didn't parse: `raw` is the model's text from the start marker on, `reason` is the parser's message |
 | `chat_done` | `finish_reason`, `prompt_tokens`, `generation_tokens`, `prompt_tps`, `generation_tps`, `peak_memory` | terminal. The counts are ints. The speeds (tokens per second) and `peak_memory` (GB, `mx.get_peak_memory()`) are numbers, or null when there is nothing to measure |
@@ -325,7 +325,7 @@ Events, in order:
 
 **Reasoning.** With `think` on a model that thinks, the prompt already opens the reasoning (Qwen's ends in `<think>\n`), so the reply starts on the `reasoning` channel and moves to `answer` at `</think>`. A `<think>` in the answer moves it back. Tool-call markers inside the reasoning are plain reasoning text. Without thinking, everything is `answer`.
 
-**Tools.** The calls are parsed with the model's own `tokenizer.tool_parser` (Qwen: `qwen3_coder` XML between `<tool_call>` and `</tool_call>`). A model without tool calling never gets `tools`; the app checks `chat_models[].tools` first.
+**Tools.** The calls are parsed with the model's own `tokenizer.tool_parser` (Qwen: `qwen3_coder` XML between `<tool_call>` and `</tool_call>`). A parser with no end marker (mlx-lm's `mistral`: `[TOOL_CALLS]` and `""`) keeps the call open to the end of the reply, as mlx-lm does, and it is parsed there (`stop`) or dropped (`length`). A model without tool calling never gets `tools`; the app checks `chat_models[].tools` first.
 
 **Prompt cache.**
 - The worker keeps the prompt cache of the last conversation, under its `cache_key`. A request with that key whose prompt tokens start with the cached tokens prefills only the rest; anything else rebuilds the cache.

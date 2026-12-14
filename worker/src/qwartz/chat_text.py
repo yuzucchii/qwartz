@@ -6,12 +6,15 @@ holds back the end of a piece that could still turn into a marker. It has four s
 - **reasoning**, until `think_end`, which switches to the answer. Tool markers here are plain reasoning text;
 - **answer**, until `think_start` (back to reasoning) or `tool_start` (a tool call);
 - **tool**, until `tool_end`: the call's text, markers included, comes out as one `("tool", raw)` item and the
-  router is done (`tool_complete`). A chat carries at most one call, so the engine stops generating there;
+  router is done (`tool_complete`). A chat carries at most one call, so the engine stops generating there. A parser
+  without an end marker (mlx-lm's mistral: `tool_call_end = ""`) keeps the call open to the end of the reply, as
+  mlx-lm's own state machine does (generate.py), and `finish()` hands it over;
 - **done**: everything after is ignored.
 
-Whitespace at the edges of each run of one channel is dropped: models write `"\\n</think>\\n\\n"` around the switch,
-and the templates trim both channels when the transcript comes back. Whitespace inside a run is kept, even when it
-arrives in a piece of its own (it is held until more text follows).
+Whitespace at the start and the end of each channel's text is dropped: models write `"\\n</think>\\n\\n"` around the
+switch, and the templates trim both channels when the transcript comes back. All other whitespace is kept, even when
+it arrives in a piece of its own or sits where a channel's run was cut by the other channel (it is held until more
+text of that channel follows), so a channel's texts joined are its text without the markers (PROTOCOL: chat_delta).
 """
 
 from __future__ import annotations
@@ -22,7 +25,8 @@ REASONING, ANSWER, TOOL, DONE = "reasoning", "answer", "tool", "done"
 class ChatTextRouter:
     """`feed(text)` and `finish()` return items `("delta", channel, text)` or `("tool", raw)`. `raw` is the model's
     text from the tool start marker on; it ends with the end marker when `tool_complete` is true, and otherwise (from
-    `finish()`, the reply ended inside the call) it is cut off. Markers set to None are never looked for."""
+    `finish()`, the reply ended inside the call, or the parser has no end marker) it is cut off. Markers set to None
+    or "" are never looked for."""
 
     def __init__(
         self,
@@ -32,8 +36,9 @@ class ChatTextRouter:
         think_start: str | None = "<think>",
         think_end: str | None = "</think>",
     ):
-        if (tool_start is None) != (tool_end is None):
-            raise ValueError("tool_start and tool_end come together, or not at all")
+        tool_start, tool_end = tool_start or None, tool_end or None
+        if tool_end is not None and tool_start is None:
+            raise ValueError("a tool_end needs a tool_start")
         self._transitions: dict[str, dict[str, str]] = {REASONING: {}, ANSWER: {}}
         if think_start and think_end:
             self._transitions[ANSWER][think_start] = REASONING
@@ -45,8 +50,9 @@ class ChatTextRouter:
         self._tool_end = tool_end
         self._state = REASONING if start_in_reasoning else ANSWER
         self._buffer = ""  # text not routed yet: the possible start of a marker
-        self._run_started = False  # the current channel run has sent text (its leading whitespace is gone)
-        self._space = ""  # whitespace at the end of the run so far, sent only if more text follows
+        self._started: set[str] = set()  # channels that have sent text (their leading whitespace is gone)
+        self._space = {REASONING: "", ANSWER: ""}  # whitespace at the end of each channel's text so far, sent only
+        # if more text of that channel follows
         self._tool_raw = ""
         self.tool_complete = False
 
@@ -60,20 +66,20 @@ class ChatTextRouter:
             found = _earliest(self._buffer, markers)
             if found is None:
                 keep = _partial_marker_length(self._buffer, markers)
-                self._text(self._buffer[: len(self._buffer) - keep], end_of_run=False, items=items)
+                self._text(self._buffer[: len(self._buffer) - keep], items)
                 self._buffer = self._buffer[len(self._buffer) - keep :]
                 return items
             index, marker = found
-            self._text(self._buffer[:index], end_of_run=True, items=items)
+            self._text(self._buffer[:index], items)
             self._buffer = self._buffer[index + len(marker) :]
-            self._switch(markers[marker])
+            self._state = markers[marker]
             if self._state == TOOL:
                 self._tool_raw = marker
         if self._state == TOOL:
             self._tool_raw += self._buffer
             self._buffer = ""
-            assert self._tool_start is not None and self._tool_end is not None
-            end = self._tool_raw.find(self._tool_end, len(self._tool_start))
+            assert self._tool_start is not None
+            end = self._tool_raw.find(self._tool_end, len(self._tool_start)) if self._tool_end is not None else -1
             if end >= 0:
                 items.append(("tool", self._tool_raw[: end + len(self._tool_end)]))
                 self.tool_complete = True
@@ -84,29 +90,25 @@ class ChatTextRouter:
         """The text still held back, or the unfinished tool call. Nothing comes out after this."""
         items: list[tuple] = []
         if self._state in (REASONING, ANSWER):
-            self._text(self._buffer, end_of_run=True, items=items)
+            self._text(self._buffer, items)  # whitespace still held at the end of a channel is never sent
         elif self._state == TOOL:
             items.append(("tool", self._tool_raw + self._buffer))
         self._buffer = ""
         self._state = DONE
         return items
 
-    def _switch(self, state: str) -> None:
-        self._state = state
-        self._run_started = False
-        self._space = ""
-
-    def _text(self, text: str, *, end_of_run: bool, items: list[tuple]) -> None:
-        if not self._run_started:
+    def _text(self, text: str, items: list[tuple]) -> None:
+        channel = self._state
+        if channel not in self._started:
             text = text.lstrip()
             if not text:
                 return
-            self._run_started = True
-        text = self._space + text
+            self._started.add(channel)
+        text = self._space[channel] + text
         body = text.rstrip()
-        self._space = "" if end_of_run else text[len(body) :]
+        self._space[channel] = text[len(body) :]
         if body:
-            items.append(("delta", self._state, body))
+            items.append(("delta", channel, body))
 
 
 def _earliest(text: str, markers: dict[str, str]) -> tuple[int, str] | None:
