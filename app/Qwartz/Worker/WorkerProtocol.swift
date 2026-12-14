@@ -66,7 +66,7 @@ private struct CancelParams: Encodable, Sendable {
 // MARK: - Chat requests (PROTOCOL.md, Chat worker)
 
 /// Any JSON value: tool arguments and tool schemas, whose keys are the model's and the template's, not the
-/// protocol's. They go through `JSONSerialization`, never through a coder with a key strategy, which would rename
+/// protocol's. They are written by `jsonData()`, never by a coder with a key strategy, which would rename
 /// `negativePrompt` or `additionalProperties` (dictionary keys included).
 enum JSONValue: Sendable, Hashable {
     case string(String)
@@ -74,29 +74,32 @@ enum JSONValue: Sendable, Hashable {
     case bool(Bool)
     case null
     case array([JSONValue])
-    case object([String: JSONValue])
+    /// Keys in the order they were written (`JSONObject`).
+    case object(JSONObject)
 
     /// A value from `JSONSerialization` (or Swift values of the same kinds). A boolean is told from the numbers
-    /// 0 and 1 by its CFBoolean type. Anything JSON can't hold becomes `null`.
+    /// 0 and 1 by its CFBoolean type. Anything JSON can't hold becomes `null`. Objects come out with their keys
+    /// sorted: `JSONSerialization` doesn't keep the order it read.
     init(any value: Any) {
         switch value {
         case let number as NSNumber:
             self = CFGetTypeID(number) == CFBooleanGetTypeID() ? .bool(number.boolValue) : .number(number.doubleValue)
         case let string as String: self = .string(string)
         case let array as [Any]: self = .array(array.map(JSONValue.init(any:)))
-        case let object as [String: Any]: self = .object(object.mapValues(JSONValue.init(any:)))
+        case let object as [String: Any]: self = .object(JSONObject(object.mapValues(JSONValue.init(any:))))
         default: self = .null
         }
     }
 
-    /// The value for `JSONSerialization`. Whole numbers within ±2⁵³ become integers, so `1024` doesn't go out as
-    /// `1024.0`. A NaN or an infinity is left as it is, and `JSONSerialization.isValidJSONObject` refuses it.
+    /// The value for `JSONSerialization`, which loses the objects' key order. Whole numbers within ±2⁵³ become
+    /// integers, so `1024` doesn't go out as `1024.0`. A NaN or an infinity is left as it is, and
+    /// `JSONSerialization.isValidJSONObject` refuses it.
     var any: Any {
         switch self {
         case .string(let string):
             return string
         case .number(let number):
-            if number.rounded() == number, abs(number) <= 9_007_199_254_740_992 { return Int(number) }
+            if let integer = Self.integer(number) { return integer }
             return number
         case .bool(let bool):
             return bool
@@ -105,9 +108,123 @@ enum JSONValue: Sendable, Hashable {
         case .array(let array):
             return array.map(\.any)
         case .object(let object):
-            return object.mapValues(\.any)
+            return object.dictionary.mapValues(\.any)
         }
     }
+
+    /// Compact JSON text in UTF-8, each object's keys in their order: the chat template writes a tool with
+    /// `tool | tojson`, which keeps the order it is given, so the model sees a schema as it was written (and as
+    /// RECON §17 measured it). Control characters are escaped, so the text never holds a line break. Whole numbers
+    /// within ±2⁵³ are written as integers, other numbers in Swift's shortest round-trip form. Throws
+    /// `EncodingError` on a NaN or an infinity, which JSON can't hold.
+    func jsonData() throws -> Data {
+        var text = ""
+        try write(to: &text)
+        return Data(text.utf8)
+    }
+
+    private static func integer(_ number: Double) -> Int? {
+        number.rounded() == number && abs(number) <= 9_007_199_254_740_992 ? Int(number) : nil
+    }
+
+    private func write(to text: inout String) throws {
+        switch self {
+        case .string(let string):
+            Self.write(string, to: &text)
+        case .number(let number):
+            guard number.isFinite else {
+                throw EncodingError.invalidValue(number, .init(codingPath: [], debugDescription: "JSON can't hold \(number)."))
+            }
+            text += Self.integer(number).map(String.init) ?? "\(number)"
+        case .bool(let bool):
+            text += bool ? "true" : "false"
+        case .null:
+            text += "null"
+        case .array(let array):
+            text += "["
+            for (index, element) in array.enumerated() {
+                if index > 0 { text += "," }
+                try element.write(to: &text)
+            }
+            text += "]"
+        case .object(let object):
+            text += "{"
+            for (index, entry) in object.entries.enumerated() {
+                if index > 0 { text += "," }
+                Self.write(entry.key, to: &text)
+                text += ":"
+                try entry.value.write(to: &text)
+            }
+            text += "}"
+        }
+    }
+
+    /// A JSON string (RFC 8259 §7): the quote, the backslash and the control characters escaped, the rest as is.
+    private static func write(_ string: String, to text: inout String) {
+        text += "\""
+        for scalar in string.unicodeScalars {
+            switch scalar {
+            case "\"": text += "\\\""
+            case "\\": text += "\\\\"
+            case "\n": text += "\\n"
+            case "\r": text += "\\r"
+            case "\t": text += "\\t"
+            case "\u{08}": text += "\\b"
+            case "\u{0C}": text += "\\f"
+            case _ where scalar.value < 0x20: text += String(format: "\\u%04x", scalar.value)
+            default: text.unicodeScalars.append(scalar)
+            }
+        }
+        text += "\""
+    }
+}
+
+/// A JSON object that keeps its keys in the order they were written (a literal keeps its order). Two objects with
+/// the same entries are equal whatever their order, as in JSON.
+struct JSONObject: Sendable, Hashable {
+    /// The keys, in order; each is in `dictionary`.
+    private(set) var keys: [String] = []
+    /// The entries by key.
+    private(set) var dictionary: [String: JSONValue] = [:]
+
+    init() {}
+
+    /// The entries in this order. A repeated key keeps its first place and takes its last value.
+    init(_ entries: [(String, JSONValue)]) {
+        for (key, value) in entries { self[key] = value }
+    }
+
+    /// A dictionary's entries, its keys sorted so that the text doesn't depend on hashing.
+    init(_ dictionary: [String: JSONValue]) {
+        self.init(dictionary.sorted { $0.key < $1.key }.map { ($0.key, $0.value) })
+    }
+
+    var count: Int { keys.count }
+    var isEmpty: Bool { keys.isEmpty }
+
+    /// The entries in order.
+    var entries: [(key: String, value: JSONValue)] {
+        keys.compactMap { key in dictionary[key].map { (key, $0) } }
+    }
+
+    /// A new key goes last; setting nil removes the key.
+    subscript(key: String) -> JSONValue? {
+        get { dictionary[key] }
+        set {
+            if let newValue {
+                if dictionary.updateValue(newValue, forKey: key) == nil { keys.append(key) }
+            } else if dictionary.removeValue(forKey: key) != nil {
+                keys.removeAll { $0 == key }
+            }
+        }
+    }
+
+    static func == (lhs: JSONObject, rhs: JSONObject) -> Bool { lhs.dictionary == rhs.dictionary }
+    func hash(into hasher: inout Hasher) { hasher.combine(dictionary) }
+}
+
+extension JSONObject: ExpressibleByDictionaryLiteral {
+    init(dictionaryLiteral elements: (String, JSONValue)...) { self.init(elements) }
 }
 
 extension JSONValue: ExpressibleByStringLiteral, ExpressibleByIntegerLiteral, ExpressibleByFloatLiteral,
@@ -118,9 +235,8 @@ extension JSONValue: ExpressibleByStringLiteral, ExpressibleByIntegerLiteral, Ex
     init(floatLiteral value: Double) { self = .number(value) }
     init(booleanLiteral value: Bool) { self = .bool(value) }
     init(arrayLiteral elements: JSONValue...) { self = .array(elements) }
-    init(dictionaryLiteral elements: (String, JSONValue)...) {
-        self = .object(Dictionary(elements, uniquingKeysWith: { _, last in last }))
-    }
+    /// Keeps the literal's order.
+    init(dictionaryLiteral elements: (String, JSONValue)...) { self = .object(JSONObject(elements)) }
 }
 
 /// A tool call in an assistant message: the worker's `tool_call` event, sent back with the transcript.
@@ -128,10 +244,11 @@ struct ToolCallPayload: Sendable, Hashable {
     /// The event's `call_id`; the tool message that answers it carries it as `tool_call_id`.
     var id: String
     var name: String
-    /// Always an object (PROTOCOL.md, chat), keys exactly as the model wrote them.
+    /// Always an object (PROTOCOL.md, chat), keys exactly as the model wrote them. They go out sorted: the event
+    /// was read with `JSONSerialization`, which doesn't keep their order.
     var arguments: [String: JSONValue]
 
-    var jsonObject: [String: Any] { ["id": id, "name": name, "arguments": JSONValue.object(arguments).any] }
+    var json: JSONValue { ["id": .string(id), "name": .string(name), "arguments": .object(JSONObject(arguments))] }
 }
 
 /// One message of the transcript a `chat` carries.
@@ -152,31 +269,29 @@ struct ChatMessagePayload: Sendable, Hashable {
 
     /// The wire form. Only the fields of this message's own role go out, and nil or empty ones are left out:
     /// the worker refuses another role's field when it holds something.
-    var jsonObject: [String: Any] {
-        var object: [String: Any] = ["role": role.rawValue, "content": content]
+    var json: JSONValue {
+        var object: JSONObject = ["role": .string(role.rawValue), "content": .string(content)]
         switch role {
         case .assistant:
-            if let reasoningContent, !reasoningContent.isEmpty { object["reasoning_content"] = reasoningContent }
-            if let toolCalls, !toolCalls.isEmpty { object["tool_calls"] = toolCalls.map(\.jsonObject) }
+            if let reasoningContent, !reasoningContent.isEmpty { object["reasoning_content"] = .string(reasoningContent) }
+            if let toolCalls, !toolCalls.isEmpty { object["tool_calls"] = .array(toolCalls.map(\.json)) }
         case .tool:
-            if let toolCallId { object["tool_call_id"] = toolCallId }
+            if let toolCallId { object["tool_call_id"] = .string(toolCallId) }
         case .system, .user:
             break
         }
-        return object
+        return .object(object)
     }
 }
 
 extension ChatSampling {
     /// The wire form (PROTOCOL.md, chat, `sampling`). A nil setting is left out, which takes the model's default.
-    var jsonObject: [String: Any] {
-        let settings: [(String, Any?)] = [
-            ("temperature", temperature), ("top_p", topP), ("top_k", topK), ("min_p", minP),
+    var json: JSONValue {
+        let settings: [(String, Double?)] = [
+            ("temperature", temperature), ("top_p", topP), ("top_k", topK.map { Double($0) }), ("min_p", minP),
             ("presence_penalty", presencePenalty), ("repetition_penalty", repetitionPenalty),
         ]
-        return settings.reduce(into: [:]) { object, setting in
-            if let value = setting.1 { object[setting.0] = value }
-        }
+        return .object(JSONObject(settings.compactMap { key, value in value.map { (key, JSONValue.number($0)) } }))
     }
 }
 
@@ -184,7 +299,7 @@ extension ChatSampling {
 struct ChatLoadParams: Sendable, Equatable {
     var model: String
 
-    var jsonObject: [String: Any] { ["model": model] }
+    var json: JSONObject { ["model": .string(model)] }
 }
 
 /// One chat turn: the whole transcript, oldest first (PROTOCOL.md, chat).
@@ -201,14 +316,15 @@ struct ChatParams: Sendable, Equatable {
     /// `<chat id>:<model key>`, or nil for no prompt-cache reuse. A blank key is left out too: the worker refuses one.
     var cacheKey: String?
 
-    var jsonObject: [String: Any] {
-        var object: [String: Any] = [
-            "model": model, "messages": messages.map(\.jsonObject), "think": think, "max_tokens": maxTokens,
-            "context_limit": contextLimit,
-        ]
-        if let tools { object["tools"] = tools.map(\.any) }
-        if let sampling { object["sampling"] = sampling.jsonObject }
-        if let cacheKey, !cacheKey.allSatisfy(\.isWhitespace) { object["cache_key"] = cacheKey }
+    /// The fields in PROTOCOL's order; `tools` keep the order they were written in.
+    var json: JSONObject {
+        var object: JSONObject = ["model": .string(model), "messages": .array(messages.map(\.json))]
+        if let tools { object["tools"] = .array(tools) }
+        object["think"] = .bool(think)
+        if let sampling { object["sampling"] = sampling.json }
+        object["max_tokens"] = .number(Double(maxTokens))
+        object["context_limit"] = .number(Double(contextLimit))
+        if let cacheKey, !cacheKey.allSatisfy(\.isWhitespace) { object["cache_key"] = .string(cacheKey) }
         return object
     }
 }
@@ -272,8 +388,8 @@ enum WorkerCommand: Sendable, Equatable {
     /// One protocol line, newline included.
     func encodedLine(id: String) throws -> Data {
         switch self {
-        case .loadChat(let p): return try serializedLine(id: id, fields: p.jsonObject)
-        case .chat(let p): return try serializedLine(id: id, fields: p.jsonObject)
+        case .loadChat(let p): return try writtenLine(id: id, fields: p.json)
+        case .chat(let p): return try writtenLine(id: id, fields: p.json)
         default: break
         }
         let encoder = JSONEncoder()
@@ -284,20 +400,13 @@ enum WorkerCommand: Sendable, Equatable {
         return data
     }
 
-    /// A line built with `JSONSerialization`, for the chat commands: their keys are written in snake_case here, and
-    /// the keys inside tool arguments and schemas are left exactly as they are.
-    private func serializedLine(id: String, fields: [String: Any]) throws -> Data {
-        var object = fields
-        object["v"] = WorkerProtocol.version
-        object["id"] = id
-        object["cmd"] = name
-        // `JSONSerialization.data` raises an Objective-C exception, which can't be caught, on what JSON can't
-        // hold (NaN, infinity): check first.
-        guard JSONSerialization.isValidJSONObject(object) else {
-            throw EncodingError.invalidValue(
-                object, .init(codingPath: [], debugDescription: "\(name) holds a value JSON can't represent (NaN or infinity)."))
-        }
-        var data = try JSONSerialization.data(withJSONObject: object, options: [.withoutEscapingSlashes, .sortedKeys])
+    /// A line written by `JSONValue.jsonData()`, for the chat commands: their keys are written in snake_case here,
+    /// the keys inside tool arguments and schemas are left exactly as they are, and every object keeps its order
+    /// (the envelope first). A NaN or an infinity throws `EncodingError`.
+    private func writtenLine(id: String, fields: JSONObject) throws -> Data {
+        var object: JSONObject = ["v": .number(Double(WorkerProtocol.version)), "id": .string(id), "cmd": .string(name)]
+        for (key, value) in fields.entries { object[key] = value }
+        var data = try JSONValue.object(object).jsonData()
         data.append(0x0A)
         return data
     }
@@ -530,7 +639,7 @@ struct EventLine: Sendable, Equatable {
             throw DecodingError.dataCorrupted(
                 .init(codingPath: [], debugDescription: "tool_call needs a string call_id and name and an arguments object"))
         }
-        return .toolCall(callId: callId, name: name, arguments: arguments)
+        return .toolCall(callId: callId, name: name, arguments: arguments.dictionary)
     }
 
     static func decode(_ line: Data) throws -> EventLine {

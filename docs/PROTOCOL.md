@@ -285,7 +285,7 @@ The next `chat` in that tool loop sends the whole transcript again, now ending w
 |---|---|---|
 | `model` | string, required | the loaded model's key. With no model loaded, or another one: `not_loaded` |
 | `messages` | non-empty list, required | the whole transcript, oldest first (next table). The app owns it; between requests the worker keeps only the prompt cache |
-| `tools` | list or null | OpenAI-style function objects, passed to the chat template unchanged (keys included). Only for models with tool calling (`chat_models[].tools`); otherwise `unsupported`. An empty list counts as null, for every model |
+| `tools` | list or null | OpenAI-style function objects, passed to the chat template unchanged: their keys, and the keys' order (templates write `tool \| tojson`, which keeps it, so the app sends a schema in the order it was written). Only for models with tool calling (`chat_models[].tools`); otherwise `unsupported`. An empty list counts as null, for every model |
 | `think` | bool, default false | passed to the template as `enable_thinking` on every request. No effect on a model without thinking |
 | `sampling` | object or null | `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repetition_penalty`, each a number or null. A null or missing key takes the model's default for this `think` (`sampling_think` or `sampling_plain`) |
 | `max_tokens` | int 1 … 32768, required | cap on generated tokens, reasoning included |

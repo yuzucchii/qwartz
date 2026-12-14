@@ -594,11 +594,11 @@ Run by the main session, not a subagent. Downloads: about 8.2 GB (both defaults)
 
 **Interfaces:**
 - Produces:
-  - `enum JSONValue: Sendable, Hashable { string(String), number(Double), bool(Bool), null, array([JSONValue]), object([String: JSONValue]) }`, with `init(any:)` and `var any: Any` for `JSONSerialization`.
+  - `enum JSONValue: Sendable, Hashable { string(String), number(Double), bool(Bool), null, array([JSONValue]), object(JSONObject) }`, with `init(any:)` and `var any: Any` for `JSONSerialization`, and `jsonData()`, which writes compact JSON keeping each object's key order. `JSONObject` (review fix) keeps the order its keys were written in (a literal keeps its order; a `[String: JSONValue]` goes in sorted), has `subscript(key)`, `keys`, `entries` and `dictionary`, and compares equal whatever the order.
   - `ChatMessagePayload { role, content, reasoningContent: String?, toolCalls: [ToolCallPayload]?, toolCallId: String? }` and `ToolCallPayload { id, name, arguments: [String: JSONValue] }`.
   - (Consumes, not produced: `ChatSampling`, already defined in `Hub/HubProtocol.swift` by Task 7, with `temperature, topP, topK, minP, presencePenalty, repetitionPenalty`, all optional. Don't declare it again. Since `ChatParams` is encoded with `JSONSerialization`, write its keys in snake_case yourself: `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repetition_penalty`. A nil one may be null or left out: either takes the model's default (PROTOCOL, chat, `sampling`).)
   - `ChatParams { model, messages, tools: [JSONValue]?, think, sampling: ChatSampling?, maxTokens, contextLimit, cacheKey }` and `ChatLoadParams { model }`.
-  - `WorkerCommand.loadChat(ChatLoadParams)` (wire name `"load"`, work) and `.chat(ChatParams)` (work). **Both are encoded with `JSONSerialization`** (explicit snake_case envelope keys; argument and schema keys untouched).
+  - `WorkerCommand.loadChat(ChatLoadParams)` (wire name `"load"`, work) and `.chat(ChatParams)` (work). **Both are written with `JSONValue.jsonData()`** (explicit snake_case envelope keys; argument and schema keys untouched; tool schemas in the order they were written, which the template's `tool | tojson` keeps).
   - `WorkerEvent`: `.promptProgress(done: Int, total: Int)`, `.chatDelta(channel: String, text: String)`, `.toolCall(callId: String, name: String, arguments: [String: JSONValue])` (decoded with `JSONSerialization`), `.toolCallError(raw: String, reason: String)` and `.chatDone(ChatDone)`. Only `chatDone` is terminal.
   - `ChatDone { finishReason, promptTokens, generationTokens, promptTps: Double?, generationTps: Double?, peakMemory: Double? }`.
   - `LoadedInfo.contextLimit: Int?`, `WorkerFailure.promptTokens: Int?` and `limit: Int?`.
@@ -661,6 +661,7 @@ Run by the main session, not a subagent. Downloads: about 8.2 GB (both defaults)
     - idle unload covers the chat model too, with its own clock;
     - `stopWorker()` and a worker exit still drop every queued image job, chat-owned ones included; each dropped job's completion gets `.dropped`. The chat worker's exit or errors never touch `JobQueue`.
   - `SystemSampler.sample(workerPID:chatPID:)` → `SystemSnapshot.chatFootprint: UInt64?`.
+  - Tests: once `AppModel` builds the chat worker from `settings.chatWorkerConfiguration()`, every test `AppSettings` environment that sets `QWARTZ_LOG_FILE` (AppFlowTests, HandCheckTests) also sets `QWARTZ_CHAT_LOG_FILE` to a temporary file. Otherwise `WorkerLog` creates `~/Library/Logs/Qwartz/chat-worker.log` (Task 13 review).
 
 - [ ] **Step 1: Write the failing tests:**
   - `ArbiterTests` (pure, no workers):

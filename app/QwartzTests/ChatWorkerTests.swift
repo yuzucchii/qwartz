@@ -155,6 +155,24 @@ struct ChatWorkerTests {
         #expect(again.contains { if case .toolCall("call_2", _, _) = $0 { true } else { false } })
     }
 
+    /// The app writes the chat line itself (`JSONValue.jsonData()`): the worker's Python reads every escape back, in
+    /// a message and in a tool schema, and its tool call brings the text back unchanged.
+    @Test func escapedTextSurvivesTheWorker() async throws {
+        let (client, _) = try await started()
+        defer { Task { await client.stop() } }
+        try await load(client)
+        let tricky = "quote \" backslash \\ slash / newline \n tab \t nul \u{0} esc \u{1B} sep \u{2028} fox 🦊 é"
+        let echo = try await events(of: client.send(chat([ChatMessagePayload(role: .user, content: tricky)])))
+        #expect(text(echo, channel: "answer") == "You said: \(tricky)")
+        #expect(done(echo)?.finishReason == "stop")
+
+        let tool: JSONValue = [
+            "type": "function", "function": ["name": "generate_image", "description": .string(tricky), "parameters": ["type": "object"]],
+        ]
+        let drawn = try await events(of: client.send(chat([ChatMessagePayload(role: .user, content: "draw " + tricky)], tools: [tool])))
+        #expect(drawn.contains(.toolCall(callId: "call_1", name: "generate_image", arguments: ["prompt": .string("draw " + tricky)])))
+    }
+
     @Test func cancelEndsWithCancelled() async throws {
         let (client, _) = try await started(stepDelay: 0.2)
         defer { Task { await client.stop() } }
@@ -231,6 +249,12 @@ struct ChatWorkerTests {
         let models = try TestSupport.temporaryDirectory()
         try TestSupport.makeChatModelFolder(in: models, key: Self.big)
         let chatClient = WorkerClient(configuration: TestSupport.fakeChatConfiguration(models: models, stepDelay: 0.05))
+        defer {
+            Task {
+                await image.stop()
+                await chatClient.stop()
+            }
+        }
         async let imageReady = image.start()
         async let chatReady = chatClient.start()
         let (imageInfo, chatInfo) = try await (imageReady, chatReady)
@@ -271,6 +295,5 @@ struct ChatWorkerTests {
         #expect(finished.map { FileManager.default.fileExists(atPath: $0.path) } == true)
         #expect(await image.state == .idle)
         guard case .stats = try await image.request(.stats) else { Issue.record("the image worker should still answer"); return }
-        await image.stop()
     }
 }

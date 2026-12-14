@@ -50,6 +50,10 @@ struct ChatProtocolTests {
         #expect(!line.dropLast().contains(0x0A), "one line")
         let text = String(decoding: line, as: UTF8.self)
         #expect(!text.contains("negative_prompt") && !text.contains("additional_properties"), "no key was converted")
+        // Foundation reads JSON 0 and 1 as booleans and 1.0 as an integer, so the kinds are checked on the text.
+        #expect(text.contains(#""additionalProperties":false"#), "a boolean stays a boolean")
+        #expect(text.contains(#""negativePrompt":1"#) && text.contains(#""top_k":2"#), "whole numbers stay integers")
+        #expect(text.contains(#""think":true"#))
 
         let json = try object(line)
         let messages = try #require(json["messages"] as? [[String: Any]])
@@ -83,6 +87,65 @@ struct ChatProtocolTests {
                     arguments: ["negativePrompt": "x", "top_k": 2, "nested": ["camelCase": true, "list": [1.5, .null, "s"]]]))
     }
 
+    /// The template writes each tool with `tool | tojson`, which keeps the order it is given, so the model sees a schema
+    /// in the order it was written: plan Task 15's `ImageTool.schema`, as RECON §17's agent eval sent it.
+    @Test func toolSchemasKeepTheOrderTheyWereWrittenIn() throws {
+        let schema: JSONValue = [
+            "type": "function",
+            "function": [
+                "name": "generate_image",
+                "description": "Make an image on the user's Mac with the local image model. Returns the saved file names.",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "prompt": ["type": "string", "description": "A vivid, detailed description of the image."],
+                        "width": ["type": "integer", "description": "Width in pixels (default 1024)."],
+                        "height": ["type": "integer", "description": "Height in pixels (default 1024)."],
+                        "seed": ["type": "integer", "description": "A seed to repeat a result."],
+                        "count": ["type": "integer", "description": "How many images, 1 to 4 (default 1)."],
+                    ],
+                    "required": ["prompt"],
+                ],
+            ],
+        ]
+        let written = #"{"type":"function","function":{"name":"generate_image","description":"Make an image on the user's Mac with the local image model. Returns the saved file names.","parameters":{"type":"object","properties":{"prompt":{"type":"string","description":"A vivid, detailed description of the image."},"width":{"type":"integer","description":"Width in pixels (default 1024)."},"height":{"type":"integer","description":"Height in pixels (default 1024)."},"seed":{"type":"integer","description":"A seed to repeat a result."},"count":{"type":"integer","description":"How many images, 1 to 4 (default 1)."}},"required":["prompt"]}}}"#
+        let call = ToolCallPayload(id: "call_1", name: "generate_image", arguments: ["width": 768, "prompt": "a fox"])
+        let params = Self.params(
+            messages: [
+                ChatMessagePayload(role: .user, content: "draw a fox"),
+                ChatMessagePayload(role: .assistant, content: "", reasoningContent: "A fox.", toolCalls: [call]),
+                ChatMessagePayload(role: .tool, content: "done", toolCallId: "call_1"),
+            ],
+            tools: [schema], sampling: ChatSampling(temperature: 0.6), cacheKey: "c:k")
+        let text = String(decoding: try WorkerCommand.chat(params).encodedLine(id: "1"), as: UTF8.self)
+        #expect(text.contains(#""tools":["# + written + "]"))
+        // The rest in PROTOCOL's order. Arguments come from a decoded event, so they have no order of their own;
+        // they go out sorted, the same every time.
+        #expect(
+            text == #"{"v":1,"id":"1","cmd":"chat","model":"deepseek-v4-qwen3.5-9b","messages":[{"role":"user","content":"draw a fox"},"#
+                + #"{"role":"assistant","content":"","reasoning_content":"A fox.","tool_calls":[{"id":"call_1","name":"generate_image","arguments":{"prompt":"a fox","width":768}}]},"#
+                + #"{"role":"tool","content":"done","tool_call_id":"call_1"}],"tools":["# + written
+                + #"],"think":true,"sampling":{"temperature":0.6},"max_tokens":8192,"context_limit":32768,"cache_key":"c:k"}"# + "\n")
+    }
+
+    /// The chat line is written by `JSONValue.jsonData()`: strings escaped as JSON requires (control characters
+    /// included, so the line stays one line), whole numbers as integers, the rest in Swift's shortest form.
+    @Test func theChatLineWriterEscapesAndRoundTrips() throws {
+        let tricky = "quote \" backslash \\ slash / newline \n tab \t return \r nul \u{0} bell \u{7} esc \u{1B} sep \u{2028} fox 🦊 é"
+        let value: JSONValue = [
+            "s": .string(tricky), "n": [0, -3, 0.1, 1e-7, 2.5e300, 4294967295, 0.95], "b": [true, false], "z": .null,
+            "empty": ["object": [:], "array": []],
+        ]
+        let data = try value.jsonData()
+        let text = String(decoding: data, as: UTF8.self)
+        #expect(!data.contains(0x0A) && !data.contains(0x0D), "one line")
+        #expect(text.contains(#"slash / newline \n tab \t return \r nul \u0000 bell \u0007 esc \u001b sep "#))
+        #expect(text.contains(#""n":[0,-3,0.1,1e-07,2.5e+300,4294967295,0.95]"#))
+        #expect(text.contains(#""b":[true,false],"z":null,"empty":{"object":{},"array":[]}"#))
+        #expect(JSONValue(any: try JSONSerialization.jsonObject(with: data)) == value)
+        #expect(throws: EncodingError.self) { try JSONValue.array([.number(.infinity)]).jsonData() }
+    }
+
     @Test func messagesCarryOnlyTheirOwnRolesFields() throws {
         let call = ToolCallPayload(id: "call_1", name: "generate_image", arguments: ["prompt": "a fox"])
         let params = Self.params(messages: [
@@ -110,7 +173,10 @@ struct ChatProtocolTests {
 
     @Test func samplingUsesProtocolNamesAndNilIsLeftOut() throws {
         let sampling = ChatSampling(temperature: 0.7, topP: 0.95, topK: 20, minP: nil, presencePenalty: 1.5, repetitionPenalty: nil)
-        let json = try object(WorkerCommand.chat(Self.params(messages: [.init(role: .user, content: "hi")], sampling: sampling)).encodedLine(id: "1"))
+        let line = try WorkerCommand.chat(Self.params(messages: [.init(role: .user, content: "hi")], sampling: sampling)).encodedLine(id: "1")
+        let text = String(decoding: line, as: UTF8.self)
+        #expect(text.contains(#""top_k":20"#) && text.contains(#""temperature":0.7"#) && text.contains(#""think":true"#))
+        let json = try object(line)
         let wire = try #require(json["sampling"] as? [String: Any])
         #expect(Set(wire.keys) == ["temperature", "top_p", "top_k", "presence_penalty"])
         #expect(wire["temperature"] as? Double == 0.7 && wire["top_p"] as? Double == 0.95)
