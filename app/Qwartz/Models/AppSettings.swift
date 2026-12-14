@@ -1,6 +1,24 @@
 import Foundation
 import Observation
 
+/// What happens to the chat model when an image job gets the GPU (spec E). Either way, chat and images never run
+/// at the same time.
+enum ChatMemoryRule: String, CaseIterable, Identifiable, Sendable {
+    /// The chat worker unloads its model before every image job (the default).
+    case free
+    /// It stays loaded when the image model's peak plus the chat model fit in the GPU working set.
+    case keepWhenFits
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .free: "Free it"
+        case .keepWhenFits: "Keep it when both fit"
+        }
+    }
+}
+
 /// User settings, kept in UserDefaults. Defaults that depend on memory come from the RAM tier (RECON §10).
 @MainActor
 @Observable
@@ -14,6 +32,8 @@ final class AppSettings {
         static let defaultEditModel = "defaultEditModel"
         static let previewsByDefault = "previewsByDefault"
         static let idleUnloadMinutes = "idleUnloadMinutes"
+        static let chatMemoryRule = "chatMemoryRule"
+        static let chatImageModel = "chatImageModel"
     }
 
     @ObservationIgnored private let defaults: UserDefaults
@@ -60,6 +80,22 @@ final class AppSettings {
 
     static let idleUnloadChoices = [0, 5, 10, 15, 30, 60]
 
+    /// Settings → Chat, "Chat model memory during image jobs".
+    var chatMemoryRule: ChatMemoryRule {
+        didSet { defaults.set(chatMemoryRule.rawValue, forKey: Key.chatMemoryRule) }
+    }
+
+    /// Settings → Chat, "Images from chat use": the image model of the chat's `generate_image`. Until one is
+    /// chosen, the default Generate model, following it when that changes.
+    var chatImageModel: String {
+        get { chatImageModelChoice ?? defaultGenerateModel }
+        set { chatImageModelChoice = newValue }
+    }
+
+    private var chatImageModelChoice: String? {
+        didSet { defaults.set(chatImageModelChoice, forKey: Key.chatImageModel) }
+    }
+
     @ObservationIgnored let tier: RAMTier
     @ObservationIgnored let physicalMemoryGB: Double
 
@@ -90,6 +126,8 @@ final class AppSettings {
         defaultEditModel = defaults.string(forKey: Key.defaultEditModel) ?? "qwen-image-2.1-turbo"
         previewsByDefault = defaults.object(forKey: Key.previewsByDefault) as? Bool ?? tier.previewsByDefault
         idleUnloadMinutes = defaults.object(forKey: Key.idleUnloadMinutes) as? Int ?? 10
+        chatMemoryRule = defaults.string(forKey: Key.chatMemoryRule).flatMap(ChatMemoryRule.init(rawValue:)) ?? .free
+        chatImageModelChoice = defaults.string(forKey: Key.chatImageModel)
     }
 
     static let physicalMemoryGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
@@ -186,11 +224,14 @@ final class AppSettings {
 
     /// The chat worker: the fake chat engine when the image worker runs the fake engine, else mlx-lm. It scans the
     /// same models folder and gets no token: it never downloads, and spec H gives the Settings token only to the hub
-    /// helper and the image worker.
+    /// helper and the image worker. With the fake engine, `QWARTZ_FAKE_CHAT_DELAY` (tests) sets its pause per word.
     func chatWorkerConfiguration() -> WorkerConfiguration? {
         guard let workerDirectory else { return nil }
+        let engine: WorkerConfiguration.Engine = effectiveEngine == .fake ? .fake : .mlxlm
+        let delay = environment["QWARTZ_FAKE_CHAT_DELAY"].flatMap { engine == .fake && !$0.isEmpty ? $0 : nil }
         return WorkerConfiguration(
-            workerDirectory: workerDirectory, role: .chat, engine: effectiveEngine == .fake ? .fake : .mlxlm,
-            logFile: chatLogFile, modelsDirectory: customModelsFolder)
+            workerDirectory: workerDirectory, role: .chat, engine: engine,
+            extraArguments: delay.map { ["--fake-step-delay", $0] } ?? [], logFile: chatLogFile,
+            modelsDirectory: customModelsFolder)
     }
 }

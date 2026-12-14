@@ -114,6 +114,23 @@ enum TestSupport {
         ]
     }
 
+    /// The hub helper's `chat_models` entry for an installed built-in (`ChatFolder.big` or `.small`), with the
+    /// registry's figures (worker/src/qwartz/registry.py, `CHAT_MODELS`): what the Chat screen hands `AppModel`.
+    static func chatModel(_ key: String, path: URL? = nil) -> ChatModelInfo {
+        let builtin = ChatFolder.builtins[key]
+        let big = key == ChatFolder.big
+        return ChatModelInfo(
+            key: key, label: big ? "DeepSeek-V4 Qwen3.5 9B" : "Phi-3.5 mini", repo: builtin?.repo, revision: builtin?.sha,
+            bytes: big ? 5_975_599_072 : 2_152_083_759, folderName: builtin?.folder ?? key, thinking: big, tools: big,
+            contextLimit: big ? 32768 : 4096, maxTokens: big ? 8192 : 2048,
+            samplingThink: big
+                ? ChatSampling(temperature: 1.0, topP: 0.95, topK: 20, minP: 0, presencePenalty: 1.5, repetitionPenalty: nil) : nil,
+            samplingPlain: big
+                ? ChatSampling(temperature: 0.7, topP: 0.8, topK: 20, minP: 0, presencePenalty: 1.5, repetitionPenalty: nil)
+                : ChatSampling(temperature: 0),
+            residentGb: big ? 6.1 : 3.7, role: big ? "quality" : "fast", custom: false, path: path?.path, installed: true)
+    }
+
     /// An installed built-in chat model (`ChatFolder.big` or `.small`) in `root`: config.json, an index, two
     /// 1000-byte shards and a complete `.qwartz-install.json`. Returns its folder.
     @discardableResult

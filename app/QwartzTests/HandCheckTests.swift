@@ -23,6 +23,7 @@ struct HandCheckTests {
                 "QWARTZ_ENGINE": "fake",
                 "QWARTZ_NO_AUTOSTART": "1",
                 "QWARTZ_LOG_FILE": output.appending(path: "worker.log").path,
+                "QWARTZ_CHAT_LOG_FILE": output.appending(path: "chat-worker.log").path,
                 "QWARTZ_MODELS_DIR": "/nonexistent/models",
             ],
             physicalMemoryGB: 16, tokenStore: MemoryTokenStore())

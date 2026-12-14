@@ -28,7 +28,8 @@ enum AppSection: String, CaseIterable, Identifiable {
     }
 }
 
-/// The app's state: the worker, the models it offers, what's loaded, and system resources.
+/// The app's state: the two workers (image and chat), the models they offer, what's loaded, the GPU lease, and
+/// system resources.
 @MainActor
 @Observable
 final class AppModel {
@@ -39,8 +40,23 @@ final class AppModel {
         var lowRam: Bool
     }
 
+    /// The chat worker's model (PROTOCOL.md, Chat worker, load), with the hub helper's figures for it.
+    struct ChatLoaded: Equatable {
+        var key: String
+        var label: String
+        /// Its folder.
+        var path: String
+        var bits: Int?
+        /// The model's default cap on prompt tokens.
+        var contextLimit: Int
+        /// Its memory once loaded, the context at its cap included (GB).
+        var residentGb: Double
+    }
+
     let settings: AppSettings
     let queue: JobQueue
+    /// One GPU user at a time: an image job or a chat generation (spec E).
+    let arbiter = ComputeArbiter()
     let history: HistoryStore
     /// The Models screen: search, installs and what the models folder holds (through the hub helper).
     let library: ModelLibrary
@@ -74,6 +90,28 @@ final class AppModel {
     @ObservationIgnored private var samplerTask: Task<Void, Never>?
     @ObservationIgnored private var sampler = SystemSampler()
     @ObservationIgnored private var starting = false
+
+    // The chat worker (PROTOCOL.md, Chat worker): a second process with its own state, model, log and idle clock.
+    // Its exits and errors never reach `queue`, so they never drop image jobs.
+    private(set) var chatClient: WorkerClient?
+    private(set) var chatWorkerState: WorkerState = .stopped
+    private(set) var chatReady: ReadyInfo?
+    private(set) var chatLoaded: ChatLoaded?
+    private(set) var chatStats: WorkerStats?
+    private(set) var chatLogTail: [String] = []
+    /// When the chat model was last loaded or used. Its idle unload counts from here.
+    private(set) var chatLastActivity = Date.now
+    /// Why the chat worker couldn't start. Cleared on the next try.
+    var chatLaunchProblem: String?
+    /// A short note for the chat's status line: why its model was unloaded, or the worker stopped. Cleared by the
+    /// next load or reply.
+    private(set) var chatStatusNote: String?
+    /// How long an image job waits for the chat worker's `unloaded` before it kills the worker (spec E).
+    @ObservationIgnored var chatUnloadTimeout: Duration = .seconds(10)
+    @ObservationIgnored private var chatNotificationsTask: Task<Void, Never>?
+    @ObservationIgnored private var chatStarting = false
+    /// The chat model's unload in flight, if any: a load waits for it, and a second unload joins it.
+    @ObservationIgnored private var chatUnloading: Task<Void, Never>?
 
     /// `history` defaults to an in-memory store (tests); the app passes `HistoryStore.forApp`. `library` defaults to
     /// one that moves removed models to the Trash.
@@ -139,7 +177,7 @@ final class AppModel {
 
     func stopWorker() async {
         guard let client else { return }
-        queue.cancelAll()
+        queue.dropAll()
         await client.stop()
         detach()
         workerState = .stopped
@@ -333,6 +371,272 @@ final class AppModel {
         }
     }
 
+    // MARK: Chat worker
+
+    var isChatCrashed: Bool {
+        if case .crashed = chatWorkerState { return true }
+        return false
+    }
+
+    /// Starts the chat worker without loading a model (the Chat screen does this when it first opens).
+    func startChatWorker() async {
+        guard !chatStarting, !chatWorkerState.isRunning else { return }
+        chatStarting = true
+        defer { chatStarting = false }
+        chatLaunchProblem = nil
+        guard let configuration = settings.chatWorkerConfiguration() else {
+            chatLaunchProblem = "No worker folder is set. Choose one in Settings."
+            return
+        }
+        if let problem = configuration.problem {
+            chatLaunchProblem = problem
+            return
+        }
+        let client = WorkerClient(configuration: configuration)
+        attachChat(client)
+        do {
+            chatReady = try await client.start()
+        } catch {
+            chatLaunchProblem = error.localizedDescription
+        }
+        startSampling()
+    }
+
+    /// Stops the chat worker. Image jobs carry on.
+    func stopChatWorker() async {
+        await chatUnloading?.value
+        guard let chatClient else { return }
+        await chatClient.stop()
+        detachChat()
+        chatWorkerState = .stopped
+    }
+
+    func restartChatWorker() async {
+        await stopChatWorker()
+        await startChatWorker()
+    }
+
+    /// Starts the chat worker if it's stopped. A crashed one throws `exited`: the chat decides whether to restart it
+    /// (once per message, spec F).
+    func ensureChatWorker() async throws -> WorkerClient {
+        if chatWorkerState == .stopped || chatClient == nil { await startChatWorker() }
+        guard let chatClient, chatWorkerState.isRunning else {
+            if case .crashed(let exit) = chatWorkerState { throw WorkerError.exited(exit) }
+            throw WorkerError.launchFailed(chatLaunchProblem ?? "The chat worker isn't running.")
+        }
+        return chatClient
+    }
+
+    /// Loads `model` in the chat worker unless it's loaded already, starting the worker if needed. Call it while
+    /// holding the chat's lease, after `prepareForChat`. Throws `JobCancelled` if the load was cancelled.
+    func ensureChatLoaded(_ model: ChatModelInfo) async throws {
+        await chatUnloading?.value
+        if chatLoaded?.key == model.key, chatWorkerState.isRunning { return }
+        let client = try await ensureChatWorker()
+        let reply = try await client.request(.loadChat(ChatLoadParams(model: model.key)))
+        switch reply {
+        case .loaded(let info):
+            chatLoaded = ChatLoaded(
+                key: info.model, label: model.label, path: info.checkpoint, bits: info.bits,
+                contextLimit: info.contextLimit ?? model.contextLimit, residentGb: model.residentGb)
+            noteChatActivity()
+        case .cancelled:
+            throw JobCancelled()
+        default:
+            throw WorkerError.unexpectedReply("\(reply)")
+        }
+    }
+
+    /// Frees the chat model's memory, joining an unload already in flight. The worker answers `unloaded` after it has
+    /// saved the prompt cache. A reply still ending (Stop releases the lease at once) is cancelled and gets until
+    /// `timeout` to end. If the worker hasn't answered by then, or fails, it is killed and this waits for its exit
+    /// (spec E): an image job never waits longer, and a chat worker that misbehaves never stops the image queue.
+    func unloadChat(timeout: Duration = .seconds(10)) async {
+        if let chatUnloading { return await chatUnloading.value }
+        guard let client = chatClient, chatWorkerState.isRunning else {
+            chatLoaded = nil
+            return
+        }
+        let task = Task { @MainActor in
+            let deadline = ContinuousClock.now + timeout
+            do {
+                guard await self.settleChat(client, until: deadline) else { throw WorkerError.busy }
+                _ = try await client.request(.unload, timeout: max(deadline - ContinuousClock.now, .milliseconds(1)))
+                self.chatLoaded = nil
+                return
+            } catch {
+                // A worker that has exited holds no memory any more.
+                guard await client.state.isRunning else {
+                    self.chatLoaded = nil
+                    return
+                }
+                client.log.append("[qwartz] no unloaded within \(timeout) (\(error.localizedDescription)); killing the chat worker")
+            }
+            await self.killChatWorker(client)
+        }
+        chatUnloading = task
+        await task.value
+        chatUnloading = nil
+    }
+
+    /// Waits until the chat worker is idle, cancelling what it runs. True when it is idle or has exited, false if
+    /// it is still busy at `deadline`.
+    private func settleChat(_ client: WorkerClient, until deadline: ContinuousClock.Instant) async -> Bool {
+        var cancelled = false
+        while true {
+            let state = await client.state
+            if state == .idle || !state.isRunning { return true }
+            if !cancelled, state != .starting {
+                await client.cancelActiveWork()
+                cancelled = true
+            }
+            guard ContinuousClock.now < deadline else { return false }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    /// Kills a chat worker that didn't unload or end its reply in time for an image job. It counts as stopped, not
+    /// crashed: the next message starts it again.
+    private func killChatWorker(_ client: WorkerClient) async {
+        await client.forceStop()
+        guard client === chatClient else { return }
+        detachChat()
+        chatWorkerState = .stopped
+        chatStatusNote = "The chat worker didn't answer in time, so Qwartz stopped it to run the image job. It starts again with the next message."
+    }
+
+    /// Called when a chat reply starts or ends: the chat model's idle unload counts from the last call.
+    func noteChatActivity(_ date: Date = .now) {
+        chatLastActivity = date
+        chatStatusNote = nil
+    }
+
+    /// Unloads the chat model if it hasn't been used for `settings.idleUnloadMinutes` (its own clock). Never while
+    /// a chat holds the GPU lease or the worker is busy, and never when set to 0.
+    @discardableResult
+    func unloadChatIfIdle(now: Date = .now) async -> Bool {
+        let minutes = settings.idleUnloadMinutes
+        guard minutes > 0, let current = chatLoaded, let client = chatClient, arbiter.holder?.isChat != true,
+            now.timeIntervalSince(chatLastActivity) >= Double(minutes) * 60,
+            await client.state == .idle  // the client's own state: `chatWorkerState` follows it a moment later
+        else { return false }
+        await unloadChat()
+        guard chatLoaded == nil, chatWorkerState.isRunning else { return false }
+        chatStatusNote = "Unloaded \(current.label) after \(minutes) minutes idle to free memory."
+        return true
+    }
+
+    private func attachChat(_ client: WorkerClient) {
+        detachChat()
+        chatClient = client
+        chatNotificationsTask = Task { [weak self] in
+            for await note in client.notifications {
+                self?.handleChat(note, from: client)
+            }
+        }
+    }
+
+    private func detachChat() {
+        chatNotificationsTask?.cancel()
+        chatNotificationsTask = nil
+        chatClient = nil
+        chatReady = nil
+        chatLoaded = nil
+        chatStats = nil
+    }
+
+    private func handleChat(_ note: WorkerNotification, from source: WorkerClient) {
+        guard source === chatClient else { return }
+        switch note {
+        case .state(let state):
+            chatWorkerState = state
+            if !state.isRunning {
+                chatReady = nil
+                chatLoaded = nil
+                chatStats = nil
+            }
+        case .event(.stats(let stats)):
+            chatStats = stats
+            if stats.model == nil { chatLoaded = nil }
+        case .event:
+            break
+        case .log(let line):
+            chatLogTail.append(line)
+            if chatLogTail.count > WorkerLog.tailLimit { chatLogTail.removeFirst(chatLogTail.count - WorkerLog.tailLimit) }
+        }
+    }
+
+    // MARK: Memory: one GPU lease, and the user's rule (spec E)
+
+    /// What the two workers' models must fit in together: the GPU working set a worker reports (12.7 GB on a 16 GB
+    /// Mac), else three quarters of the RAM.
+    var budgetGB: Double {
+        ready?.gpuWorkingSetGb ?? chatReady?.gpuWorkingSetGb ?? settings.physicalMemoryGB * 0.75
+    }
+
+    /// Whether two models' memory fits in `budget`. Compared in hundredths of a GB: the figures come to 0.1 GB, and
+    /// their sum in floating point can land a hair above a budget it equals (6.6 + 6.1 against 12.7).
+    static func fits(_ first: Double, _ second: Double, in budget: Double) -> Bool {
+        ((first + second) * 100).rounded() <= (budget * 100).rounded()
+    }
+
+    /// Called by an image job holding the lease, before its model loads. The chat model is unloaded when the rule
+    /// is "Free it", or when the image's peak plus the chat model wouldn't fit; either way a reply still ending
+    /// stops first, so the two never compute at once.
+    func prepareForImage(_ job: JobQueue.Job) async {
+        await chatUnloading?.value
+        guard let client = chatClient, chatWorkerState.isRunning else { return }
+        let chat = chatLoaded
+        if let chat, settings.chatMemoryRule == .keepWhenFits,
+            Self.fits(job.model.peakGb ?? 15, chat.residentGb, in: budgetGB)
+        {
+            let settled = await settleChat(client, until: ContinuousClock.now + chatUnloadTimeout)
+            if !settled { await killChatWorker(client) }
+            return
+        }
+        if chat == nil {
+            // Nothing loaded and nothing running: a worker still starting has no model yet either.
+            let state = await client.state
+            if state == .idle || state == .starting { return }
+        }
+        await unloadChat(timeout: chatUnloadTimeout)
+        if let chat, chatLoaded == nil, chatWorkerState.isRunning {
+            chatStatusNote = "Unloaded \(chat.label) while images generate."
+        }
+    }
+
+    /// Called by a chat holding the lease, before its model loads. An image model whose resident memory plus the
+    /// chat model's wouldn't fit is unloaded first, even with image jobs queued (they wait for the lease), and the
+    /// status bar says so. Z-Image stays beside the big chat model; Qwen-Image doesn't.
+    func prepareForChat(_ chat: ChatModelInfo) async {
+        await finishUnloading()
+        guard let current = loaded, workerState == .idle,
+            !Self.fits(model(current.key)?.residentGb ?? 10, chat.residentGb, in: budgetGB)
+        else { return }
+        let label = model(current.key)?.label ?? current.key
+        await unloadForChat()
+        if loaded == nil { statusNote = "Unloaded \(label) to make room for \(chat.label)." }
+    }
+
+    /// The image model's `unload` for a chat: unlike `unload()` it runs while image jobs are queued, because none
+    /// of them can start while the chat holds the lease. Only a chat holding it may call this.
+    private func unloadForChat() async {
+        if let unloading { return await unloading.value }
+        guard arbiter.holder?.isChat == true, let client, loaded != nil, workerState == .idle else { return }
+        let task = Task { @MainActor in
+            do {
+                _ = try await client.request(.unload)
+                self.loaded = nil
+            } catch {
+                let label = self.loaded.map { self.model($0.key)?.label ?? $0.key } ?? "the image model"
+                self.statusNote = "Couldn't unload \(label) for the chat: \(error.localizedDescription)"
+            }
+        }
+        unloading = task
+        await task.value
+        unloading = nil
+    }
+
     // MARK: Models
 
     /// Loads `model` unless it's already loaded with the same options. Download progress (when the
@@ -418,7 +722,7 @@ final class AppModel {
 
     // MARK: Resources
 
-    /// Samples system resources every 2 seconds for the status bar, and checks idle unload every 30 s.
+    /// Samples system resources every 2 seconds for the status bar, and checks each worker's idle unload every 30 s.
     func startSampling() {
         guard samplerTask == nil else { return }
         samplerTask = Task { [weak self] in
@@ -426,9 +730,13 @@ final class AppModel {
             while !Task.isCancelled {
                 guard let self else { return }
                 let pid = await self.client?.pid
-                self.system = self.sampler.sample(workerPID: pid)
+                let chatPID = await self.chatClient?.pid
+                self.system = self.sampler.sample(workerPID: pid, chatPID: chatPID)
                 ticks += 1
-                if ticks % 15 == 0 { await self.unloadIfIdle() }  // every 30 s
+                if ticks % 15 == 0 {  // every 30 s
+                    await self.unloadIfIdle()
+                    await self.unloadChatIfIdle()
+                }
                 try? await Task.sleep(for: .seconds(2))
             }
         }

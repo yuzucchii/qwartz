@@ -16,8 +16,10 @@ struct SystemSnapshot: Sendable, Equatable {
     /// Share of all CPU time that was busy since the previous sample (0…1), nil on the first sample.
     var cpuUsage: Double?
     var thermal: ProcessInfo.ThermalState
-    /// The worker process's physical footprint (what Activity Monitor shows as its Memory).
+    /// The image worker process's physical footprint (what Activity Monitor shows as its Memory).
     var workerFootprint: UInt64?
+    /// The chat worker's, when it runs.
+    var chatFootprint: UInt64? = nil
 }
 
 /// Reads system statistics with Mach and sysctl calls. Cheap enough to run every couple of seconds.
@@ -25,7 +27,7 @@ struct SystemSampler {
     private let host = mach_host_self()
     private var previousTicks: (busy: UInt64, total: UInt64)?
 
-    mutating func sample(workerPID: Int32?) -> SystemSnapshot {
+    mutating func sample(workerPID: Int32?, chatPID: Int32? = nil) -> SystemSnapshot {
         let memory = memoryCounts()
         return SystemSnapshot(
             memoryTotal: ProcessInfo.processInfo.physicalMemory,
@@ -35,7 +37,8 @@ struct SystemSampler {
             pressure: Self.pressure(),
             cpuUsage: cpuUsage(),
             thermal: ProcessInfo.processInfo.thermalState,
-            workerFootprint: workerPID.flatMap(Self.footprint(of:))
+            workerFootprint: workerPID.flatMap(Self.footprint(of:)),
+            chatFootprint: chatPID.flatMap(Self.footprint(of:))
         )
     }
 

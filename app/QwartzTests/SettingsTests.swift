@@ -161,6 +161,30 @@ struct SettingsTests {
             == URL.libraryDirectory.appending(path: "Logs/Qwartz/chat-worker.log"))
     }
 
+    /// Settings → Chat (spec E, F): the memory rule frees the chat model by default, and images from chat use the
+    /// default Generate model until another is chosen. Both are kept.
+    @Test func chatSettingsDefaultAndPersist() throws {
+        let suite = try TestSupport.temporaryDirectory().appending(path: "settings").path
+        let first = try settings(16, defaults: try TestSupport.defaults(suite))
+        #expect(first.chatMemoryRule == .free)
+        #expect(first.chatImageModel == "z-image-turbo" && first.chatImageModel == first.defaultGenerateModel)
+        first.defaultGenerateModel = "qwen-image-2.1-turbo"
+        #expect(first.chatImageModel == "qwen-image-2.1-turbo", "it follows the Generate default until chosen")
+        first.chatImageModel = "custom:mine"
+        first.chatMemoryRule = .keepWhenFits
+        first.defaultGenerateModel = "z-image-turbo"
+
+        let relaunched = try settings(16, defaults: try TestSupport.defaults(suite))
+        #expect(relaunched.chatMemoryRule == .keepWhenFits && relaunched.chatImageModel == "custom:mine")
+        #expect(ChatMemoryRule.allCases.map(\.label) == ["Free it", "Keep it when both fit"])
+
+        // The fake chat engine's pause per word comes from the environment, for tests; mlx-lm never gets it.
+        let environment = ["QWARTZ_WORKER_DIR": TestSupport.workerDirectory.path, "QWARTZ_FAKE_CHAT_DELAY": "0.5"]
+        let fake = AppSettings(defaults: try TestSupport.defaults(), environment: environment.merging(["QWARTZ_ENGINE": "fake"]) { $1 })
+        #expect(fake.chatWorkerConfiguration()?.extraArguments == ["--fake-step-delay", "0.5"])
+        #expect(AppSettings(defaults: try TestSupport.defaults(), environment: environment).chatWorkerConfiguration()?.extraArguments == [])
+    }
+
     @Test func formsStartFromTheDefaults() throws {
         let settings = try settings(16)
         settings.defaultGenerateModel = "custom:mine"

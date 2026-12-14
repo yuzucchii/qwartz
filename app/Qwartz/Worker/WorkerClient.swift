@@ -292,6 +292,17 @@ actor WorkerClient {
         _ = await waitForExit(within: .seconds(3))
     }
 
+    /// Kills the worker at once (SIGKILL) and waits for it to exit: for a worker that didn't answer in time (the chat
+    /// worker holding memory an image job needs, spec E). The app chose this exit, so the worker ends `stopped`, not
+    /// `crashed`; requests still waiting end with `exited`.
+    func forceStop() async {
+        guard let process else { return }
+        stopRequested = true
+        log.append("[qwartz] sending SIGKILL")
+        kill(process.processIdentifier, SIGKILL)
+        _ = await waitForExit(within: .seconds(5))
+    }
+
     /// Debugging aid: deliver a signal to the worker, e.g. SIGKILL to rehearse a crash.
     func sendSignal(_ signal: Int32) {
         if let pid { kill(pid, signal) }

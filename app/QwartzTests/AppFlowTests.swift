@@ -8,20 +8,21 @@ import Testing
 @MainActor
 @Suite(.timeLimit(.minutes(2)))
 struct AppFlowTests {
-    private func makeApp(models: URL? = nil) throws -> (AppModel, URL) {
+    /// `chatStepDelay` sets the fake chat engine's pause per word (and per load and unload).
+    private func makeApp(models: URL? = nil, chatStepDelay: Double? = nil) throws -> (AppModel, URL) {
         let output = try TestSupport.temporaryDirectory()
         let modelsFolder = try models ?? TestSupport.temporaryDirectory()
         let defaults = try TestSupport.defaults()
-        let settings = AppSettings(
-            defaults: defaults,
-            environment: [
-                "QWARTZ_WORKER_DIR": TestSupport.workerDirectory.path,
-                "QWARTZ_ENGINE": "fake",
-                "QWARTZ_NO_AUTOSTART": "1",
-                "QWARTZ_LOG_FILE": output.appending(path: "worker.log").path,
-                "QWARTZ_MODELS_DIR": modelsFolder.path,
-            ],
-            tokenStore: MemoryTokenStore())
+        var environment = [
+            "QWARTZ_WORKER_DIR": TestSupport.workerDirectory.path,
+            "QWARTZ_ENGINE": "fake",
+            "QWARTZ_NO_AUTOSTART": "1",
+            "QWARTZ_LOG_FILE": output.appending(path: "worker.log").path,
+            "QWARTZ_CHAT_LOG_FILE": output.appending(path: "chat-worker.log").path,
+            "QWARTZ_MODELS_DIR": modelsFolder.path,
+        ]
+        environment["QWARTZ_FAKE_CHAT_DELAY"] = chatStepDelay.map { String($0) }
+        let settings = AppSettings(defaults: defaults, environment: environment, tokenStore: MemoryTokenStore())
         settings.outputFolderPath = output.path
         settings.lowRam = true
         return (AppModel(settings: settings), output)
@@ -353,7 +354,10 @@ struct AppFlowTests {
         let output = try TestSupport.temporaryDirectory()
         let settings = try TestSupport.hubSettings(
             models: try TestSupport.temporaryDirectory(),
-            extra: ["QWARTZ_ENGINE": "fake", "QWARTZ_LOG_FILE": output.appending(path: "worker.log").path])
+            extra: [
+                "QWARTZ_ENGINE": "fake", "QWARTZ_LOG_FILE": output.appending(path: "worker.log").path,
+                "QWARTZ_CHAT_LOG_FILE": output.appending(path: "chat-worker.log").path,
+            ])
         let app = AppModel(settings: settings)
         try await app.library.saveToken("hf_first")
         #expect(!app.workerTokenOutdated, "no worker runs yet")
@@ -383,5 +387,259 @@ struct AppFlowTests {
         await app.startWorker()
         #expect(app.launchProblem?.contains("/nonexistent/worker") == true)
         #expect(app.workerState == .stopped && app.client == nil)
+    }
+
+    // MARK: Chat and images share one GPU (spec E)
+
+    private static let big = TestSupport.ChatFolder.big
+    private static let small = TestSupport.ChatFolder.small
+
+    /// An app whose models folder holds the built-in chat model `chat` (fake image and chat workers).
+    private func makeChatApp(_ chat: String = big, chatStepDelay: Double? = nil) throws -> (AppModel, URL, ChatModelInfo) {
+        let models = try TestSupport.temporaryDirectory()
+        let folder = try TestSupport.makeChatModelFolder(in: models, key: chat)
+        let (app, output) = try makeApp(models: models, chatStepDelay: chatStepDelay)
+        return (app, output, TestSupport.chatModel(chat, path: folder))
+    }
+
+    private func job(_ app: AppModel, model key: String, steps: Int, name: String, output: URL) throws -> JobQueue.Job {
+        let model = try #require(app.model(key))
+        let params = TestSupport.generate(into: output, name: name, steps: steps, width: 256, height: 256)
+        return JobQueue.Job(model: model, lowRam: true, work: .generate(params))
+    }
+
+    private func stopBoth(_ app: AppModel) async {
+        await app.stopChatWorker()
+        await app.stopWorker()
+    }
+
+    /// "Free it" (the default): before an image job runs, the chat worker unloads its model and the app waits for
+    /// `unloaded`, so the chat model is gone before the job's first step. The next message loads it again.
+    @Test func imageJobUnloadsTheChatModelFirst() async throws {
+        let (app, _, chat) = try makeChatApp()
+        #expect(app.settings.chatMemoryRule == .free)
+        await app.startWorker()
+        try await app.ensureChatLoaded(chat)
+        #expect(await TestSupport.eventually { app.chatWorkerState == .idle } && app.chatReady?.role == "chat")
+        #expect(app.chatLoaded == AppModel.ChatLoaded(
+            key: chat.key, label: chat.label, path: try #require(chat.path), bits: 4, contextLimit: 32768, residentGb: 6.1))
+
+        app.queue.enqueue(try jobs(app, steps: 30))
+        let atFirstStep = await TestSupport.eventuallyValue { () -> AppModel.ChatLoaded?? in
+            if case .step = app.queue.running?.phase { return .some(app.chatLoaded) }
+            return nil
+        }
+        #expect(try #require(atFirstStep, "the job never reached a step") == nil, "the chat model was still loaded")
+        #expect(await TestSupport.eventually { app.queue.results.count == 1 && !app.queue.isWorking })
+        #expect(app.queue.message == nil && app.arbiter.holder == nil)
+        #expect(app.chatLoaded == nil && app.chatWorkerState.isRunning, "the chat worker stays up without its model")
+        #expect(await TestSupport.eventually { app.chatStats != nil && app.chatStats?.model == nil })
+        #expect(app.chatStatusNote == "Unloaded DeepSeek-V4 Qwen3.5 9B while images generate.")
+
+        try await app.ensureChatLoaded(chat)
+        #expect(app.chatLoaded?.key == chat.key && app.chatStatusNote == nil)
+        await stopBoth(app)
+        #expect(app.chatWorkerState == .stopped && app.chatClient == nil && app.chatLoaded == nil)
+    }
+
+    /// "Keep it when both fit": Z-Image's peak plus Phi stays within the budget, so Phi stays loaded through the job.
+    /// Qwen-Image's peak (15 GB) doesn't fit beside it, so the rule frees Phi then.
+    @Test func keepWhenFitsKeepsChatForZImage() async throws {
+        let (app, output, chat) = try makeChatApp(Self.small)
+        app.settings.chatMemoryRule = .keepWhenFits
+        await app.startWorker()
+        try await app.ensureChatLoaded(chat)
+        app.queue.enqueue([try job(app, model: "z-image-turbo", steps: 2, name: "z.png", output: output)])
+        #expect(await TestSupport.eventually { app.queue.results.count == 1 && !app.queue.isWorking })
+        #expect(app.chatLoaded?.key == Self.small && app.chatStatusNote == nil, "6.6 + 3.7 GB fit in \(app.budgetGB) GB")
+        #expect(app.chatStats?.model == Self.small)
+
+        app.queue.enqueue([try job(app, model: "qwen-image-2.1-turbo", steps: 2, name: "q.png", output: output)])
+        #expect(await TestSupport.eventually { app.queue.results.count == 2 && !app.queue.isWorking })
+        #expect(app.chatLoaded == nil, "15 + 3.7 GB don't fit in \(app.budgetGB) GB")
+        #expect(app.queue.message == nil)
+        await stopBoth(app)
+    }
+
+    /// A chat holding the lease makes room for its model: Qwen-Image (10 GB resident) is unloaded even though image
+    /// jobs are queued (they can't start until the chat releases the lease), and the status bar says why. Z-Image
+    /// (2.3 GB) fits beside the chat model and stays.
+    @Test func chatLoadUnloadsQwenWhileJobsQueued() async throws {
+        let (app, output, chat) = try makeChatApp()
+        await app.startWorker()
+        app.queue.enqueue([try job(app, model: "z-image-turbo", steps: 2, name: "z.png", output: output)])
+        #expect(await TestSupport.eventually { app.queue.results.count == 1 && !app.queue.isWorking })
+        let turn = UUID()
+        var lease = try await app.arbiter.acquire(.chat(turn))
+        await app.prepareForChat(chat)
+        #expect(app.loaded?.key == "z-image-turbo" && app.statusNote == nil, "2.3 + 6.1 GB fit in \(app.budgetGB) GB")
+        lease.release()
+
+        let qwen = try #require(app.model("qwen-image-2.1-turbo"))
+        #expect(qwen.residentGb == 10)
+        app.queue.enqueue([try job(app, model: qwen.key, steps: 2, name: "q1.png", output: output)])
+        #expect(await TestSupport.eventually { app.queue.results.count == 2 && !app.queue.isWorking })
+        #expect(app.loaded?.key == qwen.key)
+        await app.prepareForChat(chat)
+        #expect(app.loaded?.key == qwen.key, "only a chat holding the lease may unload the image model")
+
+        lease = try await app.arbiter.acquire(.chat(turn))
+        app.queue.enqueue(try ["q2.png", "q3.png"].map { try job(app, model: qwen.key, steps: 2, name: $0, output: output) })
+        #expect(await TestSupport.eventually { if case .waitingForChat = app.queue.running?.phase { true } else { false } })
+        #expect(!app.canUnload, "Unload Model is refused while jobs are queued")
+        await app.prepareForChat(chat)
+        #expect(app.loaded == nil)
+        #expect(app.statusNote == "Unloaded \(qwen.label) to make room for \(chat.label).")
+        try await app.ensureChatLoaded(chat)
+        #expect(app.chatLoaded?.key == chat.key && app.queue.results.count == 2, "no image job ran meanwhile")
+
+        // The queued jobs go on once the chat lets go: the chat model leaves first, and Qwen loads again.
+        lease.release()
+        #expect(await TestSupport.eventually { app.queue.results.count == 4 && !app.queue.isWorking })
+        #expect(app.loaded?.key == qwen.key && app.chatLoaded == nil && app.queue.message == nil)
+        await stopBoth(app)
+    }
+
+    /// A chat worker that can't answer `unload` (here a reply sent outside the lease keeps it busy, 5 s a word) is
+    /// killed when the time limit passes, and the image job runs anyway. The next message starts it again.
+    @Test func unloadTimeoutKillsChatWorkerAndJobRuns() async throws {
+        let (app, output, chat) = try makeChatApp(chatStepDelay: 5)
+        await app.startWorker()
+        try await app.ensureChatLoaded(chat)
+        app.chatUnloadTimeout = .milliseconds(500)
+        let client = try #require(app.chatClient)
+        let pid = try #require(await client.pid)
+        let reply = try await client.send(
+            .chat(ChatParams(
+                model: chat.key, messages: [ChatMessagePayload(role: .user, content: "tell me a long story")], tools: nil,
+                think: false, sampling: nil, maxTokens: 512, contextLimit: 4096, cacheKey: nil)))
+
+        let started = ContinuousClock.now
+        app.queue.enqueue(try jobs(app, steps: 2))
+        #expect(await TestSupport.eventually { app.queue.results.count == 1 && !app.queue.isWorking })
+        #expect(ContinuousClock.now - started < .seconds(5), "the job waited for the chat worker's 5 s word")
+        #expect(app.queue.message == nil)
+        #expect(app.chatWorkerState == .stopped && app.chatClient == nil && app.chatLoaded == nil)
+        #expect(app.chatStatusNote?.contains("stopped") == true)
+        #expect(kill(pid, 0) != 0, "the chat worker process is gone")
+        await #expect(throws: WorkerError.self) { for try await _ in reply.events {} }
+        let log = try String(contentsOf: output.appending(path: "chat-worker.log"), encoding: .utf8)
+        #expect(log.contains("SIGKILL"))
+
+        _ = try await app.ensureChatWorker()
+        #expect(app.chatWorkerState.isRunning && app.chatLoaded == nil, "the next message starts it again")
+        await stopBoth(app)
+    }
+
+    /// A message sent during a batch runs right after the current image, not after the whole queue; the next job
+    /// waits for the reply ("Waiting for the chat reply to finish"), then the batch goes on.
+    @Test func aChatDuringABatchRunsAfterTheCurrentJob() async throws {
+        let (app, _) = try makeApp()
+        await app.startWorker()
+        app.queue.enqueue(try jobs(app, count: 3, steps: 20))
+        #expect(await TestSupport.eventually { if case .step = app.queue.running?.phase { true } else { false } })
+        let lease = try await app.arbiter.acquire(.chat(UUID()))
+        #expect(app.queue.results.count == 1, "granted when the running job ended")
+        #expect(await TestSupport.eventually { if case .waitingForChat = app.queue.running?.phase { true } else { false } })
+        #expect(app.queue.results.count == 1 && app.queue.pending.count == 1)
+        lease.release()
+        #expect(await TestSupport.eventually { app.queue.results.count == 3 && !app.queue.isWorking })
+        #expect(app.queue.message == nil)
+        await app.stopWorker()
+    }
+
+    /// Chat-owned jobs report each outcome once, go to History but not to Generate's results, and are cancelled by
+    /// owner without touching the user's jobs. Stopping the worker drops what is queued.
+    @Test func chatOwnedJobsReportOutcomesAndStayOutOfResults() async throws {
+        let (app, output) = try makeApp()
+        await app.startWorker()
+        let owner = JobQueue.Owner.chat(UUID())
+        func owned(_ jobs: [JobQueue.Job]) -> [JobQueue.Job] {
+            jobs.map { job in
+                var job = job
+                job.owner = owner
+                return job
+            }
+        }
+        var outcomes: [UUID: [JobQueue.Outcome]] = [:]
+        let record = { (id: UUID, outcome: JobQueue.Outcome) in outcomes[id, default: []].append(outcome) }
+
+        let made = owned(try jobs(app, count: 2, steps: 2))
+        app.queue.enqueue(made, completion: record)
+        #expect(await TestSupport.eventually { !app.queue.isWorking })
+        #expect(app.queue.results.isEmpty && app.queue.selectedResultID == nil, "Generate's strip is the user's")
+        #expect(app.history.items().count == 2)
+        for job in made {
+            guard case .finished(_, let url) = outcomes[job.id]?.first else { Issue.record("\(outcomes[job.id] ?? [])"); continue }
+            #expect(outcomes[job.id]?.count == 1 && url.path == job.outputPath && FileManager.default.fileExists(atPath: url.path))
+        }
+
+        // Cancel by owner: the running and queued chat jobs end, the user's job runs.
+        let running = owned(try jobs(app, steps: 200))
+        let queued = owned([try job(app, model: "z-image-turbo", steps: 2, name: "queued.png", output: output)])
+        app.queue.enqueue(running + queued, completion: record)
+        app.queue.enqueue(try jobs(app, steps: 2))
+        #expect(await TestSupport.eventually { if case .step = app.queue.running?.phase { true } else { false } })
+        app.queue.cancel(owner: owner)
+        #expect(await TestSupport.eventually { !app.queue.isWorking })
+        #expect(outcomes[running[0].id] == [.cancelled] && outcomes[queued[0].id] == [.cancelled])
+        #expect(app.queue.results.count == 1 && app.queue.message == nil, "the user's job ran")
+
+        // Stopping the worker drops the queued jobs, chat-owned ones included.
+        let long = owned(try jobs(app, steps: 200))
+        let dropped = owned([try job(app, model: "z-image-turbo", steps: 2, name: "dropped.png", output: output)])
+        app.queue.enqueue(long + dropped, completion: record)
+        #expect(await TestSupport.eventually { if case .step = app.queue.running?.phase { true } else { false } })
+        await app.stopWorker()
+        #expect(await TestSupport.eventually { !app.queue.isWorking && outcomes[long[0].id] != nil })
+        #expect(outcomes[dropped[0].id] == [.dropped])
+        #expect(outcomes[long[0].id]?.count == 1)
+        #expect(outcomes.count == 6 && outcomes.values.allSatisfy { $0.count == 1 }, "one outcome per job")
+    }
+
+    /// Idle unload frees the chat model on its own clock, never while a chat holds the lease, and never when set
+    /// to 0.
+    @Test func chatIdleUnloadHasItsOwnClock() async throws {
+        let (app, _, chat) = try makeChatApp(Self.small)
+        try await app.ensureChatLoaded(chat)
+        #expect(app.chatWorkerState.isRunning && app.workerState == .stopped, "the chat worker starts on its own")
+        #expect(await app.unloadChatIfIdle(now: .now.addingTimeInterval(5 * 60)) == false, "not idle long enough")
+        let lease = try await app.arbiter.acquire(.chat(UUID()))
+        #expect(await app.unloadChatIfIdle(now: .now.addingTimeInterval(60 * 60)) == false, "a chat holds the lease")
+        lease.release()
+        app.settings.idleUnloadMinutes = 0
+        #expect(await app.unloadChatIfIdle(now: .now.addingTimeInterval(60 * 60)) == false, "0 means never")
+        app.settings.idleUnloadMinutes = 10
+        #expect(await app.unloadChatIfIdle(now: .now.addingTimeInterval(11 * 60)))
+        #expect(app.chatLoaded == nil && app.chatWorkerState.isRunning, "the worker stays up without its model")
+        #expect(app.chatStatusNote == "Unloaded Phi-3.5 mini after 10 minutes idle to free memory.")
+        #expect(await app.unloadChatIfIdle(now: .now.addingTimeInterval(30 * 60)) == false, "nothing left to unload")
+        try await app.ensureChatLoaded(chat)
+        #expect(app.chatLoaded?.key == Self.small && app.chatStatusNote == nil)
+        await stopBoth(app)
+    }
+
+    /// A chat worker crash leaves the image worker and its queue alone.
+    @Test func aChatWorkerCrashLeavesTheImageQueueAlone() async throws {
+        let (app, _, chat) = try makeChatApp()
+        await app.startWorker()
+        try await app.ensureChatLoaded(chat)
+        app.queue.enqueue(try jobs(app, count: 2, steps: 20))
+        #expect(await TestSupport.eventually { if case .step = app.queue.running?.phase { true } else { false } })
+        let client = try #require(app.chatClient)
+        await client.sendSignal(SIGKILL)
+        #expect(await TestSupport.eventually { if case .crashed = app.chatWorkerState { true } else { false } })
+        #expect(app.chatLoaded == nil)
+        #expect(await TestSupport.eventually { app.queue.results.count == 2 && !app.queue.isWorking })
+        #expect(app.queue.message == nil && app.workerState == .idle && !app.isCrashed)
+        do {
+            _ = try await app.ensureChatWorker()
+            Issue.record("a crashed chat worker waits for a restart")
+        } catch WorkerError.exited(let exit) {
+            #expect(exit.signaled && exit.status == SIGKILL)
+        }
+        await app.restartChatWorker()
+        #expect(app.chatWorkerState.isRunning)
+        await stopBoth(app)
     }
 }
