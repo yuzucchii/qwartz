@@ -332,4 +332,40 @@ struct ViewSmokeTests {
         #expect(ChatText.tokens(950) == "950" && ChatText.tokens(4096) == "4k" && ChatText.tokens(32768) == "32k")
         #expect(ChatText.tokens(1300).hasPrefix("1") && ChatText.tokens(1300).hasSuffix("3k"))
     }
+
+    /// A reply is the model's text, not to be trusted: a link could open any app, file or Shortcut (`file:`,
+    /// `shortcuts:`) behind words that hide where it goes. Links stay plain text; the other inline styles stay.
+    @Test func chatTextRendersNoLinks() {
+        let text = ChatText.attributed(
+            "[your image](file:///System/Applications/Utilities/Terminal.app) <shortcuts://run-shortcut?name=A> www.example.com [web](https://example.com) **b**")
+        #expect(text.runs.allSatisfy { $0.link == nil }, "\(text)")
+        #expect(String(text.characters).contains("your image") && String(text.characters).contains("www.example.com"))
+        #expect(text.runs.contains { $0.inlinePresentationIntent == .stronglyEmphasized }, "bold stays")
+    }
+
+    /// The models folder can't be read (here the worker folder is missing, so the hub helper can't run): a saved chat
+    /// still opens with its transcript, and the scan's problem, with Try Again, takes the composer's place.
+    @Test func aSavedChatShowsWhenTheModelsScanFails() async throws {
+        let models = try TestSupport.temporaryDirectory()
+        let missing = try TestSupport.temporaryDirectory().appending(path: "no-worker", directoryHint: .isDirectory)
+        let settings = try TestSupport.hubSettings(models: models, worker: missing)
+        settings.outputFolderPath = try TestSupport.temporaryDirectory().path
+        let app = AppModel(settings: settings)
+        await app.library.refresh()
+        #expect(app.library.scan == nil && app.library.scanError != nil)
+        let chat = app.chat.newChat(modelKey: Self.big)
+        let turn = UUID()
+        app.chat.store.append(ChatMessage(role: .user, text: "what is a lighthouse for", turnID: turn), to: chat)
+        app.chat.store.append(ChatMessage(role: .assistant, text: "It guides ships at night.", turnID: turn), to: chat)
+        app.chat.store.save()
+
+        app.section = .chat
+        let host = render(app)
+        let shown = texts(in: host)
+        #expect(shown.contains("what is a lighthouse for"), "texts: \(shown)")
+        #expect(shown.contains { $0.contains("It guides ships at night.") }, "the reply")
+        #expect(shown.contains { $0.contains("couldn't read the models folder") }, "the problem")
+        let labels = buttons(in: host)
+        #expect(labels.contains("Try Again") && !labels.contains("Send"), "buttons: \(labels)")
+    }
 }

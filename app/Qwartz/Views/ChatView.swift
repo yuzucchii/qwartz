@@ -29,21 +29,12 @@ struct ChatView: View {
                 Text(problem).font(.caption).foregroundStyle(.secondary).padding(6)
                 Divider()
             }
-            if library.scan == nil {
-                if let problem = library.scanError {
-                    ContentUnavailableView {
-                        Label("Qwartz couldn't read the models folder", systemImage: "exclamationmark.triangle")
-                    } description: {
-                        Text(problem)
-                    } actions: {
-                        Button("Try Again") { Task { await library.refresh() } }
-                    }
-                } else {
-                    ProgressView("Reading the models folder…").frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            } else if let thread = app.chat.selected {
-                // A saved chat stays readable without a chat model; the offer takes the composer's place.
+            if let thread = app.chat.selected {
+                // A saved chat stays readable without a chat model, and without the models folder's scan: the
+                // install offer, or the scan's problem, takes the composer's place.
                 Conversation(thread: thread).id(thread.id)
+            } else if library.scan == nil {
+                ScanStatus()
             } else if app.chat.chatModels.isEmpty {
                 InstallOffer()
             } else {
@@ -55,6 +46,41 @@ struct ChatView: View {
                     Button("New Chat") { app.chat.newChat(modelKey: nil) }
                 }
             }
+        }
+    }
+}
+
+/// The models folder's scan hasn't come yet, or failed: what the Chat screen says instead of its models. It fills the
+/// screen when no chat is open, and is `compact` in place of the composer under a saved chat.
+private struct ScanStatus: View {
+    @Environment(AppModel.self) private var app
+    var compact = false
+
+    var body: some View {
+        let library = app.library
+        if let problem = library.scanError {
+            if compact {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("Qwartz couldn't read the models folder: \(problem)")
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 8)
+                    Button("Try Again") { Task { await library.refresh() } }
+                }
+                .padding(12)
+            } else {
+                ContentUnavailableView {
+                    Label("Qwartz couldn't read the models folder", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(problem)
+                } actions: {
+                    Button("Try Again") { Task { await library.refresh() } }
+                }
+            }
+        } else if compact {
+            ProgressView("Reading the models folder…").controlSize(.small).padding(12)
+        } else {
+            ProgressView("Reading the models folder…").frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 }
@@ -101,7 +127,7 @@ private struct ChatList: View {
             Button("Delete", role: .destructive) { app.chat.delete(thread) }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
-            Text("Its messages are deleted. The images it made stay in History and in the output folder.")
+            Text("Its messages are deleted. The images it made stay in History and in the output folder. The chat model's cache of the conversation can stay in Qwartz's caches until newer chats replace it.")
         }
     }
 }
@@ -190,7 +216,9 @@ private struct Conversation: View {
             Divider()
             Transcript(thread: thread)
             Divider()
-            if app.chat.chatModels.isEmpty, !app.chat.isRunning(thread) {
+            if app.library.scan == nil, !app.chat.isRunning(thread) {
+                ScanStatus(compact: true)
+            } else if app.chat.chatModels.isEmpty, !app.chat.isRunning(thread) {
                 InstallOffer(compact: true)
             } else {
                 Composer(thread: thread)
@@ -372,7 +400,8 @@ private struct MessageView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         case .tool:
-            // A result with no card: a tool call the worker couldn't read.
+            // A result with no card: one that pairs with no call (in chats saved before an unreadable call got a
+            // placeholder call).
             Label(message.text.isEmpty ? "A tool call that wasn't answered." : message.text, systemImage: "wrench.and.screwdriver")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -449,11 +478,10 @@ private struct ToolCard: View {
     @State private var downloadToConfirm: ModelInfo?
 
     var body: some View {
-        let prompt = call.arguments["prompt"]?.stringValue ?? ""
         let answered = result.map { !$0.text.isEmpty } ?? false
         let parsed = result.flatMap { ImageTool.ToolResult(text: $0.text) }
         VStack(alignment: .leading, spacing: 8) {
-            Label(title(prompt: prompt, answered: answered, parsed: parsed), systemImage: "photo")
+            Label(title(answered: answered, parsed: parsed), systemImage: "photo")
                 .fontWeight(.medium)
                 .textSelection(.enabled)
             if !answered, running {
@@ -487,10 +515,12 @@ private struct ToolCard: View {
         .confirmDownload($downloadToConfirm, action: "Download") { app.chat.download($0) }
     }
 
-    private func title(prompt: String, answered: Bool, parsed: ImageTool.ToolResult?) -> String {
-        guard answered else { return running ? "Making an image: \(prompt)" : "Not made: \(prompt)" }
-        guard let parsed, parsed.ok, !parsed.images.isEmpty else { return "Couldn't make an image: \(prompt)" }
-        return parsed.images.count == 1 ? "Made an image: \(prompt)" : "Made \(parsed.images.count) images: \(prompt)"
+    /// The card's title; a call with no prompt (an unreadable call's placeholder) names none.
+    private func title(answered: Bool, parsed: ImageTool.ToolResult?) -> String {
+        let prompt = ChatModel.promptSuffix(call)
+        guard answered else { return running ? "Making an image\(prompt)" : "Not made\(prompt)" }
+        guard let parsed, parsed.ok, !parsed.images.isEmpty else { return "Couldn't make an image\(prompt)" }
+        return parsed.images.count == 1 ? "Made an image\(prompt)" : "Made \(parsed.images.count) images\(prompt)"
     }
 
     /// Why no image (or not every image) was made: the result's error, or its text when it isn't a result Qwartz
@@ -723,10 +753,15 @@ enum ChatText {
         return blocks
     }
 
-    /// Inline Markdown (bold, italics, code, links), keeping the line breaks; the text as written if it doesn't parse.
+    /// Inline Markdown (bold, italics, code), keeping the line breaks; the text as written if it doesn't parse. Links
+    /// stay plain text: a reply is the model's, and a link could open any app, file or Shortcut (`file:`,
+    /// `shortcuts:`) behind words that don't show where it goes.
     static func attributed(_ text: String) -> AttributedString {
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+        var attributed = (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+        let links = attributed.runs.filter { $0.link != nil }.map(\.range)
+        for range in links { attributed[range].link = nil }
+        return attributed
     }
 
     /// A token count the way context sizes are named: "950", "1.3k", "32k" (k = 1024, so 32768 is "32k").

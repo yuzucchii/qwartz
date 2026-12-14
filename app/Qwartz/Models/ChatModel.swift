@@ -43,8 +43,9 @@ final class ChatModel {
     /// The tool call a reply ended with (PROTOCOL.md: `tool_call`, `tool_call_error`).
     enum ToolRequest: Equatable, Sendable {
         case call(ToolCallPayload)
-        /// A call the worker couldn't parse: the model's text from the start marker on, and why.
-        case unreadable(raw: String, reason: String)
+        /// A call the worker couldn't parse: the id of the placeholder call the reply holds for it, the model's text
+        /// from the start marker on, and why.
+        case unreadable(id: String, raw: String, reason: String)
     }
 
     /// Tool calls allowed per user message (spec F, Limits).
@@ -65,6 +66,8 @@ final class ChatModel {
     static let maxRefusals = 2
     static let keptCallingText =
         "The model kept asking for images after the limit of 4 per message, so Qwartz stopped it. Retry, or send a new message."
+    /// Why an image the user stopped isn't in the tool result.
+    static let stoppedImageText = "The user stopped this before the image was made."
     static func unreadableText(_ reason: String) -> String {
         "Couldn't read that tool call (\(reason)). Call generate_image again with a prompt."
     }
@@ -91,6 +94,9 @@ final class ChatModel {
         var stopped = false
         /// The chat worker while it loads or replies for this turn: Stop cancels that work.
         var client: WorkerClient?
+        /// From taking the GPU lease for a reply to the reply's end: the turn is using the chat worker (or making room
+        /// for it, starting it, loading its model).
+        var replying = false
         /// The reply being streamed, once something has come.
         var reply: ChatMessage?
         /// The one automatic restart after a chat worker crash (spec F).
@@ -127,12 +133,13 @@ final class ChatModel {
 
     // MARK: Chats
 
-    /// A new chat with `modelKey`, else the model of the latest chat, else the first installed one. Thinking and the
-    /// image tool start on for a model that has them.
+    /// A new chat with `modelKey`, else the model of the latest chat while it is installed, else the first installed
+    /// one. Thinking and the image tool start on for a model that has them.
     @discardableResult
     func newChat(modelKey: String?) -> ChatThread {
         let installed = chatModels
-        let key = modelKey ?? chats.first?.modelKey ?? installed.first?.key ?? Self.defaultModelKey
+        let latest = chats.first.map(\.modelKey).flatMap { key in installed.contains { $0.key == key } ? key : nil }
+        let key = modelKey ?? latest ?? installed.first?.key ?? Self.defaultModelKey
         let model = installed.first { $0.key == key } ?? knownModel(key)
         let chat = ChatThread(
             modelKey: key, think: model?.thinking ?? true, imageTool: model?.tools ?? true,
@@ -215,6 +222,14 @@ final class ChatModel {
     /// doesn't restart the chat worker or continue meanwhile.
     func stopTurn() {
         if let run = active { stop(chatID: run.chatID) }
+    }
+
+    /// Whether the turn under way is using the chat worker now (from taking the GPU lease for a reply to the reply's
+    /// end), so a restart would cut it off. While it waits for the GPU or makes its images it isn't: it meets the new
+    /// worker when it next needs one (`AppModel.ensureChatWorker` joins a restart).
+    var isUsingChatWorker: Bool {
+        guard let run = active else { return false }
+        return run.replying && !run.stopped
     }
 
     private func stop(chatID: UUID) {
@@ -340,8 +355,10 @@ final class ChatModel {
         } catch {
             return .stopped
         }
+        run.replying = true
         defer {
             run.client = nil
+            run.replying = false
             lease.release()
         }
         if let note = await app.prepareForChat(model) { turn?.note = note }
@@ -349,7 +366,7 @@ final class ChatModel {
         do {
             // Starting the worker and loading run to their end even when Stop comes meanwhile (a start can't be cut
             // short cleanly; Stop cancels a load in the worker).
-            if !app.chatWorkerState.isRunning { setPhase(.startingWorker) }
+            if app.chatWorkerState == .starting || !app.chatWorkerState.isRunning { setPhase(.startingWorker) }
             let client = try await Self.shielded { try await app.ensureChatWorker() }
             guard !run.stopped else { return .stopped }
             // A reply cancelled by an earlier Stop may still be ending. Stop meanwhile cancels it and ends the wait.
@@ -360,9 +377,12 @@ final class ChatModel {
                 return .failed("The chat worker is still busy with an earlier reply. Restart it, then Retry.")
             }
             if app.chatLoaded?.key != model.key { setPhase(.loadingModel) }
-            try await Self.shielded { try await app.ensureChatLoaded(model) }
+            // The worker that holds the model now: a new one if the first went meanwhile (an unload that didn't
+            // answer in time kills it), and the reply goes to that one.
+            let loaded = try await Self.shielded { try await app.ensureChatLoaded(model) }
+            run.client = loaded
             guard !run.stopped else { return .stopped }
-            return try await stream(chat, model: model, client: client, run: run)
+            return try await stream(chat, model: model, client: loaded, run: run)
         } catch {
             return generation(for: error, run: run)
         }
@@ -437,8 +457,11 @@ final class ChatModel {
                 reply().toolCalls.append(call)
                 requests.append(.call(call))
             case .toolCallError(let raw, let reason):
-                _ = reply()
-                requests.append(.unreadable(raw: raw, reason: reason))
+                // A placeholder call for its result to answer: the result then follows a call, as templates expect
+                // (PROTOCOL.md, `tool_call_error`).
+                let call = ToolCallPayload(id: Self.freshCallID(in: chat), name: ImageTool.name, arguments: [:])
+                reply().toolCalls.append(call)
+                requests.append(.unreadable(id: call.id, raw: raw, reason: reason))
             case .chatDone(let finished):
                 done = finished
             default:
@@ -484,14 +507,30 @@ final class ChatModel {
 
     // MARK: Tools
 
-    /// The id a call is kept under. The worker's ids are unique only within its session (each counts from `call_1`),
-    /// and a chat outlives sessions (a relaunch, a crash restart): an id the chat already holds gets a suffix, so each
-    /// result pairs with its own call. The tool message and the next request carry the same id.
+    /// The id a call is kept under. The worker's ids are unique only within its session (the fake engine's count from
+    /// `call_1` in each), and a chat outlives sessions (a relaunch, a crash restart): an id the chat already holds is
+    /// replaced by a fresh one, so each result pairs with its own call. The tool message and the next request carry
+    /// the same id.
     static func uniqueCallID(_ id: String, in chat: ChatThread) -> String {
-        let taken = Set(chat.transcript.flatMap { $0.toolCalls.map(\.id) + [$0.toolCallID].compactMap { $0 } })
-        var unique = id
-        while taken.contains(unique) { unique = "\(id)_\(UUID().uuidString.prefix(8).lowercased())" }
-        return unique
+        callIDs(in: chat).contains(id) ? freshCallID(in: chat) : id
+    }
+
+    /// A new tool-call id for `chat`: 9 random ASCII letters or digits that none of its messages holds. That is the
+    /// shape of the mlx-lm engine's ids (PROTOCOL.md, `tool_call`), because Mistral's templates refuse any other id,
+    /// in a call and in its result.
+    static func freshCallID(in chat: ChatThread) -> String {
+        let taken = callIDs(in: chat)
+        while true {
+            let id = String((0..<9).map { _ in callIDCharacters[Int.random(in: 0..<callIDCharacters.count)] })
+            if !taken.contains(id) { return id }
+        }
+    }
+
+    private static let callIDCharacters = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+
+    /// The tool-call ids `chat` holds: its replies' calls and its results'.
+    private static func callIDs(in chat: ChatThread) -> Set<String> {
+        Set(chat.transcript.flatMap { $0.toolCalls.map(\.id) + [$0.toolCallID].compactMap { $0 } })
     }
 
     /// How many tool calls the last user message has used: the tool results after it. Images already made stay
@@ -509,8 +548,7 @@ final class ChatModel {
         let result = ChatMessage(role: .tool, text: "", turnID: turnID)
         switch request {
         case .call(let call): result.toolCallID = call.id
-        // The worker needs an id on every tool message; this one answers a call that has none.
-        case .unreadable: result.toolCallID = "unreadable_\(UUID().uuidString.prefix(8).lowercased())"
+        case .unreadable(let id, _, _): result.toolCallID = id
         }
         store.append(result, to: chat)
         defer { store.save() }
@@ -519,7 +557,7 @@ final class ChatModel {
             return true
         }
         switch request {
-        case .unreadable(_, let reason):
+        case .unreadable(_, _, let reason):
             result.text = Self.unreadableText(reason)
             return true
         case .call(let call) where call.name != ImageTool.name:
@@ -566,7 +604,8 @@ final class ChatModel {
         guard active?.stopped != true else { return stoppedResult(result) }
         let started = Date.now
         let outcomes = await run(jobs, on: app.queue)
-        guard active?.stopped != true else { return stoppedResult(result) }
+        // Stop cancels the images still to come; those already made stay in the result, and the turn ends.
+        let stopped = active?.stopped == true
 
         var images: [ImageTool.Made] = []
         var paths: [String] = []
@@ -586,7 +625,7 @@ final class ChatModel {
             case .failed(let message)?:
                 failures.append(message)
             case .cancelled?:
-                failures.append("The image was cancelled.")
+                failures.append(stopped ? Self.stoppedImageText : "The image was cancelled.")
             case .dropped?, nil:
                 failures.append("The image worker stopped before the image was made.")
             }
@@ -594,12 +633,13 @@ final class ChatModel {
         if seconds == 0 { seconds = Date.now.timeIntervalSince(started) }
         result.imagePaths = paths
         result.text = ImageTool.resultText(model: model.key, images: images, seconds: seconds, failures: failures)
-        return true
+        return !stopped
     }
 
-    /// A tool result for a turn the user stopped: the transcript keeps every call answered.
+    /// A tool result for a turn the user stopped before its images were queued: the transcript keeps every call
+    /// answered.
     private func stoppedResult(_ result: ChatMessage) -> Bool {
-        result.text = ImageTool.failureText("The user stopped this before the image was made.")
+        result.text = ImageTool.failureText(Self.stoppedImageText)
         return false
     }
 
@@ -692,6 +732,9 @@ final class ChatModel {
     /// - only what follows the last "left out" note;
     /// - reasoning only for the replies after the last user message (the current tool loop), to a model that thinks;
     /// - a reply that failed only when it holds a tool call (its result follows it);
+    /// - an empty reply between two user messages that have none between them (it failed or never came): templates
+    ///   that check that roles alternate (Mistral's, Gemma's) refuse two user turns in a row. As in Mistral's check,
+    ///   tool messages and replies with calls don't count as turns;
     /// - for a model without tool calling (Phi), each call and its result folded into the reply's text as
     ///   "Made an image: <prompt> (<file>)", and the replies of a turn merged into one.
     static func payload(for model: ChatModelInfo, thread: ChatThread) -> [ChatMessagePayload] {
@@ -712,10 +755,14 @@ final class ChatModel {
         if !system.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             payload.append(ChatMessagePayload(role: .system, content: system))
         }
+        // The last user or assistant turn sent, as a template that checks alternation counts them.
+        var lastTurn: ChatMessagePayload.Role?
         for (index, message) in sent.enumerated() {
             switch message.kind {
             case .user:
+                if lastTurn == .user { payload.append(ChatMessagePayload(role: .assistant, content: "")) }
                 payload.append(ChatMessagePayload(role: .user, content: message.text))
+                lastTurn = .user
             case .assistant where model.tools:
                 let reasoning = model.thinking && index > lastUser ? message.reasoning : nil
                 let calls = message.toolCalls
@@ -723,6 +770,7 @@ final class ChatModel {
                     ChatMessagePayload(
                         role: .assistant, content: message.text, reasoningContent: reasoning,
                         toolCalls: calls.isEmpty ? nil : calls))
+                if calls.isEmpty { lastTurn = .assistant }
             case .assistant:
                 let following = results(after: index, in: sent)
                 let lines = message.toolCalls.map { call in
@@ -734,6 +782,7 @@ final class ChatModel {
                 } else {
                     payload.append(ChatMessagePayload(role: .assistant, content: text))
                 }
+                lastTurn = .assistant
             case .tool where model.tools:
                 let content = message.text.isEmpty ? ImageTool.failureText("Qwartz stopped before this finished.") : message.text
                 payload.append(ChatMessagePayload(role: .tool, content: content, toolCallId: message.toolCallID))
@@ -772,17 +821,24 @@ final class ChatModel {
 
     /// A tool call and its result as one line, for a model that can't take tool turns.
     private static func foldedLine(_ call: ToolCallPayload, result: ChatMessage?) -> String {
-        let prompt = call.arguments["prompt"]?.stringValue ?? ""
+        let prompt = promptSuffix(call)
         guard let result, let object = JSONValue.parse(result.text)?.objectValue else {
-            return "Tried to make an image: \(prompt)"
+            return "Tried to make an image\(prompt)"
         }
         guard object["ok"] == true else {
             let why = object["error"]?.stringValue.map { " (\($0))" } ?? ""
-            return "Couldn't make an image: \(prompt)\(why)"
+            return "Couldn't make an image\(prompt)\(why)"
         }
         let files = (object["images"]?.arrayValue ?? []).compactMap { $0.objectValue?["file"]?.stringValue }
         let made = files.count == 1 ? "Made an image" : "Made \(files.count) images"
-        return files.isEmpty ? "\(made): \(prompt)" : "\(made): \(prompt) (\(files.joined(separator: ", ")))"
+        return files.isEmpty ? "\(made)\(prompt)" : "\(made)\(prompt) (\(files.joined(separator: ", ")))"
+    }
+
+    /// ": <prompt>" after "Made an image" and the like, or nothing for a call without one (an unreadable call's
+    /// placeholder).
+    static func promptSuffix(_ call: ToolCallPayload) -> String {
+        let prompt = call.arguments["prompt"]?.stringValue ?? ""
+        return prompt.isEmpty ? "" : ": \(prompt)"
     }
 
     /// A chat's title from its first message: the first line, up to about 40 characters.

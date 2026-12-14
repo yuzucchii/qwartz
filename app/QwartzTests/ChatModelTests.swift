@@ -52,6 +52,12 @@ struct ChatModelTests {
 
     private func roles(_ chat: ChatThread) -> [ChatRole?] { chat.transcript.map(\.kind) }
 
+    /// A tool-call id of the shape Mistral's templates take: 9 ASCII letters or digits (PROTOCOL.md, `tool_call`).
+    private static func isCallID(_ id: String?) -> Bool {
+        guard let id else { return false }
+        return id.wholeMatch(of: /[A-Za-z0-9]{9}/) != nil
+    }
+
     private func lastReply(_ chat: ChatThread) -> ChatMessage? {
         chat.transcript.last { $0.kind == .assistant }
     }
@@ -153,8 +159,9 @@ struct ChatModelTests {
         #expect(ChatModel.toolCallsUsed(in: chat) == 3)
 
         // The fourth: one the model couldn't write. It is answered and counted.
-        #expect(await app.chat.answer(.unreadable(raw: "<tool_call>oops", reason: "No function provided."), in: chat, turnID: turn))
+        #expect(await app.chat.answer(.unreadable(id: "Ab3De5Gh7", raw: "<tool_call>oops", reason: "No function provided."), in: chat, turnID: turn))
         #expect(chat.transcript.last?.text == ChatModel.unreadableText("No function provided."))
+        #expect(chat.transcript.last?.toolCallID == "Ab3De5Gh7")
         #expect(ChatModel.toolCallsUsed(in: chat) == 4)
 
         // The fifth: the limit, and no job.
@@ -192,7 +199,7 @@ struct ChatModelTests {
     }
 
     /// The worker numbers tool calls per session (`call_1`, …), and a chat outlives sessions: a call whose id the
-    /// chat already holds gets a new one, and its result carries that one too.
+    /// chat already holds gets a new one, of the shape Mistral's templates take, and its result carries that one too.
     @Test func toolCallIDsStayUniqueAcrossWorkerSessions() async throws {
         let (app, _) = try await makeApp()
         let chat = app.chat.newChat(modelKey: Self.big)
@@ -203,28 +210,117 @@ struct ChatModelTests {
         let transcript = chat.transcript
         let first = try #require(transcript[1].toolCalls.first)
         let second = try #require(transcript[5].toolCalls.first)
-        #expect(first.id == "call_1" && second.id != first.id && second.id.hasPrefix("call_1_"))
+        #expect(first.id == "call_1" && second.id != first.id && Self.isCallID(second.id))
         #expect(transcript[2].toolCallID == first.id && transcript[6].toolCallID == second.id)
         #expect(transcript[7].error == nil)
         await stopBoth(app)
     }
 
     /// "badcall": the reply ends with a tool call that didn't parse; the tool result explains it, nothing runs, and the
-    /// continuation answers from that result.
+    /// continuation answers from that result. The reply holds a placeholder call the result answers, so the result
+    /// follows a call (Mistral's templates count a reply without calls as a turn).
     @Test func badcallBecomesToolResult() async throws {
         let (app, _) = try await makeApp()
         let chat = app.chat.newChat(modelKey: Self.big)
         await app.chat.send("badcall: draw a cat", in: chat)
         #expect(roles(chat) == [.user, .assistant, .tool, .assistant])
         let transcript = chat.transcript
-        #expect(transcript[1].toolCalls.isEmpty, "nothing parsed, so the reply holds no call")
         let tool = transcript[2]
+        let placeholder = try #require(transcript[1].toolCalls.first)
+        #expect(transcript[1].toolCalls.count == 1 && placeholder.id == tool.toolCallID)
+        #expect(placeholder.name == ImageTool.name && placeholder.arguments.isEmpty)
+        #expect(ChatModel.resultsPairedWithCalls(transcript) == [tool.id], "the result shows in the call's card")
         #expect(tool.text == "Couldn't read that tool call (No function provided.). Call generate_image again with a prompt.")
         #expect(tool.toolCallID?.isEmpty == false && tool.imagePaths.isEmpty)
         #expect(transcript[3].text.hasPrefix("Here is what I made: Couldn't read that tool call"))
         #expect(transcript[3].error == nil)
         #expect(app.history.items().isEmpty && !app.queue.isWorking && app.queue.message == nil)
         await stopBoth(app)
+    }
+
+    /// Every id the app makes (an unreadable call's, and a clash's replacement) is 9 random letters or digits that no
+    /// message of the chat holds: Mistral's templates refuse any other id, in the call and in its result.
+    @Test func appMadeCallIDsHaveTheWorkersShape() async throws {
+        let (app, _) = try await makeApp()
+        let chat = app.chat.newChat(modelKey: Self.big)
+        await app.chat.send("badcall: draw a cat", in: chat)
+        await app.chat.send("badcall: draw a dog", in: chat)
+        let tools = chat.transcript.filter { $0.kind == .tool }
+        #expect(tools.count == 2 && tools.allSatisfy { Self.isCallID($0.toolCallID) })
+        #expect(Set(tools.compactMap(\.toolCallID)).count == 2, "unique within the chat")
+        for message in ChatModel.payload(for: TestSupport.chatModel(Self.big), thread: chat) {
+            if message.role == .tool { #expect(Self.isCallID(message.toolCallId)) }
+            #expect((message.toolCalls ?? []).allSatisfy { Self.isCallID($0.id) })
+        }
+
+        // A clash gets a fresh id of that shape; an id the chat doesn't hold stays as the worker gave it.
+        let reply = ChatMessage(role: .assistant, text: "", turnID: nil)
+        reply.toolCalls = [ToolCallPayload(id: "call_1", name: ImageTool.name, arguments: ["prompt": "a cat"])]
+        app.chat.store.append(reply, to: chat)
+        let fresh = ChatModel.uniqueCallID("call_1", in: chat)
+        let held = Set(chat.transcript.flatMap { $0.toolCalls.map(\.id) + [$0.toolCallID].compactMap { $0 } })
+        #expect(Self.isCallID(fresh) && !held.contains(fresh))
+        #expect(ChatModel.uniqueCallID("Ab3Cd4Ef5", in: chat) == "Ab3Cd4Ef5")
+        await stopBoth(app)
+    }
+
+    /// Two user messages never go in a row: some templates (Mistral's, Gemma's) refuse it. Where no reply goes between
+    /// them (it failed, so it isn't sent, or it never came) an empty assistant turn does; tool messages and replies
+    /// with calls don't count as turns, as in Mistral's check. The earlier turns go as they did, for the prompt cache.
+    @Test func payloadAlternatesAfterFailedOrMissingReplies() throws {
+        let store = ChatStore.inMemory()
+        func chat(_ build: (ChatThread) -> Void) -> ChatThread {
+            let chat = ChatThread(modelKey: Self.big, think: false, imageTool: true, systemPrompt: ChatModel.defaultSystemPrompt)
+            store.insert(chat)
+            build(chat)
+            return chat
+        }
+        func user(_ text: String, in chat: ChatThread) { store.append(ChatMessage(role: .user, text: text, turnID: nil), to: chat) }
+        let failed = chat { chat in
+            user("a", in: chat)
+            let reply = ChatMessage(role: .assistant, text: "partial", turnID: nil)
+            reply.error = "The reply reached its length limit."
+            store.append(reply, to: chat)
+            user("b", in: chat)
+        }
+        let missing = chat { chat in
+            user("a", in: chat)
+            user("b", in: chat)
+        }
+        let afterImages = chat { chat in
+            user("draw", in: chat)
+            let calling = ChatMessage(role: .assistant, text: "", turnID: nil)
+            calling.toolCalls = [ToolCallPayload(id: "Ab3De5Gh7", name: ImageTool.name, arguments: ["prompt": "a cat"])]
+            store.append(calling, to: chat)
+            let tool = ChatMessage(role: .tool, text: ImageTool.failureText("The user stopped this before the image was made."), turnID: nil)
+            tool.toolCallID = "Ab3De5Gh7"
+            store.append(tool, to: chat)
+            user("next", in: chat)
+        }
+        let answered = chat { chat in
+            user("a", in: chat)
+            store.append(ChatMessage(role: .assistant, text: "fine", turnID: nil), to: chat)
+            user("b", in: chat)
+        }
+        var plain = TestSupport.chatModel(Self.big)
+        plain.tools = false
+        for model in [TestSupport.chatModel(Self.big), plain, TestSupport.chatModel(Self.small)] {
+            for thread in [failed, missing, afterImages, answered] {
+                let sent = ChatModel.payload(for: model, thread: thread)
+                let turns = sent.filter { $0.role == .user || ($0.role == .assistant && ($0.toolCalls ?? []).isEmpty) }
+                let pairs = zip(turns, turns.dropFirst())
+                #expect(!pairs.contains { $0.role == .user && $1.role == .user }, "\(model.key): \(sent.map(\.role))")
+            }
+            for thread in [failed, missing] {
+                let sent = ChatModel.payload(for: model, thread: thread)
+                #expect(sent.map(\.role) == [.system, .user, .assistant, .user])
+                #expect(sent[1].content == "a" && sent[2].content == "" && sent[3].content == "b")
+            }
+            #expect(ChatModel.payload(for: model, thread: answered).map(\.content).suffix(3) == ["a", "fine", "b"], "nothing added")
+        }
+        let sent = ChatModel.payload(for: TestSupport.chatModel(Self.big), thread: afterImages)
+        #expect(sent.map(\.role) == [.system, .user, .assistant, .tool, .assistant, .user])
+        #expect(sent[4].content == "" && sent[4].toolCalls == nil)
     }
 
     // MARK: Stop
@@ -282,6 +378,30 @@ struct ChatModelTests {
         #expect(await TestSupport.eventually { !app.queue.isWorking })
         #expect(chat.transcript.last?.kind == .tool && app.history.items().allSatisfy { $0.source == nil })
         #expect(app.queue.message == nil && app.arbiter.holder == nil)
+        await stopBoth(app)
+    }
+
+    /// Stop between a call's images: the ones already made stay in the tool result and its card, the rest are
+    /// counted as stopped, and the turn doesn't continue.
+    @Test func stopAfterOneOfTwoImagesKeepsTheFinishedOne() async throws {
+        let (app, _) = try await makeApp(imageDelay: 0.2)
+        await downloadImageModel(app)
+        let chat = app.chat.newChat(modelKey: Self.big)
+        let sending = Task { await app.chat.send("draw twice a lighthouse", in: chat) }
+        #expect(await TestSupport.eventually {
+            guard app.history.items().count == 1, let running = app.queue.running else { return false }
+            if case .step = running.phase { return running.job.owner == .chat(chat.id) }
+            return false
+        }, "the first image made, the second running")
+        app.chat.stop(chat)
+        await sending.value
+        #expect(roles(chat) == [.user, .assistant, .tool], "no continuation")
+        let tool = try #require(chat.transcript.last)
+        #expect(tool.imagePaths.count == 1 && tool.imagePaths == app.history.items().map(\.imagePath))
+        let result = try #require(ImageTool.ToolResult(text: tool.text))
+        #expect(result.ok && result.images.count == 1)
+        #expect(result.error == "1 of 2 images failed: The user stopped this before the image was made.")
+        #expect(app.chat.turn == nil && app.arbiter.holder == nil)
         await stopBoth(app)
     }
 
@@ -655,6 +775,99 @@ struct ChatModelTests {
         await app.chat.send("hello", in: chat)
         #expect(lastReply(chat)?.text == "You said: hello")
         await stopBoth(app)
+    }
+
+    /// Restart Chat Worker while the chat's images are made: the turn isn't using the chat worker, so it keeps its
+    /// images and answers on the new worker.
+    @Test func restartingTheChatWorkerDuringTheChatsImagesKeepsThem() async throws {
+        let (app, _) = try await makeApp(imageDelay: 0.2)
+        await downloadImageModel(app)
+        let chat = app.chat.newChat(modelKey: Self.big)
+        let sending = Task { await app.chat.send("draw a cat", in: chat) }
+        #expect(await TestSupport.eventually {
+            if case .step = app.queue.running?.phase, app.queue.running?.job.owner == .chat(chat.id) { return true }
+            return false
+        })
+        let pid = try #require(await app.chatClient?.pid)
+        await app.restartChatWorkerByUser()
+        await sending.value
+        #expect(roles(chat) == [.user, .assistant, .tool, .assistant])
+        #expect(chat.transcript[2].imagePaths.count == 1)
+        #expect(lastReply(chat)?.error == nil && lastReply(chat)?.text.hasPrefix("Here is what I made") == true)
+        let newPID = try #require(await app.chatClient?.pid)
+        #expect(newPID != pid && kill(pid, 0) != 0, "a new worker answered")
+        await stopBoth(app)
+    }
+
+    /// A message sent while the chat worker is still starting (the Chat screen starts it when it opens) waits for its
+    /// `ready`, rather than failing after the short wait for a worker still busy with an earlier reply.
+    @Test func messageSentWhileTheChatWorkerStartsWaitsForReady() async throws {
+        let (app, _) = try await makeApp()
+        app.chatUnloadTimeout = .milliseconds(20)
+        let chat = app.chat.newChat(modelKey: Self.big)
+        let starting = Task { await app.startChatWorker() }
+        #expect(await TestSupport.eventually(within: .seconds(10)) { app.chatWorkerState == .starting })
+        await app.chat.send("hello", in: chat)
+        await starting.value
+        #expect(lastReply(chat)?.error == nil)
+        #expect(lastReply(chat)?.text == "You said: hello")
+        await stopBoth(app)
+    }
+
+    /// A message sent while an unload is cut short (the worker doesn't answer in time, so it is killed) streams on the
+    /// worker that then loads its model, not on the killed one: no crash restart, no third worker.
+    @Test func messageDuringAKilledUnloadStreamsOnTheWorkerThatLoaded() async throws {
+        let (app, _) = try await makeApp(chatDelay: 0.5)  // the fake's unload takes one step
+        let chat = app.chat.newChat(modelKey: Self.big)
+        chat.think = false
+        await app.chat.send("hi", in: chat)
+        #expect(lastReply(chat)?.error == nil)
+        #expect(await TestSupport.eventually { app.chatWorkerState == .idle && app.canUnloadChat })
+        app.chatUnloadTimeout = .milliseconds(100)
+        let first = try #require(app.chatClient)
+        let unloading = Task { await app.unloadChatModel() }
+        #expect(await TestSupport.eventually { app.chatWorkerState == .busy }, "the unload runs")
+        app.chatUnloadTimeout = .seconds(5)
+        let sending = Task { await app.chat.send("again", in: chat) }
+        #expect(await TestSupport.eventually { app.chatClient != nil && app.chatClient !== first })
+        let second = try #require(app.chatClient)
+        await sending.value
+        await unloading.value
+        #expect(app.chatClient === second, "the worker that loaded the model answered")
+        #expect(lastReply(chat)?.text == "You said: again" && lastReply(chat)?.error == nil)
+        await stopBoth(app)
+    }
+
+    /// Settings' Restart Workers to Apply: the worker folder and the engine are both workers', so a running chat worker
+    /// restarts too. A stopped one stays stopped.
+    @Test func restartWorkersToApplyRestartsTheChatWorkerToo() async throws {
+        let (app, _) = try await makeApp()
+        await app.startWorker()
+        await app.restartWorkersToApply()
+        #expect(app.workerState.isRunning && app.chatClient == nil && app.chatWorkerState == .stopped)
+
+        await app.startChatWorker()
+        let imagePID = try #require(await app.client?.pid)
+        let chatPID = try #require(await app.chatClient?.pid)
+        await app.restartWorkersToApply()
+        let newImagePID = try #require(await app.client?.pid)
+        let newChatPID = try #require(await app.chatClient?.pid)
+        #expect(newImagePID != imagePID && newChatPID != chatPID)
+        #expect(kill(imagePID, 0) != 0 && kill(chatPID, 0) != 0, "the old workers are gone")
+        #expect(app.chatWorkerState.isRunning && !app.isChatCrashed)
+        await stopBoth(app)
+    }
+
+    /// New Chat takes the latest chat's model only while it is installed; otherwise the first installed one.
+    @Test func newChatSkipsALatestModelThatIsNoLongerInstalled() async throws {
+        let (app, _) = try await makeApp()
+        app.chat.newChat(modelKey: Self.big)
+        let builtin = try #require(TestSupport.ChatFolder.builtins[Self.big])
+        try FileManager.default.removeItem(at: app.settings.customModelsFolder.appending(path: builtin.folder))
+        await app.library.refresh()
+        #expect(app.chat.chatModels.map(\.key) == [Self.small])
+        #expect(app.chat.newChat(modelKey: nil).modelKey == Self.small)
+        #expect(app.chat.newChat(modelKey: Self.big).modelKey == Self.big, "a model asked for by name stays")
     }
 
     /// A chat model that doesn't fit beside the loaded image model unloads it first, and the chat's status line says

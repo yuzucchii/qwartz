@@ -113,7 +113,9 @@ final class AppModel {
     /// How long an image job waits for the chat worker's `unloaded` before it kills the worker (spec E).
     @ObservationIgnored var chatUnloadTimeout: Duration = .seconds(10)
     @ObservationIgnored private var chatNotificationsTask: Task<Void, Never>?
-    @ObservationIgnored private var chatStarting = false
+    /// The chat worker's start in flight, if any (until `ready` or the failure): a second start, and a message that
+    /// needs the worker, wait for it.
+    @ObservationIgnored private var chatStarting: Task<Void, Never>?
     /// The chat worker's restart in flight, if any: a second restart joins it.
     @ObservationIgnored private var chatRestarting: Task<Void, Never>?
     /// The chat model's unload in flight, if any: a load waits for it, and a second unload joins it.
@@ -406,11 +408,22 @@ final class AppModel {
         return false
     }
 
-    /// Starts the chat worker without loading a model (the Chat screen does this when it first opens).
+    /// Starts the chat worker without loading a model (the Chat screen does this when it first opens). A call while
+    /// a start runs joins it, so it returns once that worker has said `ready` or failed.
     func startChatWorker() async {
-        guard !chatStarting, !chatWorkerState.isRunning else { return }
-        chatStarting = true
-        defer { chatStarting = false }
+        if let chatStarting { return await chatStarting.value }
+        guard !chatWorkerState.isRunning else { return }
+        // In a task of its own, which runs to `ready` even if the caller is cancelled meanwhile: a start cut short
+        // leaves the worker running but `starting` for good, which every later message would wait on.
+        let task = Task { @MainActor in
+            await self.launchChatWorker()
+            self.chatStarting = nil  // before any caller resumes: one that starts again then starts anew
+        }
+        chatStarting = task
+        await task.value
+    }
+
+    private func launchChatWorker() async {
         chatLaunchProblem = nil
         guard let configuration = settings.chatWorkerConfiguration() else {
             chatLaunchProblem = "No worker folder is set. Choose one in Settings."
@@ -423,9 +436,7 @@ final class AppModel {
         let client = WorkerClient(configuration: configuration)
         attachChat(client)
         do {
-            // Runs to `ready` even if the caller is cancelled meanwhile: a start cut short leaves the worker running
-            // but `starting` for good, which every later message would wait on.
-            chatReady = try await Task { try await client.start() }.value
+            chatReady = try await client.start()
         } catch {
             chatLaunchProblem = error.localizedDescription
         }
@@ -449,6 +460,7 @@ final class AppModel {
         if let chatRestarting { return await chatRestarting.value }
         let task = Task { @MainActor in
             await self.stopChatWorker()
+            await self.chatStarting?.value  // a start that was running: the stop ended it
             await self.startChatWorker()
         }
         chatRestarting = task
@@ -456,11 +468,19 @@ final class AppModel {
         if chatRestarting == task { chatRestarting = nil }
     }
 
-    /// Restart Chat Worker (the banner and the Worker menu). The chat's turn stops first: a turn that saw its worker go
-    /// would restart it on its own as well.
+    /// Restart Chat Worker (the banner and the Worker menu). A turn using the chat worker stops first: one that saw its
+    /// worker go would restart it on its own as well. A turn waiting for the GPU or making its images goes on, and
+    /// meets the new worker when it next needs one.
     func restartChatWorkerByUser() async {
-        chat.stopTurn()
+        if chat.isUsingChatWorker { chat.stopTurn() }
         await restartChatWorker()
+    }
+
+    /// Settings' Restart Workers to Apply: the worker folder and the engine are both workers', so a chat worker that
+    /// was started restarts too. One that wasn't stays stopped.
+    func restartWorkersToApply() async {
+        await restartWorker()
+        if chatClient != nil { await restartChatWorkerByUser() }
     }
 
     /// Before quitting: the chat's turn stops (so it neither restarts its worker nor continues), then both workers
@@ -484,8 +504,12 @@ final class AppModel {
     }
 
     /// Starts the chat worker if it's stopped. A crashed one throws `exited`: the chat decides whether to restart it
-    /// (once per message, spec F).
+    /// (once per message, spec F). It returns only a worker that has said `ready`: an unload, a restart or a start
+    /// in flight ends first (an unload that doesn't answer in time kills the worker, and a new one starts here).
     func ensureChatWorker() async throws -> WorkerClient {
+        await chatUnloading?.value
+        await chatRestarting?.value
+        await chatStarting?.value
         if chatWorkerState == .stopped || chatClient == nil { await startChatWorker() }
         guard let chatClient, chatWorkerState.isRunning else {
             if case .crashed(let exit) = chatWorkerState { throw WorkerError.exited(exit) }
@@ -494,11 +518,13 @@ final class AppModel {
         return chatClient
     }
 
-    /// Loads `model` in the chat worker unless it's loaded already, starting the worker if needed. Call it while
-    /// holding the chat's lease, after `prepareForChat`. Throws `JobCancelled` if the load was cancelled.
-    func ensureChatLoaded(_ model: ChatModelInfo) async throws {
+    /// Loads `model` in the chat worker unless it's loaded already, starting the worker if needed, and returns that
+    /// worker. Call it while holding the chat's lease, after `prepareForChat`. Throws `JobCancelled` if the load was
+    /// cancelled.
+    @discardableResult
+    func ensureChatLoaded(_ model: ChatModelInfo) async throws -> WorkerClient {
         await chatUnloading?.value
-        if chatLoaded?.key == model.key, chatWorkerState.isRunning { return }
+        if chatLoaded?.key == model.key, chatWorkerState.isRunning, let chatClient { return chatClient }
         let client = try await ensureChatWorker()
         let reply = try await client.request(.loadChat(ChatLoadParams(model: model.key)))
         switch reply {
@@ -507,6 +533,7 @@ final class AppModel {
                 key: info.model, label: model.label, path: info.checkpoint, bits: info.bits,
                 contextLimit: info.contextLimit ?? model.contextLimit, residentGb: model.residentGb)
             noteChatActivity()
+            return client
         case .cancelled:
             throw JobCancelled()
         default:

@@ -71,7 +71,8 @@ struct SettingsView: View {
                     Text("QWARTZ_ENGINE is set, so the worker uses \(settings.effectiveEngine.rawValue).")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Button("Restart Worker to Apply") { Task { await app.restartWorker() } }
+                // The folder and the engine are both workers'.
+                Button("Restart Workers to Apply") { Task { await app.restartWorkersToApply() } }
             }
             Section("Hugging Face") {
                 LabeledContent("Account") {
