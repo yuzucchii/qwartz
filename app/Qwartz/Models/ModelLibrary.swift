@@ -146,6 +146,7 @@ final class ModelLibrary {
     @ObservationIgnored private var selectGeneration = 0
     @ObservationIgnored private var scanGeneration = 0
     @ObservationIgnored private var appliedScanGeneration = 0
+    @ObservationIgnored private var whoamiGeneration = 0
     @ObservationIgnored private var installer: Task<Void, Never>?
     @ObservationIgnored private var activeRun: ActiveRun?
     /// Installs asked to stop before their run had started.
@@ -269,7 +270,8 @@ final class ModelLibrary {
     // MARK: Inventory
 
     /// Lists the models folder again (no network). When calls overlap, the newest scan to finish wins, so after
-    /// this returns `scan` is no older than the call.
+    /// this returns `scan` is no older than the call. A cancelled call (a view's `.task` whose view went away)
+    /// leaves the list and its error as they were.
     func refresh() async {
         scanGeneration += 1
         let generation = scanGeneration
@@ -280,7 +282,7 @@ final class ModelLibrary {
             scan = found
             scanError = nil
         } catch {
-            guard generation > appliedScanGeneration else { return }
+            guard !Self.wasCancelled(error), generation > appliedScanGeneration else { return }
             appliedScanGeneration = generation
             scanError = error.localizedDescription
         }
@@ -290,6 +292,38 @@ final class ModelLibrary {
     var pausedInstalls: [HubPaused] {
         let active = Set(installs.filter { !$0.isFailed }.map(\.name))
         return (scan?.paused ?? []).filter { !active.contains($0.name) }
+    }
+
+    /// What the detail pane offers for an inspected repo.
+    enum InstallState: Equatable {
+        case available
+        case installing
+        /// In this folder of the models folder.
+        case installed(in: String)
+    }
+
+    /// Decided by the repo, not only the folder name: two repos can share a name (`a/Qwen3-8B-4bit`,
+    /// `b/Qwen3-8B-4bit`), and an inspection made before another repo took the name still names that folder (the
+    /// helper then installs to `<name>--<author>`).
+    func installState(of inspection: HubInspection) -> InstallState {
+        let installed = scan?.installed ?? []
+        // Its folder, when that holds this repo or a folder of the user's (no record): the helper calls either
+        // installed. Else any folder that holds this repo.
+        let found =
+            installed.first { $0.name == inspection.folderName && ($0.repo.map { Self.sameRepo($0, inspection.repo) } ?? true) }
+            ?? installed.first { $0.repo.map { Self.sameRepo($0, inspection.repo) } ?? false }
+        if let found { return .installed(in: found.name) }
+        return isInstalling(inspection.repo) ? .installing : .available
+    }
+
+    /// Whether `repo` is queued or installing now.
+    func isInstalling(_ repo: String) -> Bool {
+        installs.contains { !$0.isFailed && Self.sameRepo($0.repo, repo) }
+    }
+
+    /// Repo ids name the same repo whatever their case, as on the Hub.
+    nonisolated static func sameRepo(_ a: String, _ b: String) -> Bool {
+        a.lowercased() == b.lowercased()
     }
 
     // MARK: Installs
@@ -363,9 +397,15 @@ final class ModelLibrary {
         onDownloadBuiltinImage?(key)
     }
 
+    /// Queues `install` unless the same repo is already queued or installing in that folder. Another repo with the
+    /// same folder name queues: the helper installs it beside (`<name>--<author>`).
     private func enqueue(_ install: Install) {
-        guard !installs.contains(where: { $0.name == install.name && !$0.isFailed }) else { return }
-        installs.removeAll { $0.name == install.name }  // an earlier failed attempt gives way
+        func same(_ other: Install) -> Bool { other.name == install.name && Self.sameRepo(other.repo, install.repo) }
+        guard !installs.contains(where: { same($0) && !$0.isFailed }) else {
+            message = "Qwartz is already installing \(install.repo) in \(install.name)."
+            return
+        }
+        installs.removeAll { same($0) }  // an earlier failed attempt gives way
         installs.append(install)
         message = nil
         startInstalling()
@@ -405,6 +445,8 @@ final class ModelLibrary {
                 switch event {
                 case .plan(let plan):
                     update(id) {
+                        // The folder the helper chose: `<name>--<author>` when another repo has taken the name.
+                        $0.name = plan.name
                         $0.state = .running(done: plan.totalBytes - plan.missingBytes, total: plan.totalBytes, bytesPerSecond: 0)
                     }
                 case .progress(let done, let total, let rate):
@@ -511,18 +553,37 @@ final class ModelLibrary {
 
     // MARK: Account
 
-    /// Asks the helper which Hugging Face account is in use (this needs the network).
+    /// Asks the helper which Hugging Face account is in use (this needs the network). When checks overlap
+    /// (Settings' first check, then Save Token or Clear Token before it answered), the newest one decides what is
+    /// shown and when the check is over; an older answer is dropped. A cancelled check (Settings closed before it
+    /// answered) leaves the account as it was.
     func refreshWhoami() async {
         readTokenState()
+        whoamiGeneration += 1
+        let generation = whoamiGeneration
         checkingAccount = true
-        defer { checkingAccount = false }
+        let outcome: Result<HubWhoami, any Error>
         do {
-            whoami = try await hub().whoami()
-            whoamiError = nil
+            outcome = .success(try await hub().whoami())
         } catch {
+            outcome = .failure(error)
+        }
+        guard generation == whoamiGeneration else { return }
+        checkingAccount = false
+        switch outcome {
+        case .success(let found):
+            whoami = found
+            whoamiError = nil
+        case .failure(let error):
+            guard !Self.wasCancelled(error) else { return }
             whoami = nil
             whoamiError = error.localizedDescription
         }
+    }
+
+    /// The calling task was cancelled (a view's `.task` whose view went away): nothing went wrong to show.
+    private static func wasCancelled(_ error: any Error) -> Bool {
+        error is CancellationError || Task.isCancelled
     }
 
     /// Saves the Settings token (nil or blank removes it), then checks the account again.

@@ -175,29 +175,38 @@ struct HubClientTests {
             #expect(status == 2)
             #expect(logTail.contains { $0.contains("invalid choice") })
         }
+    }
 
-        // A helper killed mid-install, without the app asking.
-        let hub = try TestSupport.makeFakeHub(chunk: 4096, delay: 0.03)
+    /// A helper killed mid-install without the app asking (a crash, SIGKILL, jetsam) never runs its own cleanup, so
+    /// its `hf` would keep downloading in its process group, unseen and holding the install lock. The app stops it.
+    @Test func aKilledInstallHelperTakesItsHfWithIt() async throws {
+        let hub = try TestSupport.makeFakeHub(chunk: 4096, delay: 0.1)  // about 15 s for the shards
         let models = try TestSupport.temporaryDirectory()
+        let staging = models.appending(path: ".installing-\(TestSupport.FakeHub.name)")
         let install = try await installer(hub).install(
             repo: TestSupport.FakeHub.repo, sha: TestSupport.FakeHub.sha, modelsDir: models, name: nil, include: [],
             exclude: [])
         defer {
-            // Its hf outlives it, in the helper's process group, holding the install lock. While the lock is held
-            // the group exists, so its number can't belong to anything else.
-            if lockHeld(in: models.appending(path: ".installing-\(TestSupport.FakeHub.name)")) {
-                killpg(install.pid, SIGKILL)
-            }
+            // A safety net if the app didn't: while the lock is held the group exists, so its number can't belong to
+            // anything else.
+            if lockHeld(in: staging) { killpg(install.pid, SIGKILL) }
         }
+        var killed = false
         do {
             _ = try await events(of: install) { event in
-                if case .progress = event { kill(install.pid, SIGKILL) }
+                if case .progress = event, !killed {
+                    killed = true
+                    kill(install.pid, SIGKILL)
+                }
             }
             Issue.record("a killed helper should fail the run")
         } catch HubError.exited(let status, _) {
             #expect(status == -SIGKILL)
             #expect(HubError.exited(status, logTail: []).localizedDescription.contains("signal 9"))
         }
+        #expect(killed)
+        #expect(await TestSupport.eventually(within: .seconds(5)) { !lockHeld(in: staging) }, "its hf stopped with it")
+        #expect(FileManager.default.fileExists(atPath: staging.appending(path: ".qwartz-install.json").path), "the folder stays for Resume")
     }
 
     @Test func parseSendsTheTextOnStdin() async throws {

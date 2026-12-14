@@ -222,6 +222,7 @@ private struct ModelsList: View {
             }
             Spacer()
             Button("Install") { Task { await app.library.installBuiltinChat(model.key) } }
+                .disabled(model.repo.map { app.library.isInstalling($0) } ?? false)
         }
     }
 
@@ -431,19 +432,22 @@ private struct ModelDetail: View {
                 Text("A built-in model: the image worker downloads it into the Hugging Face cache, in its turn in the image queue.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-        } else if library.scan?.installed.contains(where: { $0.name == inspection.folderName }) == true {
-            Label("Installed in \(inspection.folderName)", systemImage: "checkmark.circle")
-        } else if library.installs.contains(where: { $0.name == inspection.folderName && !$0.isFailed }) {
-            Label("Installing…", systemImage: "arrow.down.circle")
         } else {
-            Button("Install") {
-                if inspection.fit == "too_big" {
-                    confirmingTooBig = true
-                } else {
-                    library.install(inspection)
+            switch library.installState(of: inspection) {
+            case .installed(let folder):
+                Label("Installed in \(folder)", systemImage: "checkmark.circle")
+            case .installing:
+                Label("Installing…", systemImage: "arrow.down.circle")
+            case .available:
+                Button("Install") {
+                    if inspection.fit == "too_big" {
+                        confirmingTooBig = true
+                    } else {
+                        library.install(inspection)
+                    }
                 }
+                .buttonStyle(.borderedProminent)
             }
-            .buttonStyle(.borderedProminent)
         }
     }
 }

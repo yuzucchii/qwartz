@@ -303,6 +303,44 @@ enum TestSupport {
         return RecordingWorker(directory: directory, log: log)
     }
 
+    /// A worker folder whose `.venv/bin/python` waits at a gate before it runs the real interpreter: a launch with
+    /// `HF_TOKEN` (a Settings token) at the `token` gate, one without at the `plain` gate. Both start closed; a launch
+    /// gives up waiting after 30 s, so a failed test leaves nothing behind. It decides which of two helper runs
+    /// answers first.
+    struct GatedWorker {
+        enum Gate: String {
+            case token = "token-gate"
+            case plain = "plain-gate"
+        }
+
+        let directory: URL
+        let root: URL
+
+        func open(_ gate: Gate) throws { try Data().write(to: root.appending(path: gate.rawValue)) }
+        func close(_ gate: Gate) { try? FileManager.default.removeItem(at: root.appending(path: gate.rawValue)) }
+    }
+
+    static func makeGatedWorker() throws -> GatedWorker {
+        let root = try temporaryDirectory()
+        let directory = root.appending(path: "worker", directoryHint: .isDirectory)
+        let bin = directory.appending(path: ".venv/bin", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let python = workerDirectory.appending(path: ".venv/bin/python")
+        let script = """
+            #!/bin/sh
+            if [ -n "$HF_TOKEN" ]; then gate='\(root.appending(path: GatedWorker.Gate.token.rawValue).path)'
+            else gate='\(root.appending(path: GatedWorker.Gate.plain.rawValue).path)'; fi
+            i=0
+            while [ ! -e "$gate" ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i + 1)); done
+            exec '\(python.path)' "$@"
+
+            """
+        let wrapper = bin.appending(path: "python")
+        try Data(script.utf8).write(to: wrapper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wrapper.path)
+        return GatedWorker(directory: directory, root: root)
+    }
+
     /// Whether some process holds the install lock in `folder` (PROTOCOL, install, "The install lock").
     static func installLockHeld(in folder: URL) -> Bool {
         let descriptor = open(folder.appending(path: ".qwartz-install.lock").path, O_RDONLY)

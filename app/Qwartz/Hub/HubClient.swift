@@ -371,13 +371,14 @@ private final class HubRunControl: Sendable {
     }
 
     func exited(status: Int32, signaled: Bool) {
-        let stdin: FileHandle? = state.withLock { state in
+        let (stdin, pid): (FileHandle?, Int32) = state.withLock { state in
             state.exit = (status, signaled)
             state.process = nil
             defer { state.stdin = nil }
-            return state.stdin
+            return (state.stdin, state.pid)
         }
         try? stdin?.close()
+        if signaled { Self.stopLeftovers(of: pid) }
         finishIfEnded(waitForPipes: true)
         Task.detached { [self] in
             try? await Task.sleep(for: Self.drainLimit)
@@ -444,6 +445,17 @@ private final class HubRunControl: Sendable {
             said = String(describing: error)
         }
         return said.hasSuffix(".") ? String(said.dropLast()) : said
+    }
+
+    /// After the helper died of a signal (a crash, a SIGKILL or jetsam the app didn't send, or a cancel), one SIGTERM
+    /// to its process group. A helper killed outright runs none of its own cleanup, so an install's `hf` would keep
+    /// downloading in that group, unseen and holding the install lock, until Resume or Discard stopped it. The group
+    /// was the helper's: its number isn't reused while a member is left, and with none left `killpg` finds no group
+    /// (ESRCH, ignored). Never the app's own group. No SIGKILL follows (`hf` has no SIGTERM handler): once the group
+    /// is gone, its number could be reused.
+    private static func stopLeftovers(of pid: Int32) {
+        guard pid > 1, pid != getpid(), pid != getpgrp() else { return }
+        killpg(pid, SIGTERM)
     }
 
     /// The helper makes itself a process-group leader as it starts (PROTOCOL, Process group), so a signal to its

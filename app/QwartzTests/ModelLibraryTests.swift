@@ -177,6 +177,71 @@ struct ModelLibraryTests {
         }
     }
 
+    /// Two repos can share a folder name (`a/Qwen3-8B-4bit`, `b/Qwen3-8B-4bit`): the detail pane says "Installing…"
+    /// or "Installed in" only for the repo that is, and a second click says why nothing happened.
+    @Test func detailStateMatchesTheRepoNotOnlyTheFolder() async throws {
+        let hub = try TestSupport.makeFakeHub(chunk: 4096, delay: 0.02)
+        let (library, models) = try library(hub)
+        await library.select(repo: FakeHub.repo)
+        let mine = try #require(library.selected, "inspect failed: \(library.selectionError ?? "no reason")")
+        var other = mine
+        other.repo = "someone/\(FakeHub.name)"
+        var shouted = mine
+        shouted.repo = FakeHub.repo.uppercased()
+        #expect(library.installState(of: mine) == .available)
+
+        library.install(mine)
+        #expect(library.installState(of: mine) == .installing)
+        #expect(library.installState(of: shouted) == .installing, "repo ids ignore case, as on the Hub")
+        #expect(library.installState(of: other) == .available, "another repo with the same folder name isn't installing")
+        library.install(mine)
+        #expect(library.installs.count == 1)
+        #expect(library.message?.contains(FakeHub.name) == true, "a second click says why nothing happened")
+
+        #expect(await TestSupport.eventually(within: .seconds(40)) { library.installs.isEmpty })
+        #expect(library.installState(of: mine) == .installed(in: FakeHub.name))
+        #expect(library.installState(of: other) == .available, "that folder holds another repo")
+
+        // A folder of the user's (no record) that has the name: the helper would call it installed too.
+        try TestSupport.makeModelFolder(in: models, name: "their-folder")
+        await library.refresh()
+        var theirs = other
+        theirs.folderName = "their-folder"
+        #expect(library.installState(of: theirs) == .installed(in: "their-folder"))
+    }
+
+    /// An inspection made before another repo of the same name took its folder still names that folder. The helper
+    /// installs beside it (`<name>--<author>`); the row and the detail pane follow the plan's folder.
+    @Test func aStaleFolderNameInstallsBesideTheOtherRepo() async throws {
+        let hub = try TestSupport.makeFakeHub(chunk: 4096, delay: 0.02)
+        let (library, models) = try library(hub)
+        await library.select(repo: FakeHub.repo)
+        let stale = try #require(library.selected, "inspect failed: \(library.selectionError ?? "no reason")")
+        #expect(stale.folderName == FakeHub.name)
+
+        // Meanwhile another repo was installed under that name.
+        let taken = models.appending(path: FakeHub.name, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: taken, withIntermediateDirectories: true)
+        try Data(#"{"model_type": "llama", "quantization": {"group_size": 64, "bits": 4}}"#.utf8)
+            .write(to: taken.appending(path: "config.json"))
+        try Data(repeating: 0x77, count: 1000).write(to: taken.appending(path: "model.safetensors"))
+        let record: [String: Any] = [
+            "status": "complete", "repo": "someone/\(FakeHub.name)", "sha": FakeHub.sha, "kind": "chat", "base": "llama",
+            "include": [String](), "exclude": [String](), "files": [String: Any](), "pid": 4321,
+            "started": "2026-12-13T10:00:00Z", "finished": "2026-12-13T10:05:00Z",
+        ]
+        try JSONSerialization.data(withJSONObject: record).write(to: taken.appending(path: ".qwartz-install.json"))
+        await library.refresh()
+        #expect(library.installState(of: stale) == .available, "that folder holds another repo")
+
+        library.install(stale)
+        let beside = "\(FakeHub.name)--qwartz-test"
+        #expect(await TestSupport.eventually { library.runningInstall?.name == beside }, "the row shows the plan's folder")
+        #expect(await TestSupport.eventually(within: .seconds(40)) { library.installs.isEmpty })
+        #expect(FileManager.default.fileExists(atPath: models.appending(path: "\(beside)/\(FakeHub.shards[2])").path))
+        #expect(library.installState(of: stale) == .installed(in: beside))
+    }
+
     @Test func installThenScanListsIt() async throws {
         let hub = try TestSupport.makeFakeHub(chunk: 65536, delay: 0.005)
         let (library, models) = try library(hub)
@@ -373,5 +438,65 @@ struct ModelLibraryTests {
         #expect(library.whoami?.source == "settings" && library.whoami?.user == "fixture-user")
         try await library.saveToken(nil)
         #expect(!library.hasToken && library.whoami?.source == "none")
+    }
+
+    /// A view's `.task` is cancelled when the view goes away (Settings closed, or another section picked before
+    /// Models' scan answered): that is no failure to show, and what was shown stays.
+    @Test func aCancelledCheckLeavesTheAccountAndScanAlone() async throws {
+        let (library, _) = try library()
+        await library.refresh()
+        let before = try #require(library.scan, "\(library.scanError ?? "no scan")")
+        let scan = Task { await library.refresh() }
+        scan.cancel()
+        await scan.value
+        #expect(library.scanError == nil, "\(library.scanError ?? "")")
+        #expect(library.scan == before)
+
+        await library.refreshWhoami()
+        let account = try #require(library.whoami, "\(library.whoamiError ?? "no account")")
+        let check = Task { await library.refreshWhoami() }
+        check.cancel()
+        await check.value
+        #expect(library.whoamiError == nil, "\(library.whoamiError ?? "")")
+        #expect(library.whoami == account && !library.checkingAccount)
+    }
+
+    /// Overlapping account checks (Settings' first check, then Save Token or Clear Token before it answered): the
+    /// newest decides what the Account row says, and the spinner stays until it has answered.
+    @Test func aNewerAccountCheckWins() async throws {
+        let worker = try TestSupport.makeGatedWorker()
+        let library = ModelLibrary(
+            settings: try TestSupport.hubSettings(models: try TestSupport.temporaryDirectory(), worker: worker.directory)
+        ) { _ in }
+        defer {
+            try? worker.open(.token)
+            try? worker.open(.plain)
+        }
+
+        // A check without a token waits; the check with the token just saved answers first. The older answer
+        // comes last and must not replace it.
+        try worker.open(.token)
+        let first = Task { await library.refreshWhoami() }
+        #expect(await TestSupport.eventually { library.checkingAccount })
+        try await library.saveToken("hf_settingstoken")
+        #expect(library.whoami?.source == "settings" && library.whoami?.user == "fixture-user")
+        try worker.open(.plain)
+        await first.value
+        #expect(library.whoami?.source == "settings", "the older check's answer was dropped")
+        #expect(!library.checkingAccount && library.whoamiError == nil)
+
+        // The older check answers first: the newer one is still running, and decides.
+        worker.close(.token)
+        worker.close(.plain)
+        let second = Task { await library.refreshWhoami() }  // with the token
+        #expect(await TestSupport.eventually { library.checkingAccount })
+        let third = Task { try await library.saveToken(nil) }  // without
+        #expect(await TestSupport.eventually { !library.hasToken }, "the newer check has started")
+        try worker.open(.token)
+        await second.value
+        #expect(library.checkingAccount, "the newer check still runs")
+        try worker.open(.plain)
+        try await third.value
+        #expect(library.whoami?.source == "none" && !library.checkingAccount)
     }
 }
