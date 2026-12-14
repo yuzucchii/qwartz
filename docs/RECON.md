@@ -555,12 +555,21 @@ The 12.7 GB working set is a per-process Metal figure, so a second process gains
 - **Checked after the fix:** a real install of `config.json` plus the 600 MB `model-00002-of-00002.safetensors` into a scratch folder sent 142 progress events over 48 s at about 17 MB/s. The longest wait between changes in `done` was 1.66 s, and the last event had `done == total`.
 - **A partial file never resumes.** huggingface_hub 1.33 writes a fresh `<name>.<uuid8>.incomplete` on every attempt (`file_download.py:2003`). So a pause keeps the finished files, and the file in progress starts over. The Models screen says so at Pause and on the Paused row.
 
-*Pending (Task 17).* To be recorded here:
-- load time, prefill and generation speed for each chat model;
-- the agent eval (at least 9 of 10 valid `generate_image` calls with thinking on);
-- the memory rule's timing (chat `unloaded` before the image job's first step, and the chat worker's footprint then);
+**The chat worker on the real models (Task 17, 2026-12-13; a scratch driver speaking PROTOCOL to `--role chat --engine mlxlm`, image worker stopped, Xcode tests running alongside):**
+
+| | load | 1k-token prompt | generation | peak (MLX) | footprint loaded | 0.3 s after `unloaded` |
+|---|---|---|---|---|---|---|
+| Phi-3.5 mini 4-bit | 1.9 s | 1085 tokens at 1020 tok/s, first token 1.07 s | 45.7 tok/s | 3.11 GB | 2.38 GB | 291 MB |
+| DeepSeek-V4 Qwen3.5 9B 4-bit | 3.0 s | 981 tokens at 449 tok/s (879 tok/s at 3.8k), first token 2.2 s | 24.7 tok/s | 6.08 GB | 5.27 GB | 332 MB |
+
+- **Agent eval: 10 of 10 valid `generate_image` calls** (DeepSeek, think on, `tools: [ImageTool.schema]`, the default system prompt, one fresh request each, no cache). Every turn ended `tool_calls`, with no `tool_call_error` and no call markup left in the reasoning. Explicit details came through as arguments: "768 wide and 1024 tall" gave `width 768, height 1024`, "make 2 images" `count 2`, "seed 42" `seed 42`; the model wrote no answer text before calling. Each turn took 12–29 s (284–693 generated tokens, 290–2200 characters of reasoning, 23–25 tok/s), peak 5.76 GB. The lenient parser in plan Task 17 wasn't needed.
+- **Memory after `unload` falls over about 0.3 s** after the event: 3.3 GB at 0.16 s, 1.06 GB at 0.2 s, 301 MB at 0.31 s (`footprint`, with a 3.8k-token prompt cache saved). MLX's own counters are 0 at the event; the process footprint follows as Metal returns the buffers. An image job's first step comes seconds after its `load` starts, so the image model never meets the chat model's memory.
+- **The prompt-cache file stays.** On a 3,838-token chat, re-prefilling from nothing took 4.4 s to the first token, the cache restored from its file 0.96 s (file saved during `unload` in 0.28 s in all), and the snapshot kept in memory 0.25 s. The plan's bar for dropping the file was under about 2 s for 4k tokens.
+- **Greedy equality.** With temperature 0, the reply after `unload`, reload and a restore from the file equals the reply from the snapshot kept in memory, character for character. A reply prefilled from nothing (`cache_key: null`) starts the same and diverges later (at character 518 of 626, and at 245 of 696 with the presence penalty off): the prompt is prefilled in different chunks, and 4-bit weights with bf16 activations round differently. Both replies are coherent. This isn't a cache bug, and it is why the check compares restored against kept.
+
+*Pending (Task 17, needs the app).* To be recorded here:
+- the memory rule's timing in the app (chat `unloaded` before the image job's first step, and the chat worker's footprint then);
 - Qwen-Image-2.1 Turbo with the big chat model;
-- the prompt-cache file decision;
 - both cross-worker SIGKILLs;
 - the grep for `hf_` in the logs.
 

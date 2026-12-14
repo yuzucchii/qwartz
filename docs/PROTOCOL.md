@@ -330,7 +330,7 @@ Events, in order:
 **Prompt cache.**
 - The worker keeps the prompt cache of the last conversation, under its `cache_key`. A request with that key whose prompt tokens start with the cached tokens prefills only the rest; anything else rebuilds the cache.
 - Qwen3.5's cache can't be trimmed, so the worker snapshots it at the end of the transcript, before the generation prompt and the thinking tail, as mlx-lm's server does.
-- On `unload`, the snapshot and its tokens are saved to `~/Library/Caches/qwartz/prompt-cache/<cache_key>.safetensors`, and the next `chat` with that key after a reload reads them back. *(Pending the real run: if re-prefilling a 4k-token chat takes under about 2 s, the file is dropped and this paragraph with it.)*
+- On `unload`, the snapshot and its tokens are saved to `~/Library/Caches/qwartz/prompt-cache/<cache_key>.safetensors`, and the next `chat` with that key after a reload reads them back. Measured: on a 3.8k-token chat the file brings the first token from 4.4 s down to 0.96 s (RECON §17).
 
 **Context.** A prompt longer than `context_limit` gets `context_full`, and the error carries the counts:
 
