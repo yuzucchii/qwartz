@@ -31,6 +31,9 @@ final class HistoryItem {
     /// `paramsJSON`). Added after Milestone 5; SwiftData adds optional fields to existing files.
     var initImage: String?
     var imageStrength: Double?
+    /// `"chat"` for an image a chat's `generate_image` made; nil for the user's own jobs and imported sidecars.
+    /// Added with Milestone 8, a lightweight migration like `initImage`.
+    var source: String?
 
     init(
         created: Date, kind: String, modelKey: String, modelLabel: String, prompt: String, imagePath: String,
@@ -126,7 +129,8 @@ final class HistoryStore {
         return (try? context.fetch(newestFirst)) ?? []
     }
 
-    private func item(at path: String) -> HistoryItem? {
+    /// The row of the image at `path`, if any.
+    func item(at path: String) -> HistoryItem? {
         var descriptor = FetchDescriptor<HistoryItem>(predicate: #Predicate { $0.imagePath == path })
         descriptor.fetchLimit = 1
         return try? context.fetch(descriptor).first
@@ -148,6 +152,7 @@ final class HistoryStore {
         row.seconds = result.seconds
         row.peakMemoryGB = result.peakMemoryGB
         row.metadataPath = result.metadataURL?.path
+        if case .chat = job.owner { row.source = "chat" }
         switch job.work {
         case .generate(let params):
             row.negativePrompt = params.negativePrompt

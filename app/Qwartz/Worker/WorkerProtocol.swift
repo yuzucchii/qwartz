@@ -123,6 +123,34 @@ enum JSONValue: Sendable, Hashable {
         return Data(text.utf8)
     }
 
+    /// `jsonData()` as text; `null` for a value JSON can't hold.
+    var jsonText: String {
+        String(decoding: (try? jsonData()) ?? Data("null".utf8), as: UTF8.self)
+    }
+
+    /// The value of a JSON text (an object's keys come out sorted), or nil when it isn't JSON.
+    static func parse(_ text: String) -> JSONValue? {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8), options: [.fragmentsAllowed]) else {
+            return nil
+        }
+        return JSONValue(any: object)
+    }
+
+    var objectValue: JSONObject? {
+        if case .object(let object) = self { return object }
+        return nil
+    }
+
+    var arrayValue: [JSONValue]? {
+        if case .array(let array) = self { return array }
+        return nil
+    }
+
+    var stringValue: String? {
+        if case .string(let string) = self { return string }
+        return nil
+    }
+
     private static func integer(_ number: Double) -> Int? {
         number.rounded() == number && abs(number) <= 9_007_199_254_740_992 ? Int(number) : nil
     }
@@ -249,6 +277,20 @@ struct ToolCallPayload: Sendable, Hashable {
     var arguments: [String: JSONValue]
 
     var json: JSONValue { ["id": .string(id), "name": .string(name), "arguments": .object(JSONObject(arguments))] }
+
+    /// A call written by `json`; nil for anything else.
+    init?(json: JSONValue) {
+        guard let object = json.objectValue, let id = object["id"]?.stringValue, let name = object["name"]?.stringValue,
+            let arguments = object["arguments"]?.objectValue
+        else { return nil }
+        self.init(id: id, name: name, arguments: arguments.dictionary)
+    }
+
+    init(id: String, name: String, arguments: [String: JSONValue]) {
+        self.id = id
+        self.name = name
+        self.arguments = arguments
+    }
 }
 
 /// One message of the transcript a `chat` carries.
@@ -557,8 +599,8 @@ struct WorkerFailure: Decodable, Sendable, Equatable {
 }
 
 /// The end of a `chat` (PROTOCOL.md, chat). Speeds are tokens per second and `peakMemory` is in GB; each is nil
-/// when there was nothing to measure.
-struct ChatDone: Decodable, Sendable, Equatable {
+/// when there was nothing to measure. Encodable too, so a saved chat keeps each reply's figures.
+struct ChatDone: Codable, Sendable, Equatable {
     /// `stop`, `length`, `tool_calls` or `cancelled`.
     var finishReason: String
     var promptTokens: Int

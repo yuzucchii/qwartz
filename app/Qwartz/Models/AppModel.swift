@@ -62,6 +62,8 @@ final class AppModel {
     let library: ModelLibrary
     let generate = GenerateModel()
     let edit = EditModel()
+    /// The Chat screen and its agent loop, with the saved chats.
+    let chat: ChatModel
 
     private(set) var workerState: WorkerState = .stopped
     private(set) var ready: ReadyInfo?
@@ -113,14 +115,16 @@ final class AppModel {
     /// The chat model's unload in flight, if any: a load waits for it, and a second unload joins it.
     @ObservationIgnored private var chatUnloading: Task<Void, Never>?
 
-    /// `history` defaults to an in-memory store (tests); the app passes `HistoryStore.forApp`. `library` defaults to
-    /// one that moves removed models to the Trash.
-    init(settings: AppSettings, history: HistoryStore? = nil, library: ModelLibrary? = nil) {
+    /// `history` and `chats` default to in-memory stores (tests); the app passes `HistoryStore.forApp` and
+    /// `ChatStore.forApp`. `library` defaults to one that moves removed models to the Trash.
+    init(settings: AppSettings, history: HistoryStore? = nil, chats: ChatStore? = nil, library: ModelLibrary? = nil) {
         self.settings = settings
         self.history = history ?? .inMemory()
         self.library = library ?? ModelLibrary(settings: settings)
         queue = JobQueue()
+        chat = ChatModel(store: chats ?? .inMemory())
         queue.app = self
+        chat.app = self
         queue.onFinished = { [weak self] result in self?.history.record(result) }
         self.library.onChange = { [weak self] in
             Task { await self?.modelsFolderChanged() }
@@ -493,6 +497,13 @@ final class AppModel {
             guard ContinuousClock.now < deadline else { return false }
             try? await Task.sleep(for: .milliseconds(20))
         }
+    }
+
+    /// Waits until the chat worker runs nothing, before a chat sends it work: a reply cancelled by Stop may still be
+    /// ending (Stop lets go of the lease at once). False if it is still busy after `chatUnloadTimeout`.
+    func settleChatWorker() async -> Bool {
+        guard let client = chatClient else { return true }
+        return await settleChat(client, until: ContinuousClock.now + chatUnloadTimeout)
     }
 
     /// Kills a chat worker that didn't unload or end its reply in time (for an image job, an idle unload or Unload

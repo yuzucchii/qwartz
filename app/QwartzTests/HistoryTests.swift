@@ -407,6 +407,26 @@ struct HistoryTests {
         #expect(app.section == .history && app.pendingTrash == nil && store.items().isEmpty)
     }
 
+    /// A chat's images are marked as coming from Chat; the user's own jobs and imported sidecars aren't.
+    @Test func sourceIsRecorded() async throws {
+        let store = HistoryStore.inMemory()
+        let folder = try TestSupport.temporaryDirectory()
+        var chat = generateResult(try png(folder, "chat.png"))
+        chat.job.owner = .chat(UUID())
+        store.record(chat)
+        store.record(generateResult(try png(folder, "user.png")))
+        _ = try png(folder, "imported.png")
+        try json(["prompt": "an imported lighthouse", "seed": 3], to: folder.appending(path: "imported.metadata.json"))
+        #expect(await store.importFolder(folder) == 1)
+
+        func source(_ name: String) throws -> String? {
+            try #require(store.items().first { $0.imageURL.lastPathComponent == name }).source
+        }
+        #expect(try source("chat.png") == "chat")
+        #expect(try source("user.png") == nil)
+        #expect(try source("imported.png") == nil)
+    }
+
     @Test func finishedJobsReachHistory() async throws {
         let app = AppModel(settings: AppSettings(defaults: try TestSupport.defaults(), environment: [:]))
         let image = try png(try TestSupport.temporaryDirectory(), "gen.png")
