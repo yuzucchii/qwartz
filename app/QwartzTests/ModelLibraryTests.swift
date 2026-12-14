@@ -242,6 +242,42 @@ struct ModelLibraryTests {
         #expect(library.installState(of: stale) == .installed(in: beside))
     }
 
+    /// The helper's plan renames a failed row to the folder it chose; a retry from the same (stale) selection still
+    /// asks for the inspected name, and the failed row must give way to it all the same.
+    @Test func aFailedRenamedInstallGivesWayOnRetry() async throws {
+        let hub = try TestSupport.makeFakeHub(chunk: 4096, delay: 0.02)
+        let (library, models) = try library(hub)
+        await library.select(repo: FakeHub.repo)
+        let stale = try #require(library.selected, "inspect failed: \(library.selectionError ?? "no reason")")
+
+        let taken = models.appending(path: FakeHub.name, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: taken, withIntermediateDirectories: true)
+        try Data(#"{"model_type": "llama", "quantization": {"group_size": 64, "bits": 4}}"#.utf8)
+            .write(to: taken.appending(path: "config.json"))
+        try Data(repeating: 0x77, count: 1000).write(to: taken.appending(path: "model.safetensors"))
+        let record: [String: Any] = [
+            "status": "complete", "repo": "someone/\(FakeHub.name)", "sha": FakeHub.sha, "kind": "chat", "base": "llama",
+            "include": [String](), "exclude": [String](), "files": [String: Any](), "pid": 4321,
+            "started": "2026-12-13T10:00:00Z", "finished": "2026-12-13T10:05:00Z",
+        ]
+        try JSONSerialization.data(withJSONObject: record).write(to: taken.appending(path: ".qwartz-install.json"))
+        await library.refresh()
+
+        let beside = "\(FakeHub.name)--qwartz-test"
+        try hub.setPlan(chunk: 4096, delay: 0.02, fail: "midway")
+        library.install(stale)
+        #expect(await TestSupport.eventually(within: .seconds(40)) {
+            library.installs.first.map { $0.isFailed && $0.name == beside } == true
+        }, "the failed row carries the plan's folder")
+        #expect(library.installState(of: stale) == .available, "a failed row isn't installing")
+
+        try hub.setPlan(chunk: 4096, delay: 0.02)
+        library.install(stale)
+        #expect(library.installs.count == 1 && !library.installs.contains(where: \.isFailed), "the failed row gave way")
+        #expect(await TestSupport.eventually(within: .seconds(40)) { library.installs.isEmpty })
+        #expect(library.installState(of: stale) == .installed(in: beside))
+    }
+
     @Test func installThenScanListsIt() async throws {
         let hub = try TestSupport.makeFakeHub(chunk: 65536, delay: 0.005)
         let (library, models) = try library(hub)

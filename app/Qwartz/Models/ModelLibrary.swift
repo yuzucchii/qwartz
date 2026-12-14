@@ -405,7 +405,8 @@ final class ModelLibrary {
             message = "Qwartz is already installing \(install.repo) in \(install.name)."
             return
         }
-        installs.removeAll { same($0) }  // an earlier failed attempt gives way
+        // An earlier failed attempt of this repo gives way, whatever folder the helper's plan renamed its row to.
+        installs.removeAll { $0.isFailed && Self.sameRepo($0.repo, install.repo) }
         installs.append(install)
         message = nil
         startInstalling()
