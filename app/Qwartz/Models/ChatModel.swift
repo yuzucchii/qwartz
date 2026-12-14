@@ -198,10 +198,20 @@ final class ChatModel {
     /// Ends the chat's turn: the reply stops and lets go of the GPU at once, the chat's image jobs are cancelled, and
     /// the model isn't asked to continue.
     func stop(_ chat: ChatThread) {
-        guard let run = active, run.chatID == chat.id, !run.stopped else { return }
+        stop(chatID: chat.id)
+    }
+
+    /// Stops the turn under way, in whichever chat (quitting, Restart Chat Worker): it ends as Stop ends it, so it
+    /// doesn't restart the chat worker or continue meanwhile.
+    func stopTurn() {
+        if let run = active { stop(chatID: run.chatID) }
+    }
+
+    private func stop(chatID: UUID) {
+        guard let run = active, run.chatID == chatID, !run.stopped else { return }
         run.stopped = true
         run.task?.cancel()
-        app?.queue.cancel(owner: .chat(chat.id))
+        app?.queue.cancel(owner: .chat(chatID))
         if let client = run.client {
             Task { await client.cancelActiveWork() }
         }
@@ -374,8 +384,10 @@ final class ChatModel {
         guard let app else { return .stopped }
         let tools = model.tools && chat.imageTool
         let think = model.thinking && chat.think
-        let sampling =
-            chat.temperature == nil && chat.topP == nil ? nil : ChatSampling(temperature: chat.temperature, topP: chat.topP)
+        // The chat's settings, as typed: kept within the worker's ranges (temperature ≥ 0, top_p 0 … 1).
+        let temperature = chat.temperature.flatMap { $0.isFinite ? max($0, 0) : nil }
+        let topP = chat.topP.flatMap { $0.isFinite ? min(max($0, 0), 1) : nil }
+        let sampling = temperature == nil && topP == nil ? nil : ChatSampling(temperature: temperature, topP: topP)
         let maxTokens = min(max(chat.maxTokens ?? model.maxTokens, 1), 32768)
         let contextLimit = min(max(chat.contextLimit ?? app.chatLoaded?.contextLimit ?? model.contextLimit, 256), 131_072)
         let params = ChatParams(

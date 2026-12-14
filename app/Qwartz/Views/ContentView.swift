@@ -21,9 +21,7 @@ struct ContentView: View {
                     HistoryView()
                         .modelContainer(app.history.container)
                 case .chat:
-                    ContentUnavailableView(
-                        "Chat", systemImage: AppSection.chat.icon,
-                        description: Text("Chat with a local model is coming in a later step of this build."))
+                    ChatView()
                 case .models:
                     ModelsView()
                 }
@@ -41,31 +39,64 @@ extension ContentView {
     }
 }
 
-/// Problems with the worker, with the action that fixes each one.
+/// Problems with either worker (image, then chat), with the action that fixes each one.
 struct WorkerBanner: View {
     @Environment(AppModel.self) private var app
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
+        VStack(spacing: 0) {
+            imageBanner
+            chatBanner
+        }
+    }
+
+    @ViewBuilder private var imageBanner: some View {
         if case .crashed(let exit) = app.workerState {
-            banner(color: .red, symbol: "exclamationmark.octagon.fill", title: exit.summary, detail: lastLines(exit.logTail)) {
-                Button("Show Log") { openWindow(id: WorkerLogView.windowID) }
-                Button("Restart Worker") { Task { await app.restartWorker() } }
+            banner(
+                color: .red, symbol: "exclamationmark.octagon.fill", title: summary(exit, worker: "The image worker"),
+                detail: lastLines(exit.logTail)
+            ) {
+                Button("Show Image Log") { openWindow(id: WorkerLogView.windowID) }
+                Button("Restart Image Worker") { Task { await app.restartWorker() } }
             }
         } else if let problem = app.launchProblem {
-            banner(color: .orange, symbol: "exclamationmark.triangle.fill", title: "The worker couldn't start.", detail: problem) {
+            banner(color: .orange, symbol: "exclamationmark.triangle.fill", title: "The image worker couldn't start.", detail: problem) {
                 SettingsLink { Text("Open Settings…") }
                 Button("Try Again") { Task { await app.startWorker() } }
             }
         } else if app.workerState == .stopped, app.client == nil, !app.autostartAllowed {
-            banner(color: .secondary, symbol: "pause.circle", title: "The worker isn't running.", detail: nil) {
-                Button("Start Worker") { Task { await app.startWorker() } }
+            banner(color: .secondary, symbol: "pause.circle", title: "The image worker isn't running.", detail: nil) {
+                Button("Start Image Worker") { Task { await app.startWorker() } }
             }
         } else if let message = app.queue.message {
             banner(color: .orange, symbol: "exclamationmark.circle.fill", title: message, detail: nil) {
                 Button("Dismiss") { app.queue.message = nil }
             }
         }
+    }
+
+    /// The chat worker's own: a crash (a message restarts it once by itself; this is for the rest) or a failed start.
+    @ViewBuilder private var chatBanner: some View {
+        if case .crashed(let exit) = app.chatWorkerState {
+            banner(
+                color: .red, symbol: "exclamationmark.octagon.fill", title: summary(exit, worker: "The chat worker"),
+                detail: lastLines(exit.logTail)
+            ) {
+                Button("Show Chat Log") { openWindow(id: WorkerLogView.chatWindowID) }
+                Button("Restart Chat Worker") { Task { await app.restartChatWorkerByUser() } }
+            }
+        } else if let problem = app.chatLaunchProblem {
+            banner(color: .orange, symbol: "exclamationmark.triangle.fill", title: "The chat worker couldn't start.", detail: problem) {
+                Button("Show Chat Log") { openWindow(id: WorkerLogView.chatWindowID) }
+                Button("Try Again") { Task { await app.startChatWorker() } }
+            }
+        }
+    }
+
+    /// The exit's summary, naming which worker it was.
+    private func summary(_ exit: WorkerExit, worker: String) -> String {
+        exit.summary.replacingOccurrences(of: "The worker", with: worker)
     }
 
     private func lastLines(_ lines: [String]) -> String? {
@@ -93,32 +124,17 @@ struct WorkerBanner: View {
     }
 }
 
-/// Worker state, the loaded model and live resource figures.
+/// Each worker (Image and Chat) with its state, its model and its memory, then the Mac's resources.
 struct StatusBar: View {
     @Environment(AppModel.self) private var app
 
     var body: some View {
         HStack(spacing: 14) {
-            HStack(spacing: 6) {
-                Circle().fill(stateColor).frame(width: 8, height: 8)
-                Text(stateText)
-            }
-            if let loaded = app.loaded {
-                Text(modelText(loaded)).foregroundStyle(.secondary)
-                Button("Unload") { Task { await app.unload() } }
-                    .buttonStyle(.link)
-                    .disabled(!app.canUnload)
-            } else if let note = app.statusNote {
-                Text(note).foregroundStyle(.secondary).lineLimit(1)
-            }
-            Spacer()
-            if let stats = app.workerStats, let active = stats.mlxActiveGb {
-                Text("MLX \(MemoryText.worker(gb: active))").help("Memory MLX holds for the model (active), from the worker")
-            }
+            imageStatus
+            Divider().frame(height: 12)
+            chatStatus
+            Spacer(minLength: 8)
             if let system = app.system {
-                if let footprint = system.workerFootprint {
-                    Text("Worker \(MemoryText.bytes(Double(footprint)))").help("The worker process's memory footprint")
-                }
                 Text("Memory \(MemoryText.bytes(Double(system.memoryUsed))) of \(MemoryText.bytes(Double(system.memoryTotal)))")
                     .foregroundStyle(pressureColor(system.pressure))
                     .help("Memory pressure: \(system.pressure.rawValue)")
@@ -131,25 +147,67 @@ struct StatusBar: View {
                 }
             }
         }
+        .lineLimit(1)
         .font(.caption)
         .monospacedDigit()
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
     }
 
-    private var stateText: String {
-        switch app.workerState {
+    private var imageStatus: some View {
+        HStack(spacing: 6) {
+            Circle().fill(Self.color(app.workerState)).frame(width: 8, height: 8)
+            Text("Image").fontWeight(.medium)
+            Text(Self.stateText(app.workerState, loaded: app.loaded != nil))
+            if let loaded = app.loaded {
+                Text(modelText(loaded)).foregroundStyle(.secondary)
+                Button("Unload") { Task { await app.unload() } }
+                    .buttonStyle(.link)
+                    .disabled(!app.canUnload)
+            } else if let note = app.statusNote {
+                Text(note).foregroundStyle(.secondary).help(note)
+            }
+            if let active = app.workerStats?.mlxActiveGb {
+                Text("MLX \(MemoryText.worker(gb: active))").help("Memory MLX holds for the image model (active), from the worker")
+            }
+            if let footprint = app.system?.workerFootprint {
+                Text(MemoryText.bytes(Double(footprint))).help("The image worker process's memory footprint")
+            }
+        }
+    }
+
+    private var chatStatus: some View {
+        HStack(spacing: 6) {
+            Circle().fill(Self.color(app.chatWorkerState)).frame(width: 8, height: 8)
+            Text("Chat").fontWeight(.medium)
+            Text(Self.stateText(app.chatWorkerState, loaded: app.chatLoaded != nil))
+            if let loaded = app.chatLoaded {
+                Text(loaded.bits.map { "\(loaded.label) (\($0)-bit)" } ?? loaded.label).foregroundStyle(.secondary)
+                Button("Unload") { Task { await app.unloadChatModel() } }
+                    .buttonStyle(.link)
+                    .disabled(!app.canUnloadChat)
+            } else if let note = app.chatStatusNote {
+                Text(note).foregroundStyle(.secondary).help(note)
+            }
+            if let footprint = app.system?.chatFootprint {
+                Text(MemoryText.bytes(Double(footprint))).help("The chat worker process's memory footprint")
+            }
+        }
+    }
+
+    private static func stateText(_ state: WorkerState, loaded: Bool) -> String {
+        switch state {
         case .stopped: "Stopped"
         case .starting: "Starting…"
-        case .idle: app.loaded == nil ? "Ready (no model loaded)" : "Ready"
+        case .idle: loaded ? "Ready" : "Ready (no model loaded)"
         case .loading: "Loading model…"
         case .busy: "Working…"
         case .crashed: "Crashed"
         }
     }
 
-    private var stateColor: Color {
-        switch app.workerState {
+    private static func color(_ state: WorkerState) -> Color {
+        switch state {
         case .stopped: .gray
         case .starting, .loading: .yellow
         case .idle: .green

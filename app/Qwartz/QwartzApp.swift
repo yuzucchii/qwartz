@@ -17,8 +17,14 @@ struct QwartzApp: App {
             WorkerCommands(app: delegate.app)
         }
 
-        Window("Worker Log", id: WorkerLogView.windowID) {
-            WorkerLogView()
+        Window("Image Worker Log", id: WorkerLogView.windowID) {
+            WorkerLogView(role: .image)
+                .environment(delegate.app)
+        }
+        .defaultSize(width: 800, height: 500)
+
+        Window("Chat Worker Log", id: WorkerLogView.chatWindowID) {
+            WorkerLogView(role: .chat)
                 .environment(delegate.app)
         }
         .defaultSize(width: 800, height: 500)
@@ -49,8 +55,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         app.autostartAllowed  // hosting tests, there's no main window and test windows come and go
     }
 
-    /// Asks before quitting during an install (it pauses, and Resume picks it up), then gives the worker a chance to
-    /// finish cleanly (it cancels running work and frees the model).
+    /// Asks before quitting during an install (it pauses, and Resume picks it up), then gives both workers a chance to
+    /// finish cleanly (each cancels running work and frees its model). The chat's turn stops first.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         var pauseInstall = false
         if let install = app.library.runningInstall {
@@ -62,10 +68,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
             pauseInstall = true
         }
-        guard pauseInstall || app.client != nil else { return .terminateNow }
+        guard pauseInstall || app.client != nil || app.chatClient != nil else { return .terminateNow }
         Task {
             if pauseInstall { await app.library.pauseAll() }
-            await app.stopWorker()
+            await app.stopWorkers()
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -86,25 +92,39 @@ struct WorkerCommands: Commands {
 
     var body: some Commands {
         CommandMenu("Worker") {
-            Button("Restart Worker") {
+            Button("Restart Image Worker") {
                 Task { await app.restartWorker() }
             }
             .keyboardShortcut("r", modifiers: [.command, .shift])
-            Button("Unload Model") {
+            Button("Unload Image Model") {
                 Task { await app.unload() }
             }
             .disabled(!app.canUnload)
-            Divider()
-            Button("Show Worker Log") {
+            Button("Show Image Worker Log") {
                 openWindow(id: WorkerLogView.windowID)
             }
             .keyboardShortcut("l", modifiers: [.command, .option])
+            Divider()
+            Button("Restart Chat Worker") {
+                Task { await app.restartChatWorkerByUser() }
+            }
+            Button("Unload Chat Model") {
+                Task { await app.unloadChatModel() }
+            }
+            .disabled(!app.canUnloadChat)
+            Button("Show Chat Worker Log") {
+                openWindow(id: WorkerLogView.chatWindowID)
+            }
             #if DEBUG
                 Divider()
-                Button("Simulate Worker Crash (SIGKILL)") {
+                Button("Simulate Image Worker Crash (SIGKILL)") {
                     Task { await app.simulateCrash() }
                 }
                 .disabled(!app.workerState.isRunning)
+                Button("Simulate Chat Worker Crash (SIGKILL)") {
+                    Task { await app.simulateChatCrash() }
+                }
+                .disabled(!app.chatWorkerState.isRunning)
             #endif
         }
     }

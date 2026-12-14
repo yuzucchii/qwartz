@@ -118,6 +118,35 @@ enum ImageTool {
         JSONValue.object(["ok": false, "error": .string(message)]).jsonText
     }
 
+    /// A tool result read back (`resultText` or `failureText`), for the chat's image card.
+    struct ToolResult: Equatable, Sendable {
+        var ok: Bool
+        var model: String?
+        var images: [Made]
+        var seconds: Double?
+        var error: String?
+
+        /// Nil for text that isn't a result Qwartz wrote, such as the limit text.
+        init?(text: String) {
+            guard let object = JSONValue.parse(text)?.objectValue, case .bool(let ok)? = object["ok"] else { return nil }
+            func number(_ value: JSONValue?) -> Double? {
+                if case .number(let number)? = value { return number }
+                return nil
+            }
+            func integer(_ value: JSONValue?) -> Int? { number(value).flatMap { Int(exactly: $0.rounded()) } }
+            self.ok = ok
+            model = object["model"]?.stringValue
+            images = (object["images"]?.arrayValue ?? []).compactMap { value in
+                guard let image = value.objectValue, let file = image["file"]?.stringValue else { return nil }
+                return Made(
+                    file: file, width: integer(image["width"]), height: integer(image["height"]),
+                    seed: integer(image["seed"]) ?? 0)
+            }
+            seconds = number(object["seconds"])
+            error = object["error"]?.stringValue
+        }
+    }
+
     // MARK: Arguments
 
     private static func text(_ value: JSONValue?, name: String) throws -> String {

@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Settings: defaults for new forms, memory, the worker, Hugging Face, custom models and the output folder.
+/// Settings: defaults for new forms, memory, chat, the worker, Hugging Face, custom models and the output folder.
 struct SettingsView: View {
     @Environment(AppModel.self) private var app
     @State private var choosingWorker = false
@@ -35,6 +35,16 @@ struct SettingsView: View {
                     }
                 }
                 Text("A loaded model keeps its memory (about 10 GB for Qwen-Image-2.1) until it's unloaded. The next job loads it again, which takes a few seconds.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Chat") {
+                ChatImageModelPicker(selection: $settings.chatImageModel)
+                Picker("Chat model memory during image jobs", selection: $settings.chatMemoryRule) {
+                    ForEach(ChatMemoryRule.allCases) { rule in
+                        Text(rule.label).tag(rule)
+                    }
+                }
+                Text("The chat's images use their model's default steps, at the size the chat asks for. Only downloaded models are listed: the chat never downloads one without asking. Free it unloads the chat model before each image job (it loads again for the reply); Keep it leaves it loaded when both models fit in memory. Chat and images never run at the same time either way.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Worker") {
@@ -168,5 +178,31 @@ struct SettingsView: View {
         case .small: "Z-Image Turbo, low-RAM mode on, no live preview"
         case .medium, .large: "Qwen-Image-2.1 Turbo, low-RAM mode off, live preview on"
         }
+    }
+}
+
+/// Settings → Chat, "Images from chat use": image models that are on this Mac (downloaded built-ins, custom folders)
+/// and make images from a prompt. A choice that isn't downloaded yet (the default, before its download) stays shown,
+/// marked, rather than blank.
+private struct ChatImageModelPicker: View {
+    @Environment(AppModel.self) private var app
+    @Binding var selection: String
+
+    var body: some View {
+        let usable = app.models.filter { $0.modes.contains("txt2img") && ($0.defaultCheckpoint?.cached ?? true) }
+        Picker("Images from chat use", selection: $selection) {
+            ForEach(usable) { model in
+                Text(model.label).tag(model.key)
+            }
+            if !usable.contains(where: { $0.key == selection }) {
+                Text(missingLabel).tag(selection)
+            }
+        }
+    }
+
+    private var missingLabel: String {
+        if app.models.isEmpty { return "\(selection) (waiting for the image worker)" }
+        guard let model = app.model(selection) else { return "\(selection) (not found)" }
+        return "\(model.label) (not downloaded)"
     }
 }

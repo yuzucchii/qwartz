@@ -121,6 +121,11 @@ enum MemoryText {
         bytes.formatted(.byteCount(style: .file, spellsOutZero: false))
     }
 
+    /// A download size in decimal gigabytes with one decimal, as the Chat screen's offers write it: "6.0 GB".
+    static func gigabytes(_ bytes: Int64) -> String {
+        (Double(bytes) / 1e9).formatted(.number.precision(.fractionLength(1))) + " GB"
+    }
+
     /// "4.1 of 6.0 GB": both in the larger number's unit, with one decimal.
     static func disk(_ done: Int64, of total: Int64) -> String {
         let gigabytes = Double(max(done, total)) >= 1e9

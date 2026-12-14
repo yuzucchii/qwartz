@@ -333,6 +333,10 @@ final class AppModel {
         await client?.sendSignal(SIGKILL)
     }
 
+    func simulateChatCrash() async {
+        await chatClient?.sendSignal(SIGKILL)
+    }
+
     private func attach(_ client: WorkerClient) {
         detach()
         self.client = client
@@ -420,6 +424,33 @@ final class AppModel {
     func restartChatWorker() async {
         await stopChatWorker()
         await startChatWorker()
+    }
+
+    /// Restart Chat Worker (the banner and the Worker menu). The chat's turn stops first: a turn that saw its worker go
+    /// would restart it on its own as well.
+    func restartChatWorkerByUser() async {
+        chat.stopTurn()
+        await restartChatWorker()
+    }
+
+    /// Before quitting: the chat's turn stops (so it neither restarts its worker nor continues), then both workers
+    /// stop together, each with `shutdown`, then signals if it doesn't exit.
+    func stopWorkers() async {
+        chat.stopTurn()
+        async let chatStopped: Void = stopChatWorker()
+        async let imageStopped: Void = stopWorker()
+        _ = await (chatStopped, imageStopped)
+    }
+
+    /// Whether Unload Chat Model can run now: a chat model is loaded and no chat is answering or waiting for the GPU.
+    var canUnloadChat: Bool {
+        chatLoaded != nil && chatWorkerState == .idle && chat.turn == nil && arbiter.holder?.isChat != true
+    }
+
+    /// Unload Chat Model (the Worker menu): frees the chat model's memory. The next message loads it again.
+    func unloadChatModel() async {
+        guard canUnloadChat else { return }
+        await unloadChat(timeout: chatUnloadTimeout)
     }
 
     /// Starts the chat worker if it's stopped. A crashed one throws `exited`: the chat decides whether to restart it

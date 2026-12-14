@@ -156,6 +156,74 @@ enum TestSupport {
         return folder
     }
 
+    /// An app for the Chat screen: the hub helper scans `models` (a temporary folder; pass `chatModels` to put
+    /// stand-ins for built-in chat models in it), both workers run the fake engines with their logs in `output`, and
+    /// the scan has been read. `chatDelay` is the fake chat engine's pause per word, `imageDelay` the fake image
+    /// engine's per step.
+    @MainActor
+    static func chatApp(
+        chatModels: [String] = [ChatFolder.big, ChatFolder.small], chatDelay: Double = 0.005, imageDelay: Double = 0.01
+    ) async throws -> (app: AppModel, output: URL) {
+        let models = try temporaryDirectory()
+        for key in chatModels { try makeChatModelFolder(in: models, key: key) }
+        let output = try temporaryDirectory()
+        let settings = try hubSettings(
+            models: models,
+            extra: [
+                "QWARTZ_ENGINE": "fake",
+                "QWARTZ_LOG_FILE": output.appending(path: "worker.log").path,
+                "QWARTZ_CHAT_LOG_FILE": output.appending(path: "chat-worker.log").path,
+                "QWARTZ_FAKE_CHAT_DELAY": String(chatDelay),
+                "QWARTZ_FAKE_IMAGE_DELAY": String(imageDelay),
+            ])
+        settings.outputFolderPath = output.appending(path: "images").path
+        let app = AppModel(settings: settings)
+        await app.library.refresh()
+        return (app, output)
+    }
+
+    // MARK: Accessibility
+
+    /// One element an accessibility client (VoiceOver, UI tests) finds: its role and the text it reads out.
+    struct AccessibleElement: CustomStringConvertible {
+        var role: NSAccessibility.Role?
+        /// The label, else the title, else a text value.
+        var text: String
+
+        var isButton: Bool { role == .button }
+        var description: String { "\(role?.rawValue ?? "?"): \(text)" }
+    }
+
+    /// Every element under `view` that has a text, depth first, as an accessibility client sees them. SwiftUI builds
+    /// its elements only for an assistive app, so this switches the app's `AXEnhancedUserInterface` on (as VoiceOver
+    /// does) while it reads, then back. SwiftUI's elements conform to the accessibility protocol only in Objective-C,
+    /// so their methods are called dynamically. Works in a hosting view off every screen.
+    @MainActor
+    static func accessibleElements(in view: NSView) -> [AccessibleElement] {
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = NSApp.accessibilityAttributeValue(enhanced)
+        NSApp.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { NSApp.accessibilitySetValue(previous ?? false, forAttribute: enhanced) }
+        var found: [AccessibleElement] = []
+        var seen: Set<ObjectIdentifier> = []
+        func visit(_ element: Any, depth: Int) {
+            let object = element as AnyObject
+            guard depth < 100, seen.insert(ObjectIdentifier(object)).inserted else { return }
+            // `accessibilityValue` has several Objective-C signatures, so it is sent by selector, and only to an
+            // element that answers it (KVC on one that doesn't raises, and AppKit swallows the exception).
+            let getValue = NSSelectorFromString("accessibilityValue")
+            let value = (object as? NSObject).flatMap { $0.responds(to: getValue) ? $0.perform(getValue)?.takeUnretainedValue() : nil }
+                as? String
+            let texts: [String?] = [object.accessibilityLabel?() ?? nil, object.accessibilityTitle?() ?? nil, value]
+            if let text = texts.compactMap({ $0 }).first(where: { !$0.isEmpty }) {
+                found.append(AccessibleElement(role: object.accessibilityRole?() ?? nil, text: text))
+            }
+            for child in (object.accessibilityChildren?() ?? nil) ?? [] { visit(child, depth: depth + 1) }
+        }
+        visit(view, depth: 0)
+        return found
+    }
+
     // MARK: The hub helper
 
     /// The recorded Hugging Face answers the hub helper's `--fake` reads.

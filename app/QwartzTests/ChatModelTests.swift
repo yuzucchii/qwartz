@@ -602,4 +602,75 @@ struct ChatModelTests {
             == #"{"ok":true,"model":"z-image-turbo","images":[{"file":"a.png","width":1024,"height":768,"seed":7}],"seconds":6.1}"#)
         #expect(ImageTool.failureText("It broke.") == #"{"ok":false,"error":"It broke."}"#)
     }
+
+    /// The tool result reads back for the image card: the images, the time and the error, or nothing for text that
+    /// isn't a result (the limit text).
+    @Test func toolResultsReadBackForTheCard() throws {
+        let made = ImageTool.Made(file: "a.png", width: 1024, height: 768, seed: 7)
+        let text = ImageTool.resultText(model: "z-image-turbo", images: [made], seconds: 6.14, failures: ["It broke."])
+        let parsed = try #require(ImageTool.ToolResult(text: text))
+        #expect(parsed.ok && parsed.images == [made] && parsed.seconds == 6.1 && parsed.model == "z-image-turbo")
+        #expect(parsed.error == "1 of 2 images failed: It broke.")
+        let failed = try #require(ImageTool.ToolResult(text: ImageTool.failureText("Z-Image Turbo isn't downloaded yet.")))
+        #expect(!failed.ok && failed.error == "Z-Image Turbo isn't downloaded yet." && failed.images.isEmpty)
+        #expect(ImageTool.ToolResult(text: ChatModel.limitText) == nil)
+    }
+
+    // MARK: The Worker menu, the banner and quitting (Task 16)
+
+    /// Unload Chat Model: only with a model loaded and no reply under way. The worker keeps running.
+    @Test func unloadChatModelOnlyWhenIdle() async throws {
+        let (app, _) = try await makeApp(chatDelay: 0.1)
+        #expect(!app.canUnloadChat)
+        let chat = app.chat.newChat(modelKey: Self.big)
+        let sending = Task { await app.chat.send("tell me a long story about the sea and the keeper", in: chat) }
+        #expect(await TestSupport.eventually { replyStreaming(chat) })
+        #expect(app.chatLoaded != nil && !app.canUnloadChat, "not while it answers")
+        await app.unloadChatModel()
+        #expect(app.chatLoaded != nil && app.chat.turn != nil, "the reply carries on")
+        await sending.value
+        #expect(await TestSupport.eventually { app.chatWorkerState == .idle })
+        #expect(app.canUnloadChat)
+        await app.unloadChatModel()
+        #expect(app.chatLoaded == nil && app.chatWorkerState.isRunning && !app.canUnloadChat)
+        #expect(lastReply(chat)?.error == nil)
+        await stopBoth(app)
+    }
+
+    /// Restart Chat Worker (banner, menu) during a reply: the turn stops (it doesn't restart the worker as well, and no
+    /// error is shown), and a new worker answers the next message.
+    @Test func restartChatWorkerByUserStopsTheTurnFirst() async throws {
+        let (app, _) = try await makeApp(chatDelay: 0.1)
+        let chat = app.chat.newChat(modelKey: Self.big)
+        let sending = Task { await app.chat.send("tell me a long story about the sea and the keeper", in: chat) }
+        #expect(await TestSupport.eventually { replyStreaming(chat) })
+        let pid = try #require(await app.chatClient?.pid)
+        await app.restartChatWorkerByUser()
+        await sending.value
+        #expect(app.chat.turn == nil && app.arbiter.holder == nil)
+        #expect(lastReply(chat)?.error == nil, "stopped by the user, not failed")
+        #expect(app.chatWorkerState.isRunning && !app.isChatCrashed)
+        let newPID = try #require(await app.chatClient?.pid)
+        #expect(newPID != pid && kill(pid, 0) != 0, "one new worker, the old one gone")
+        await app.chat.send("hello", in: chat)
+        #expect(lastReply(chat)?.text == "You said: hello")
+        await stopBoth(app)
+    }
+
+    /// Quitting: the chat's turn stops (no restart, no error), then both workers stop and their processes are gone.
+    @Test func quittingStopsTheTurnAndBothWorkers() async throws {
+        let (app, _) = try await makeApp(chatDelay: 0.1)
+        await app.startWorker()
+        let chat = app.chat.newChat(modelKey: Self.big)
+        let sending = Task { await app.chat.send("tell me a long story about the sea and the keeper", in: chat) }
+        #expect(await TestSupport.eventually { replyStreaming(chat) })
+        let chatPID = try #require(await app.chatClient?.pid)
+        let imagePID = try #require(await app.client?.pid)
+        await app.stopWorkers()
+        await sending.value
+        #expect(app.client == nil && app.chatClient == nil)
+        #expect(app.workerState == .stopped && app.chatWorkerState == .stopped)
+        #expect(app.chat.turn == nil && lastReply(chat)?.error == nil, "stopped, so no restart and no error")
+        #expect(kill(chatPID, 0) != 0 && kill(imagePID, 0) != 0, "both processes are gone")
+    }
 }
