@@ -63,6 +63,156 @@ private struct CancelParams: Encodable, Sendable {
     var target: String
 }
 
+// MARK: - Chat requests (PROTOCOL.md, Chat worker)
+
+/// Any JSON value: tool arguments and tool schemas, whose keys are the model's and the template's, not the
+/// protocol's. They go through `JSONSerialization`, never through a coder with a key strategy, which would rename
+/// `negativePrompt` or `additionalProperties` (dictionary keys included).
+enum JSONValue: Sendable, Hashable {
+    case string(String)
+    case number(Double)
+    case bool(Bool)
+    case null
+    case array([JSONValue])
+    case object([String: JSONValue])
+
+    /// A value from `JSONSerialization` (or Swift values of the same kinds). A boolean is told from the numbers
+    /// 0 and 1 by its CFBoolean type. Anything JSON can't hold becomes `null`.
+    init(any value: Any) {
+        switch value {
+        case let number as NSNumber:
+            self = CFGetTypeID(number) == CFBooleanGetTypeID() ? .bool(number.boolValue) : .number(number.doubleValue)
+        case let string as String: self = .string(string)
+        case let array as [Any]: self = .array(array.map(JSONValue.init(any:)))
+        case let object as [String: Any]: self = .object(object.mapValues(JSONValue.init(any:)))
+        default: self = .null
+        }
+    }
+
+    /// The value for `JSONSerialization`. Whole numbers within ±2⁵³ become integers, so `1024` doesn't go out as
+    /// `1024.0`. A NaN or an infinity is left as it is, and `JSONSerialization.isValidJSONObject` refuses it.
+    var any: Any {
+        switch self {
+        case .string(let string):
+            return string
+        case .number(let number):
+            if number.rounded() == number, abs(number) <= 9_007_199_254_740_992 { return Int(number) }
+            return number
+        case .bool(let bool):
+            return bool
+        case .null:
+            return NSNull()
+        case .array(let array):
+            return array.map(\.any)
+        case .object(let object):
+            return object.mapValues(\.any)
+        }
+    }
+}
+
+extension JSONValue: ExpressibleByStringLiteral, ExpressibleByIntegerLiteral, ExpressibleByFloatLiteral,
+    ExpressibleByBooleanLiteral, ExpressibleByArrayLiteral, ExpressibleByDictionaryLiteral
+{
+    init(stringLiteral value: String) { self = .string(value) }
+    init(integerLiteral value: Int) { self = .number(Double(value)) }
+    init(floatLiteral value: Double) { self = .number(value) }
+    init(booleanLiteral value: Bool) { self = .bool(value) }
+    init(arrayLiteral elements: JSONValue...) { self = .array(elements) }
+    init(dictionaryLiteral elements: (String, JSONValue)...) {
+        self = .object(Dictionary(elements, uniquingKeysWith: { _, last in last }))
+    }
+}
+
+/// A tool call in an assistant message: the worker's `tool_call` event, sent back with the transcript.
+struct ToolCallPayload: Sendable, Hashable {
+    /// The event's `call_id`; the tool message that answers it carries it as `tool_call_id`.
+    var id: String
+    var name: String
+    /// Always an object (PROTOCOL.md, chat), keys exactly as the model wrote them.
+    var arguments: [String: JSONValue]
+
+    var jsonObject: [String: Any] { ["id": id, "name": name, "arguments": JSONValue.object(arguments).any] }
+}
+
+/// One message of the transcript a `chat` carries.
+struct ChatMessagePayload: Sendable, Hashable {
+    enum Role: String, Sendable, Hashable, CaseIterable {
+        case system, user, assistant, tool
+    }
+
+    var role: Role
+    /// Never null on the wire: Phi's template fails on it. `""` when there is none.
+    var content: String
+    /// Assistant only; send it for the turns of the current tool loop (after the last user message).
+    var reasoningContent: String?
+    /// Assistant only.
+    var toolCalls: [ToolCallPayload]?
+    /// Tool messages only, where the worker requires it: the `id` of the call it answers.
+    var toolCallId: String?
+
+    /// The wire form. Only the fields of this message's own role go out, and nil or empty ones are left out:
+    /// the worker refuses another role's field when it holds something.
+    var jsonObject: [String: Any] {
+        var object: [String: Any] = ["role": role.rawValue, "content": content]
+        switch role {
+        case .assistant:
+            if let reasoningContent, !reasoningContent.isEmpty { object["reasoning_content"] = reasoningContent }
+            if let toolCalls, !toolCalls.isEmpty { object["tool_calls"] = toolCalls.map(\.jsonObject) }
+        case .tool:
+            if let toolCallId { object["tool_call_id"] = toolCallId }
+        case .system, .user:
+            break
+        }
+        return object
+    }
+}
+
+extension ChatSampling {
+    /// The wire form (PROTOCOL.md, chat, `sampling`). A nil setting is left out, which takes the model's default.
+    var jsonObject: [String: Any] {
+        let settings: [(String, Any?)] = [
+            ("temperature", temperature), ("top_p", topP), ("top_k", topK), ("min_p", minP),
+            ("presence_penalty", presencePenalty), ("repetition_penalty", repetitionPenalty),
+        ]
+        return settings.reduce(into: [:]) { object, setting in
+            if let value = setting.1 { object[setting.0] = value }
+        }
+    }
+}
+
+/// The chat worker's `load`: a key from the hub helper's `chat_models` that is installed.
+struct ChatLoadParams: Sendable, Equatable {
+    var model: String
+
+    var jsonObject: [String: Any] { ["model": model] }
+}
+
+/// One chat turn: the whole transcript, oldest first (PROTOCOL.md, chat).
+struct ChatParams: Sendable, Equatable {
+    /// The loaded model's key.
+    var model: String
+    var messages: [ChatMessagePayload]
+    /// OpenAI-style function objects, passed to the template unchanged. Only for models with tool calling.
+    var tools: [JSONValue]?
+    var think: Bool
+    var sampling: ChatSampling?
+    var maxTokens: Int
+    var contextLimit: Int
+    /// `<chat id>:<model key>`, or nil for no prompt-cache reuse. A blank key is left out too: the worker refuses one.
+    var cacheKey: String?
+
+    var jsonObject: [String: Any] {
+        var object: [String: Any] = [
+            "model": model, "messages": messages.map(\.jsonObject), "think": think, "max_tokens": maxTokens,
+            "context_limit": contextLimit,
+        ]
+        if let tools { object["tools"] = tools.map(\.any) }
+        if let sampling { object["sampling"] = sampling.jsonObject }
+        if let cacheKey, !cacheKey.allSatisfy(\.isWhitespace) { object["cache_key"] = cacheKey }
+        return object
+    }
+}
+
 enum WorkerCommand: Sendable, Equatable {
     case hello
     case models
@@ -70,9 +220,12 @@ enum WorkerCommand: Sendable, Equatable {
     case cancel(target: String)
     case download(DownloadParams)
     case load(LoadParams)
+    /// The chat worker's `load` (same wire name, its own parameters).
+    case loadChat(ChatLoadParams)
     case unload
     case generate(GenerateParams)
     case edit(EditParams)
+    case chat(ChatParams)
     case shutdown
 
     var name: String {
@@ -82,18 +235,19 @@ enum WorkerCommand: Sendable, Equatable {
         case .stats: "stats"
         case .cancel: "cancel"
         case .download: "download"
-        case .load: "load"
+        case .load, .loadChat: "load"
         case .unload: "unload"
         case .generate: "generate"
         case .edit: "edit"
+        case .chat: "chat"
         case .shutdown: "shutdown"
         }
     }
 
-    /// Work commands run one at a time in the worker (PROTOCOL.md, Concurrency).
+    /// Work commands run one at a time in the worker (PROTOCOL.md, Concurrency; Chat worker, Concurrency).
     var isWork: Bool {
         switch self {
-        case .download, .load, .unload, .generate, .edit: true
+        case .download, .load, .loadChat, .unload, .generate, .edit, .chat: true
         case .hello, .models, .stats, .cancel, .shutdown: false
         }
     }
@@ -106,7 +260,7 @@ enum WorkerCommand: Sendable, Equatable {
 
     private var params: (any Encodable & Sendable)? {
         switch self {
-        case .hello, .models, .stats, .unload, .shutdown: nil
+        case .hello, .models, .stats, .unload, .shutdown, .loadChat, .chat: nil
         case .cancel(let target): CancelParams(target: target)
         case .download(let p): p
         case .load(let p): p
@@ -117,10 +271,33 @@ enum WorkerCommand: Sendable, Equatable {
 
     /// One protocol line, newline included.
     func encodedLine(id: String) throws -> Data {
+        switch self {
+        case .loadChat(let p): return try serializedLine(id: id, fields: p.jsonObject)
+        case .chat(let p): return try serializedLine(id: id, fields: p.jsonObject)
+        default: break
+        }
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
         encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
         var data = try encoder.encode(Envelope(id: id, cmd: name, params: params))
+        data.append(0x0A)
+        return data
+    }
+
+    /// A line built with `JSONSerialization`, for the chat commands: their keys are written in snake_case here, and
+    /// the keys inside tool arguments and schemas are left exactly as they are.
+    private func serializedLine(id: String, fields: [String: Any]) throws -> Data {
+        var object = fields
+        object["v"] = WorkerProtocol.version
+        object["id"] = id
+        object["cmd"] = name
+        // `JSONSerialization.data` raises an Objective-C exception, which can't be caught, on what JSON can't
+        // hold (NaN, infinity): check first.
+        guard JSONSerialization.isValidJSONObject(object) else {
+            throw EncodingError.invalidValue(
+                object, .init(codingPath: [], debugDescription: "\(name) holds a value JSON can't represent (NaN or infinity)."))
+        }
+        var data = try JSONSerialization.data(withJSONObject: object, options: [.withoutEscapingSlashes, .sortedKeys])
         data.append(0x0A)
         return data
     }
@@ -149,10 +326,15 @@ enum WorkerCommand: Sendable, Equatable {
 struct ReadyInfo: Decodable, Sendable, Equatable {
     var protocolVersion: Int
     var pid: Int32
-    var families: [String]
+    /// `"image"` or `"chat"` (PROTOCOL.md, ready).
+    var role: String?
+    /// The image worker's model families; the chat worker sends none.
+    var families: [String]?
     var engine: String
     var mflux: String?
     var mlx: String?
+    /// The chat worker's mlx-lm version (null with the fake engine).
+    var mlxLm: String?
     var python: String?
     var chip: String?
     var ramGb: Double?
@@ -162,7 +344,7 @@ struct ReadyInfo: Decodable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol"
-        case pid, families, engine, mflux, mlx, python, chip, ramGb, gpuWorkingSetGb, modelsDir
+        case pid, role, families, engine, mflux, mlx, mlxLm, python, chip, ramGb, gpuWorkingSetGb, modelsDir
     }
 }
 
@@ -193,6 +375,9 @@ struct ModelInfo: Decodable, Sendable, Hashable, Identifiable {
     var custom: Bool?
     /// For a custom model, the built-in model whose rules it follows.
     var base: String?
+    /// Measured MLX memory between jobs and at the peak, in GB, or nil when unknown (PROTOCOL.md, models).
+    var residentGb: Double?
+    var peakGb: Double?
 
     var id: String { key }
     var defaultCheckpoint: CheckpointInfo? { checkpoints.first }
@@ -220,9 +405,12 @@ struct DownloadedInfo: Decodable, Sendable, Equatable {
 
 struct LoadedInfo: Decodable, Sendable, Equatable {
     var model: String
+    /// The image worker's repo or folder; the chat model's folder.
     var checkpoint: String
     var bits: Int?
     var lazy: Bool
+    /// Chat worker: the model's default cap on prompt tokens.
+    var contextLimit: Int?
 }
 
 struct StepProgress: Decodable, Sendable, Equatable {
@@ -254,6 +442,21 @@ struct WorkerStats: Decodable, Sendable, Equatable {
 struct WorkerFailure: Decodable, Sendable, Equatable {
     var code: String
     var message: String
+    /// `context_full` only: the prompt's length and the cap it went over, in tokens.
+    var promptTokens: Int?
+    var limit: Int?
+}
+
+/// The end of a `chat` (PROTOCOL.md, chat). Speeds are tokens per second and `peakMemory` is in GB; each is nil
+/// when there was nothing to measure.
+struct ChatDone: Decodable, Sendable, Equatable {
+    /// `stop`, `length`, `tool_calls` or `cancelled`.
+    var finishReason: String
+    var promptTokens: Int
+    var generationTokens: Int
+    var promptTps: Double?
+    var generationTps: Double?
+    var peakMemory: Double?
 }
 
 enum WorkerEvent: Sendable, Equatable {
@@ -269,20 +472,32 @@ enum WorkerEvent: Sendable, Equatable {
     case unloaded
     case bye
     case error(WorkerFailure)
+    /// Chat: prefill progress in tokens, for the part of the prompt that isn't in the prompt cache.
+    case promptProgress(done: Int, total: Int)
+    /// Chat: a piece of the reply on `channel` (`reasoning` or `answer`). A channel's texts joined are its text.
+    case chatDelta(channel: String, text: String)
+    /// Chat: a tool call that parsed. `arguments` keep the model's keys.
+    case toolCall(callId: String, name: String, arguments: [String: JSONValue])
+    /// Chat: a tool call that didn't parse, from its start marker on, and why.
+    case toolCallError(raw: String, reason: String)
+    /// Chat: the end of a `chat`, also when it was cancelled.
+    case chatDone(ChatDone)
     /// An event this app doesn't know. The protocol says to ignore it.
     case unknown(String)
 
-    /// The last event a request gets (PROTOCOL.md, Concurrency).
+    /// The last event a request gets (PROTOCOL.md, Concurrency; Chat worker, Concurrency).
     var isTerminal: Bool {
         switch self {
-        case .downloadProgress, .progress, .unknown: false
+        case .downloadProgress, .progress, .promptProgress, .chatDelta, .toolCall, .toolCallError, .unknown: false
         default: true
         }
     }
 
     /// The wire names of the known events that aren't terminal; keep in step with `isTerminal`. The client uses
     /// them for lines it can't decode (an unknown event always decodes, as `.unknown`).
-    static let nonTerminalNames: Set<String> = ["progress", "download_progress"]
+    static let nonTerminalNames: Set<String> = [
+        "progress", "download_progress", "prompt_progress", "chat_delta", "tool_call", "tool_call_error",
+    ]
 }
 
 /// One decoded line from the worker's stdout.
@@ -302,6 +517,21 @@ struct EventLine: Sendable, Equatable {
     }
     private struct DownloadProgressPayload: Decodable { var bytes: Int64; var total: Int64 }
     private struct CancelledPayload: Decodable { var atStep: Int? }
+    private struct PromptProgressPayload: Decodable { var done: Int; var total: Int }
+    private struct ChatDeltaPayload: Decodable { var channel: String; var text: String }
+    private struct ToolCallErrorPayload: Decodable { var raw: String; var reason: String }
+
+    /// A `tool_call`, read with `JSONSerialization` so that the argument keys stay as the model wrote them.
+    private static func toolCall(_ line: Data) throws -> WorkerEvent {
+        guard let object = try JSONSerialization.jsonObject(with: line) as? [String: Any],
+            let callId = object["call_id"] as? String, let name = object["name"] as? String,
+            case .object(let arguments) = JSONValue(any: object["arguments"] ?? NSNull())
+        else {
+            throw DecodingError.dataCorrupted(
+                .init(codingPath: [], debugDescription: "tool_call needs a string call_id and name and an arguments object"))
+        }
+        return .toolCall(callId: callId, name: name, arguments: arguments)
+    }
 
     static func decode(_ line: Data) throws -> EventLine {
         let decoder = JSONDecoder()
@@ -326,6 +556,17 @@ struct EventLine: Sendable, Equatable {
         case "unloaded": event = .unloaded
         case "bye": event = .bye
         case "error": event = .error(try payload(WorkerFailure.self))
+        case "prompt_progress":
+            let p = try payload(PromptProgressPayload.self)
+            event = .promptProgress(done: p.done, total: p.total)
+        case "chat_delta":
+            let p = try payload(ChatDeltaPayload.self)
+            event = .chatDelta(channel: p.channel, text: p.text)
+        case "tool_call": event = try toolCall(line)
+        case "tool_call_error":
+            let p = try payload(ToolCallErrorPayload.self)
+            event = .toolCallError(raw: p.raw, reason: p.reason)
+        case "chat_done": event = .chatDone(try payload(ChatDone.self))
         default: event = .unknown(header.event)
         }
         return EventLine(id: header.id, event: event)

@@ -4,12 +4,28 @@ import Synchronization
 
 /// How to launch a worker.
 struct WorkerConfiguration: Sendable, Equatable {
+    /// Which worker: mflux image models, or mlx-lm language models (PROTOCOL.md, Transport; Chat worker).
+    enum Role: String, Sendable, CaseIterable {
+        case image, chat
+    }
+
+    /// `mflux` and `fake` run the image role, `mlxlm` and `fake` the chat role. Any other pair makes the worker
+    /// exit with status 2 before `ready`.
     enum Engine: String, Sendable, CaseIterable, Identifiable {
-        case mflux, fake
+        case mflux, mlxlm, fake
         var id: String { rawValue }
+
+        func runs(_ role: Role) -> Bool {
+            switch self {
+            case .fake: true
+            case .mflux: role == .image
+            case .mlxlm: role == .chat
+            }
+        }
     }
 
     var workerDirectory: URL
+    var role: Role = .image
     var engine: Engine = .mflux
     var extraArguments: [String] = []
     var logFile: URL?
@@ -26,6 +42,7 @@ struct WorkerConfiguration: Sendable, Equatable {
 
     /// Why this configuration can't launch a worker, or nil if it can.
     var problem: String? {
+        guard engine.runs(role) else { return "The \(engine.rawValue) engine can't run the \(role.rawValue) worker." }
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: workerDirectory.path, isDirectory: &isDirectory), isDirectory.boolValue else {
             return "There is no worker folder at \(workerDirectory.path)."
@@ -43,7 +60,7 @@ enum WorkerState: Sendable, Equatable {
     case idle
     /// A `download` or `load` is running.
     case loading
-    /// A `generate`, `edit` or `unload` is running.
+    /// A `generate`, `edit`, `chat` or `unload` is running.
     case busy
     case crashed(WorkerExit)
 
@@ -191,7 +208,9 @@ actor WorkerClient {
 
         let process = Process()
         process.executableURL = configuration.python
-        process.arguments = ["-m", "qwartz", "--engine", configuration.engine.rawValue] + configuration.extraArguments
+        process.arguments =
+            ["-m", "qwartz", "--role", configuration.role.rawValue, "--engine", configuration.engine.rawValue]
+            + configuration.extraArguments
             + (configuration.modelsDirectory.map { ["--models-dir", $0.path(percentEncoded: false)] } ?? [])
         process.currentDirectoryURL = configuration.workerDirectory
         process.environment = Self.workerEnvironment(from: ProcessInfo.processInfo.environment, token: configuration.token)
@@ -221,7 +240,8 @@ actor WorkerClient {
         exitStatus = nil
         outputClosed = false
         setState(.starting)
-        log.append("--- worker launched: pid \(process.processIdentifier), engine \(configuration.engine.rawValue) ---")
+        log.append(
+            "--- worker launched: pid \(process.processIdentifier), role \(configuration.role.rawValue), engine \(configuration.engine.rawValue) ---")
         readEvents(from: stdout.fileHandleForReading, generation: launch)
         readLog(from: stderr.fileHandleForReading)
 
@@ -230,6 +250,10 @@ actor WorkerClient {
         do {
             let reply = try await Self.result(of: hello, within: configuration.readyTimeout)
             guard case .ready(let readyInfo) = reply else { throw WorkerError.unexpectedReply("\(reply)") }
+            // A worker of the other role would refuse every command this client sends it.
+            if let role = readyInfo.role, role != configuration.role.rawValue {
+                throw WorkerError.unexpectedReply("ready from the \(role) worker, not the \(configuration.role.rawValue) worker")
+            }
             info = readyInfo
         } catch is TimedOut {
             abandon(hello.id, with: WorkerError.startTimedOut)
@@ -313,7 +337,7 @@ actor WorkerClient {
         if command.isWork {
             activeWork = id
             switch command {
-            case .download, .load: setState(.loading)
+            case .download, .load, .loadChat: setState(.loading)
             default: setState(.busy)
             }
         }

@@ -83,7 +83,7 @@ final class AppSettings {
         self.tokenStore = tokenStore ?? FileTokenStore(
             url: environment["QWARTZ_TOKEN_FILE"].flatMap { $0.isEmpty ? nil : URL(filePath: $0) } ?? Self.defaultTokenFile)
         workerDirectoryOverride = defaults.string(forKey: Key.workerDirectory) ?? ""
-        engine = defaults.string(forKey: Key.engine).flatMap(WorkerConfiguration.Engine.init(rawValue:)) ?? .mflux
+        engine = defaults.string(forKey: Key.engine).flatMap(Self.imageEngine(_:)) ?? .mflux
         outputFolderPath = defaults.string(forKey: Key.outputFolder) ?? Self.defaultOutputFolder.path
         lowRam = defaults.object(forKey: Key.lowRam) as? Bool ?? tier.lowRamByDefault
         defaultGenerateModel = defaults.string(forKey: Key.defaultGenerateModel) ?? tier.defaultGenerateModel
@@ -102,13 +102,22 @@ final class AppSettings {
         URL.libraryDirectory.appending(path: "Logs/Qwartz/worker.log")
     }
 
+    static var defaultChatLogFile: URL {
+        URL.libraryDirectory.appending(path: "Logs/Qwartz/chat-worker.log")
+    }
+
     static var defaultTokenFile: URL {
         URL.applicationSupportDirectory.appending(path: "Qwartz/hf_token")
     }
 
-    /// `QWARTZ_LOG_FILE` overrides it (tests use their own).
+    /// The image worker's log. `QWARTZ_LOG_FILE` overrides it (tests use their own).
     var logFile: URL {
         environment["QWARTZ_LOG_FILE"].map { URL(filePath: $0) } ?? Self.defaultLogFile
+    }
+
+    /// The chat worker's log. `QWARTZ_CHAT_LOG_FILE` overrides it (tests use their own).
+    var chatLogFile: URL {
+        environment["QWARTZ_CHAT_LOG_FILE"].map { URL(filePath: $0) } ?? Self.defaultChatLogFile
     }
 
     var outputFolder: URL { URL(filePath: outputFolderPath, directoryHint: .isDirectory) }
@@ -125,9 +134,15 @@ final class AppSettings {
         return config.appending(path: "qwartz/models", directoryHint: .isDirectory)
     }
 
-    /// The engine actually used: `QWARTZ_ENGINE` (scheme or shell) wins over Settings.
+    /// The image worker's engine actually used: `QWARTZ_ENGINE` (scheme or shell) wins over Settings. The chat
+    /// worker follows it (`chatWorkerConfiguration`).
     var effectiveEngine: WorkerConfiguration.Engine {
-        environment["QWARTZ_ENGINE"].flatMap(WorkerConfiguration.Engine.init(rawValue:)) ?? engine
+        environment["QWARTZ_ENGINE"].flatMap(Self.imageEngine(_:)) ?? engine
+    }
+
+    /// An engine name that can run the image worker; `mlxlm` runs only the chat worker.
+    private static func imageEngine(_ name: String) -> WorkerConfiguration.Engine? {
+        WorkerConfiguration.Engine(rawValue: name).flatMap { $0.runs(.image) ? $0 : nil }
     }
 
     /// The worker folder, in order: Settings, `QWARTZ_WORKER_DIR`, this checkout (Debug builds only, from
@@ -165,7 +180,17 @@ final class AppSettings {
         guard let workerDirectory else { return nil }
         // The Settings token reaches the image worker too, for built-in downloads (spec H).
         return WorkerConfiguration(
-            workerDirectory: workerDirectory, engine: effectiveEngine, logFile: logFile, modelsDirectory: customModelsFolder,
-            token: tokenStore.read())
+            workerDirectory: workerDirectory, role: .image, engine: effectiveEngine, logFile: logFile,
+            modelsDirectory: customModelsFolder, token: tokenStore.read())
+    }
+
+    /// The chat worker: the fake chat engine when the image worker runs the fake engine, else mlx-lm. It scans the
+    /// same models folder and gets no token: it never downloads, and spec H gives the Settings token only to the hub
+    /// helper and the image worker.
+    func chatWorkerConfiguration() -> WorkerConfiguration? {
+        guard let workerDirectory else { return nil }
+        return WorkerConfiguration(
+            workerDirectory: workerDirectory, role: .chat, engine: effectiveEngine == .fake ? .fake : .mlxlm,
+            logFile: chatLogFile, modelsDirectory: customModelsFolder)
     }
 }

@@ -121,6 +121,46 @@ struct SettingsTests {
         #expect(injected.hubConfiguration()?.token == "hf_mem")
     }
 
+    /// Two workers: the chat worker has its own role, engine and log, the same models folder, and no token (it
+    /// never downloads; spec H gives the Settings token to the hub helper and the image worker only).
+    @Test func chatWorkerConfigurationFollowsTheImageEngine() throws {
+        let folder = try TestSupport.temporaryDirectory()
+        var environment = [
+            "QWARTZ_WORKER_DIR": TestSupport.workerDirectory.path,
+            "QWARTZ_MODELS_DIR": folder.appending(path: "models").path,
+            "QWARTZ_LOG_FILE": folder.appending(path: "worker.log").path,
+            "QWARTZ_CHAT_LOG_FILE": folder.appending(path: "chat-worker.log").path,
+        ]
+        func settings() throws -> AppSettings {
+            AppSettings(defaults: try TestSupport.defaults(), environment: environment, tokenStore: MemoryTokenStore("hf_settings"))
+        }
+        let real = try settings()
+        let chat = try #require(real.chatWorkerConfiguration())
+        #expect(chat.role == .chat && chat.engine == .mlxlm)
+        #expect(chat.logFile?.path == folder.appending(path: "chat-worker.log").path)
+        #expect(chat.modelsDirectory?.path == folder.appending(path: "models").path)
+        #expect(chat.workerDirectory.path == TestSupport.workerDirectory.standardizedFileURL.path)
+        #expect(chat.token == nil)
+        let image = try #require(real.workerConfiguration())
+        #expect(image.role == .image && image.engine == .mflux && image.token == "hf_settings")
+        #expect(image.logFile?.path == folder.appending(path: "worker.log").path)
+
+        environment["QWARTZ_ENGINE"] = "fake"
+        #expect(try settings().chatWorkerConfiguration()?.engine == .fake)
+        #expect(try settings().workerConfiguration()?.engine == .fake)
+
+        // mlxlm runs only the chat role: it is never the image worker's engine.
+        environment["QWARTZ_ENGINE"] = "mlxlm"
+        #expect(try settings().effectiveEngine == .mflux)
+        let defaults = try TestSupport.defaults()
+        defaults.set("mlxlm", forKey: "workerEngine")
+        #expect(AppSettings(defaults: defaults, environment: [:]).engine == .mflux)
+
+        // The default log is only named here, never written.
+        #expect(AppSettings(defaults: try TestSupport.defaults(), environment: [:]).chatLogFile
+            == URL.libraryDirectory.appending(path: "Logs/Qwartz/chat-worker.log"))
+    }
+
     @Test func formsStartFromTheDefaults() throws {
         let settings = try settings(16)
         settings.defaultGenerateModel = "custom:mine"

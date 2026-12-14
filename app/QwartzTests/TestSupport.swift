@@ -71,6 +71,74 @@ enum TestSupport {
         )
     }
 
+    // MARK: The chat worker
+
+    /// A chat worker with the fake chat engine (`--role chat --engine fake`) on `models`, a temporary models folder:
+    /// never the user's. `stepDelay` is the pause per word.
+    static func fakeChatConfiguration(models: URL, stepDelay: Double = 0.005, logFile: URL? = nil) -> WorkerConfiguration {
+        WorkerConfiguration(
+            workerDirectory: workerDirectory,
+            role: .chat,
+            engine: .fake,
+            extraArguments: ["--fake-step-delay", String(stepDelay)],
+            logFile: logFile,
+            modelsDirectory: models,
+            readyTimeout: .seconds(30)
+        )
+    }
+
+    /// Stand-ins for the built-in chat models, as the hub helper installs them (worker/tests/conftest.py,
+    /// `make_builtin_chat_folder`): the folder name, the model type and a complete install record naming the
+    /// pinned repo, so the chat worker's scan finds them. Tiny shards, no real weights.
+    enum ChatFolder {
+        /// DeepSeek-V4 Qwen3.5 9B: thinking and tools, resident 6.1 GB, context 32768.
+        static let big = "deepseek-v4-qwen3.5-9b"
+        /// Phi-3.5 mini: neither thinking nor tools, context 4096.
+        static let small = "phi-3.5-mini"
+
+        struct Builtin {
+            let folder: String
+            let repo: String
+            let sha: String
+            let modelType: String
+        }
+
+        static let builtins: [String: Builtin] = [
+            big: Builtin(
+                folder: "DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit",
+                repo: "digiflow/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit",
+                sha: "6471ad9cbc5f4de34601d52380bfc0fabdfffc7f", modelType: "qwen3_5"),
+            small: Builtin(
+                folder: "phi_3_5_mini_instruct_4bit", repo: "tbhrc/phi_3_5_mini_instruct_4bit",
+                sha: "ba906a71b6d19447f5fc3c9bfcf115ba2e0f6fe6", modelType: "phi3"),
+        ]
+    }
+
+    /// An installed built-in chat model (`ChatFolder.big` or `.small`) in `root`: config.json, an index, two
+    /// 1000-byte shards and a complete `.qwartz-install.json`. Returns its folder.
+    @discardableResult
+    static func makeChatModelFolder(in root: URL, key: String) throws -> URL {
+        let builtin = try #require(ChatFolder.builtins[key], "not a built-in chat model: \(key)")
+        let folder = root.appending(path: builtin.folder, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let shards = (1...2).map { "model-0000\($0)-of-00002.safetensors" }
+        let config: [String: Any] = ["model_type": builtin.modelType, "quantization": ["group_size": 64, "bits": 4]]
+        let weightMap = Dictionary(uniqueKeysWithValues: shards.enumerated().map { ("layers.\($0.offset).weight", $0.element) })
+        let record: [String: Any] = [
+            "status": "complete", "repo": builtin.repo, "sha": builtin.sha, "kind": "chat", "base": builtin.modelType,
+            "include": [String](), "exclude": [String](), "files": [String: Any](), "pid": 4321,
+            "started": "2026-12-13T10:00:00Z", "finished": "2026-12-13T10:05:00Z",
+        ]
+        try JSONSerialization.data(withJSONObject: config).write(to: folder.appending(path: "config.json"))
+        try JSONSerialization.data(withJSONObject: ["metadata": [String: Any](), "weight_map": weightMap])
+            .write(to: folder.appending(path: "model.safetensors.index.json"))
+        try JSONSerialization.data(withJSONObject: record).write(to: folder.appending(path: ".qwartz-install.json"))
+        for shard in shards {
+            try Data(repeating: 0x77, count: 1000).write(to: folder.appending(path: shard))
+        }
+        return folder
+    }
+
     // MARK: The hub helper
 
     /// The recorded Hugging Face answers the hub helper's `--fake` reads.

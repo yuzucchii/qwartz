@@ -290,6 +290,26 @@ struct WorkerClientTests {
         #expect(kill(try StubEnvironment(in: folder).pid, 0) != 0, "the stub process is gone")
     }
 
+    @Test func aWorkerOfTheOtherRoleIsRefused() async throws {
+        var (configuration, folder) = try stubConfiguration()
+        configuration.role = .chat  // the stub always answers as the image worker
+        let client = WorkerClient(configuration: configuration)
+        await #expect(throws: WorkerError.unexpectedReply("ready from the image worker, not the chat worker")) {
+            try await client.start()
+        }
+        #expect(await client.state == .stopped && client.configuration.role == .chat)
+        #expect(kill(try StubEnvironment(in: folder).pid, 0) != 0, "the stub process is gone")
+
+        // An engine that can't run the role is refused before anything is launched.
+        let mismatched = WorkerConfiguration(workerDirectory: TestSupport.workerDirectory, role: .image, engine: .mlxlm)
+        #expect(mismatched.problem == "The mlxlm engine can't run the image worker.")
+        await #expect(throws: WorkerError.launchFailed("The mlxlm engine can't run the image worker.")) {
+            try await WorkerClient(configuration: mismatched).start()
+        }
+        #expect(WorkerConfiguration(workerDirectory: TestSupport.workerDirectory, role: .chat, engine: .mflux).problem != nil)
+        #expect(WorkerConfiguration(workerDirectory: TestSupport.workerDirectory, role: .chat, engine: .fake).problem == nil)
+    }
+
     @Test func nonWorkRequestsTimeOut() async throws {
         let (client, _) = try await startedStub()
         defer { Task { await client.stop() } }
