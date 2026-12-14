@@ -183,6 +183,12 @@ struct SettingsTests {
         let fake = AppSettings(defaults: try TestSupport.defaults(), environment: environment.merging(["QWARTZ_ENGINE": "fake"]) { $1 })
         #expect(fake.chatWorkerConfiguration()?.extraArguments == ["--fake-step-delay", "0.5"])
         #expect(AppSettings(defaults: try TestSupport.defaults(), environment: environment).chatWorkerConfiguration()?.extraArguments == [])
+        // The fake image engine's pause per step, the same way; mflux never gets it.
+        let image = environment.merging(["QWARTZ_FAKE_IMAGE_DELAY": "0.3"]) { $1 }
+        let fakeImage = AppSettings(defaults: try TestSupport.defaults(), environment: image.merging(["QWARTZ_ENGINE": "fake"]) { $1 })
+        #expect(fakeImage.workerConfiguration()?.extraArguments == ["--fake-step-delay", "0.3"])
+        #expect(fake.workerConfiguration()?.extraArguments == [])
+        #expect(AppSettings(defaults: try TestSupport.defaults(), environment: image).workerConfiguration()?.extraArguments == [])
     }
 
     @Test func formsStartFromTheDefaults() throws {

@@ -88,8 +88,10 @@ final class JobQueue {
     }
 
     enum Phase: Equatable {
-        /// A chat reply holds the GPU (`ComputeArbiter`); the job starts when it ends.
+        /// A chat reply holds the GPU (`ComputeArbiter`), or one still ends after Stop; the job starts when it ends.
         case waitingForChat
+        /// The chat worker unloads its model before the job's model loads (spec E).
+        case freeingChatMemory
         case waitingForWorker
         case downloading(bytes: Int64, total: Int64)
         case loadingModel
@@ -256,7 +258,7 @@ final class JobQueue {
                 return true
             }
             // The chat model leaves first when the memory rule says so (spec E); this waits for its `unloaded`.
-            await app.prepareForImage(job)
+            await app.prepareForImage(job) { [weak self] phase in self?.running?.phase = phase }
             try checkCancelled()
             running?.phase = .loadingModel
             // An idle unload may be running: wait for it, and honour a Cancel pressed meanwhile before loading.
@@ -336,6 +338,10 @@ final class JobQueue {
     /// so the model shows as cached (or, after a cancel, still not).
     private func download(_ job: Job, _ model: ModelInfo, with client: WorkerClient, app: AppModel) async throws -> Outcome {
         running?.phase = .downloading(bytes: 0, total: model.defaultCheckpoint?.bytes ?? 0)
+        // Downloads don't take the lease, so a chat holding it may be unloading the image model (`prepareForChat`):
+        // the worker takes one work command at a time.
+        await app.finishUnloading()
+        try checkCancelled()
         let request = try await client.send(.download(DownloadParams(model: model.key)))
         running?.workerRequest = request.id
         if cancelRequested { await client.cancelActiveWork() }

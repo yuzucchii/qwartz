@@ -495,14 +495,14 @@ final class AppModel {
         }
     }
 
-    /// Kills a chat worker that didn't unload or end its reply in time for an image job. It counts as stopped, not
-    /// crashed: the next message starts it again.
+    /// Kills a chat worker that didn't unload or end its reply in time (for an image job, an idle unload or Unload
+    /// Chat Model). It counts as stopped, not crashed: the next message starts it again.
     private func killChatWorker(_ client: WorkerClient) async {
         await client.forceStop()
         guard client === chatClient else { return }
         detachChat()
         chatWorkerState = .stopped
-        chatStatusNote = "The chat worker didn't answer in time, so Qwartz stopped it to run the image job. It starts again with the next message."
+        chatStatusNote = "The chat worker didn't answer in time, so Qwartz stopped it. It starts again with the next message."
     }
 
     /// Called when a chat reply starts or ends: the chat model's idle unload counts from the last call.
@@ -575,21 +575,25 @@ final class AppModel {
     }
 
     /// Whether two models' memory fits in `budget`. Compared in hundredths of a GB: the figures come to 0.1 GB, and
-    /// their sum in floating point can land a hair above a budget it equals (6.6 + 6.1 against 12.7).
+    /// a sum that equals the budget can land a hair above it in floating point (2.4 + 10.3 against 12.7).
     static func fits(_ first: Double, _ second: Double, in budget: Double) -> Bool {
         ((first + second) * 100).rounded() <= (budget * 100).rounded()
     }
 
     /// Called by an image job holding the lease, before its model loads. The chat model is unloaded when the rule
     /// is "Free it", or when the image's peak plus the chat model wouldn't fit; either way a reply still ending
-    /// stops first, so the two never compute at once.
-    func prepareForImage(_ job: JobQueue.Job) async {
-        await chatUnloading?.value
+    /// stops first, so the two never compute at once. `phase` hears what the job waits for meanwhile.
+    func prepareForImage(_ job: JobQueue.Job, phase: (JobQueue.Phase) -> Void = { _ in }) async {
+        if let chatUnloading {
+            phase(.freeingChatMemory)
+            await chatUnloading.value
+        }
         guard let client = chatClient, chatWorkerState.isRunning else { return }
         let chat = chatLoaded
         if let chat, settings.chatMemoryRule == .keepWhenFits,
             Self.fits(job.model.peakGb ?? 15, chat.residentGb, in: budgetGB)
         {
+            if await client.state != .idle { phase(.waitingForChat) }
             let settled = await settleChat(client, until: ContinuousClock.now + chatUnloadTimeout)
             if !settled { await killChatWorker(client) }
             return
@@ -599,6 +603,7 @@ final class AppModel {
             let state = await client.state
             if state == .idle || state == .starting { return }
         }
+        phase(.freeingChatMemory)
         await unloadChat(timeout: chatUnloadTimeout)
         if let chat, chatLoaded == nil, chatWorkerState.isRunning {
             chatStatusNote = "Unloaded \(chat.label) while images generate."
@@ -608,14 +613,34 @@ final class AppModel {
     /// Called by a chat holding the lease, before its model loads. An image model whose resident memory plus the
     /// chat model's wouldn't fit is unloaded first, even with image jobs queued (they wait for the lease), and the
     /// status bar says so. Z-Image stays beside the big chat model; Qwen-Image doesn't.
+    ///
+    /// A built-in download doesn't take the lease, and the image worker keeps its model loaded through it and can't
+    /// unload until it ends. So when the image model has to go, the chat waits for the download to finish (its
+    /// status line says so) rather than loading beside it (call). Cancelling the calling task (the chat's Stop)
+    /// ends the wait without unloading; the caller checks for cancellation afterwards.
     func prepareForChat(_ chat: ChatModelInfo) async {
         await finishUnloading()
-        guard let current = loaded, workerState == .idle,
+        guard arbiter.holder?.isChat == true, let current = loaded, workerState.isRunning,
             !Self.fits(model(current.key)?.residentGb ?? 10, chat.residentGb, in: budgetGB)
         else { return }
         let label = model(current.key)?.label ?? current.key
+        let note = "Waiting for the download to finish, then \(label) is unloaded to make room for \(chat.label)."
+        defer { if chatStatusNote == note { chatStatusNote = nil } }
+        while !(await imageWorkerIsIdle()) {
+            chatStatusNote = note
+            try? await Task.sleep(for: .milliseconds(50))
+            // Stopped, or the worker exited (its model went with it).
+            guard !Task.isCancelled, loaded == current, workerState.isRunning else { return }
+        }
         await unloadForChat()
         if loaded == nil { statusNote = "Unloaded \(label) to make room for \(chat.label)." }
+    }
+
+    /// Whether the image worker runs nothing: its client's own state, and `workerState`, which follows it a moment
+    /// later (`unloadForChat` reads that one).
+    private func imageWorkerIsIdle() async -> Bool {
+        guard let client else { return true }
+        return await client.state == .idle && workerState == .idle
     }
 
     /// The image model's `unload` for a chat: unlike `unload()` it runs while image jobs are queued, because none

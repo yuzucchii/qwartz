@@ -180,6 +180,7 @@ struct ProgressPanel: View {
     private var title: String {
         switch running.phase {
         case .waitingForChat: "Waiting for the chat reply to finish…"
+        case .freeingChatMemory: "Freeing the chat model's memory…"
         case .waitingForWorker: "Starting the worker…"
         case .downloading(let bytes, let total):
             "Downloading \(bytes.formatted(.byteCount(style: .file))) of \(total.formatted(.byteCount(style: .file)))"

@@ -412,6 +412,9 @@ The Mac has one GPU, and 16 GB doesn't hold a Qwen-Image job next to a chat mode
   - Z-Image (2.3 GB) plus the big chat model (about 5.3 GB) stays loaded; Qwen-Image (about 10 GB) is unloaded.
   - This unload must work while image jobs are queued. Today `AppModel.unload()` refuses then, so the arbiter
     gets its own path that only requires that no image job **holds the lease**.
+  - A built-in download doesn't take the lease, and the image worker keeps its model loaded through it. If the
+    image model has to go, the chat waits for the download to end (its status line says so), then unloads it;
+    a download waits for that unload before it starts **(call)**.
 - **The budget** is `max_recommended_working_set_size`: 12.7 GB here, reported by the image worker.
 - **The setting** "Chat model memory during image jobs" offers **Free it** (the default) or **Keep it when both
   fit**. Even when kept, chat and images never run at the same time.

@@ -214,11 +214,15 @@ final class AppSettings {
             baseEnvironment: environment)
     }
 
+    /// The image worker. With the fake engine, `QWARTZ_FAKE_IMAGE_DELAY` (tests) sets its pause per step.
     func workerConfiguration() -> WorkerConfiguration? {
         guard let workerDirectory else { return nil }
+        let engine = effectiveEngine
+        let delay = environment["QWARTZ_FAKE_IMAGE_DELAY"].flatMap { engine == .fake && !$0.isEmpty ? $0 : nil }
         // The Settings token reaches the image worker too, for built-in downloads (spec H).
         return WorkerConfiguration(
-            workerDirectory: workerDirectory, role: .image, engine: effectiveEngine, logFile: logFile,
+            workerDirectory: workerDirectory, role: .image, engine: engine,
+            extraArguments: delay.map { ["--fake-step-delay", $0] } ?? [], logFile: logFile,
             modelsDirectory: customModelsFolder, token: tokenStore.read())
     }
 

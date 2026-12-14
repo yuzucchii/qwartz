@@ -8,8 +8,9 @@ import Testing
 @MainActor
 @Suite(.timeLimit(.minutes(2)))
 struct AppFlowTests {
-    /// `chatStepDelay` sets the fake chat engine's pause per word (and per load and unload).
-    private func makeApp(models: URL? = nil, chatStepDelay: Double? = nil) throws -> (AppModel, URL) {
+    /// `chatStepDelay` sets the fake chat engine's pause per word (and per load and unload); `imageStepDelay` the fake
+    /// image engine's pause per step (a quarter of it per download chunk).
+    private func makeApp(models: URL? = nil, chatStepDelay: Double? = nil, imageStepDelay: Double? = nil) throws -> (AppModel, URL) {
         let output = try TestSupport.temporaryDirectory()
         let modelsFolder = try models ?? TestSupport.temporaryDirectory()
         let defaults = try TestSupport.defaults()
@@ -22,6 +23,7 @@ struct AppFlowTests {
             "QWARTZ_MODELS_DIR": modelsFolder.path,
         ]
         environment["QWARTZ_FAKE_CHAT_DELAY"] = chatStepDelay.map { String($0) }
+        environment["QWARTZ_FAKE_IMAGE_DELAY"] = imageStepDelay.map { String($0) }
         let settings = AppSettings(defaults: defaults, environment: environment, tokenStore: MemoryTokenStore())
         settings.outputFolderPath = output.path
         settings.lowRam = true
@@ -395,10 +397,12 @@ struct AppFlowTests {
     private static let small = TestSupport.ChatFolder.small
 
     /// An app whose models folder holds the built-in chat model `chat` (fake image and chat workers).
-    private func makeChatApp(_ chat: String = big, chatStepDelay: Double? = nil) throws -> (AppModel, URL, ChatModelInfo) {
+    private func makeChatApp(
+        _ chat: String = big, chatStepDelay: Double? = nil, imageStepDelay: Double? = nil
+    ) throws -> (AppModel, URL, ChatModelInfo) {
         let models = try TestSupport.temporaryDirectory()
         let folder = try TestSupport.makeChatModelFolder(in: models, key: chat)
-        let (app, output) = try makeApp(models: models, chatStepDelay: chatStepDelay)
+        let (app, output) = try makeApp(models: models, chatStepDelay: chatStepDelay, imageStepDelay: imageStepDelay)
         return (app, output, TestSupport.chatModel(chat, path: folder))
     }
 
@@ -500,6 +504,97 @@ struct AppFlowTests {
         await stopBoth(app)
     }
 
+    /// A built-in download doesn't take the lease, and the image worker keeps its model loaded through it. A chat that
+    /// needs Qwen-Image's memory waits for the download to end, saying so in its status line, then unloads Qwen; the
+    /// download finishes normally. Stop (cancelling the chat's task) ends the wait without unloading anything.
+    @Test func chatLoadWaitsForADownloadBeforeUnloadingQwen() async throws {
+        let (app, output, chat) = try makeChatApp(imageStepDelay: 0.4)  // a download takes 2 s
+        await app.startWorker()
+        let qwen = try #require(app.model("qwen-image-2.1-turbo"))
+        app.queue.enqueue([try job(app, model: qwen.key, steps: 2, name: "q.png", output: output)])
+        #expect(await TestSupport.eventually { app.queue.results.count == 1 && !app.queue.isWorking })
+        #expect(app.loaded?.key == qwen.key)
+        var outcomes: [String: JobQueue.Outcome] = [:]
+        func download(_ key: String) throws {
+            let model = try #require(app.model(key))
+            #expect(model.defaultCheckpoint?.cached == false)
+            app.queue.enqueue([JobQueue.Job(model: model, lowRam: true, work: .download(model: model))]) { _, outcome in
+                outcomes[key] = outcome
+            }
+        }
+        let waiting = "Waiting for the download to finish, then \(qwen.label) is unloaded to make room for \(chat.label)."
+
+        // Stop during the wait: Qwen stays, and the note goes.
+        try download("z-image-turbo")
+        #expect(await TestSupport.eventually { app.workerState == .loading })
+        let lease = try await app.arbiter.acquire(.chat(UUID()))
+        let stopped = Task { await app.prepareForChat(chat) }
+        #expect(await TestSupport.eventually { app.chatStatusNote == waiting })
+        stopped.cancel()
+        await stopped.value
+        #expect(app.loaded?.key == qwen.key && app.chatStatusNote == nil && app.statusNote == nil)
+        #expect(await TestSupport.eventually { outcomes["z-image-turbo"] != nil && !app.queue.isWorking })
+
+        // The wait runs to the end of the download, then Qwen is unloaded.
+        try download("qwen-image-2.1")
+        #expect(await TestSupport.eventually { app.workerState == .loading })
+        let prepare = Task { await app.prepareForChat(chat) }
+        #expect(await TestSupport.eventually { app.chatStatusNote == waiting })
+        #expect(app.loaded?.key == qwen.key, "Qwen stays loaded while the download runs")
+        await prepare.value
+        #expect(app.loaded == nil && app.chatStatusNote == nil)
+        #expect(app.statusNote == "Unloaded \(qwen.label) to make room for \(chat.label).")
+        #expect(await TestSupport.eventually { outcomes.count == 2 })
+        for (key, outcome) in outcomes {
+            guard case .finished = outcome else { Issue.record("\(key): \(outcome)"); continue }
+        }
+        #expect(app.queue.message == nil)
+        try await app.ensureChatLoaded(chat)
+        #expect(app.chatLoaded?.key == chat.key)
+        lease.release()
+        await stopBoth(app)
+    }
+
+    /// While an image job deals with the chat worker it says so, not "Starting the worker…": a kept chat model's reply
+    /// still ending shows "Waiting for the chat reply to finish…", and freeing the chat model has its own phase.
+    @Test func imageJobSaysWhatItWaitsForOnTheChat() async throws {
+        let (app, output, chat) = try makeChatApp(Self.small, chatStepDelay: 0.5)
+        app.settings.chatMemoryRule = .keepWhenFits
+        await app.startWorker()
+        try await app.ensureChatLoaded(chat)
+        // A reply sent outside the lease (one still ending after Stop) keeps the chat worker busy, 0.5 s a word.
+        let client = try #require(app.chatClient)
+        let reply = try await client.send(
+            .chat(ChatParams(
+                model: chat.key, messages: [ChatMessagePayload(role: .user, content: "tell me a long story")], tools: nil,
+                think: false, sampling: nil, maxTokens: 512, contextLimit: 4096, cacheKey: nil)))
+        app.queue.enqueue([try job(app, model: "z-image-turbo", steps: 2, name: "z.png", output: output)])
+        #expect(await TestSupport.eventually { if case .waitingForChat = app.queue.running?.phase { true } else { false } })
+        #expect(await TestSupport.eventually { app.queue.results.count == 1 && !app.queue.isWorking })
+        #expect(app.chatLoaded?.key == Self.small, "kept: Z-Image's peak and Phi fit")
+        for try await _ in reply.events {}
+
+        app.settings.chatMemoryRule = .free
+        app.queue.enqueue([try job(app, model: "z-image-turbo", steps: 2, name: "z2.png", output: output)])
+        #expect(await TestSupport.eventually { if case .freeingChatMemory = app.queue.running?.phase { true } else { false } })
+        #expect(await TestSupport.eventually { app.queue.results.count == 2 && !app.queue.isWorking })
+        #expect(app.chatLoaded == nil && app.queue.message == nil)
+        await stopBoth(app)
+    }
+
+    /// The memory rule compares to a hundredth of a GB. Z-Image's 6.6 GB peak plus the big chat model's 6.1 GB fills
+    /// the 12.7 GB budget exactly and fits; so does 2.4 + 10.3, whose floating-point sum lands a hair above 12.7.
+    @Test func memoryFitsToAHundredthOfAGB() {
+        #expect(AppModel.fits(6.6, 6.1, in: 12.7))
+        #expect(AppModel.fits(2.3, 6.1, in: 12.7), "Z-Image resident beside the big chat model")
+        let (small, large) = (2.4, 10.3)
+        #expect(small + large > 12.7, "the floating-point sum")
+        #expect(AppModel.fits(small, large, in: 12.7))
+        #expect(!AppModel.fits(15, 6.1, in: 12.7), "Qwen-Image's peak beside the big chat model")
+        #expect(!AppModel.fits(10, 6.1, in: 12.7), "Qwen-Image resident beside it")
+        #expect(!AppModel.fits(6.6, 6.2, in: 12.7))
+    }
+
     /// A chat worker that can't answer `unload` (here a reply sent outside the lease keeps it busy, 5 s a word) is
     /// killed when the time limit passes, and the image job runs anyway. The next message starts it again.
     @Test func unloadTimeoutKillsChatWorkerAndJobRuns() async throws {
@@ -597,25 +692,48 @@ struct AppFlowTests {
         #expect(outcomes.count == 6 && outcomes.values.allSatisfy { $0.count == 1 }, "one outcome per job")
     }
 
-    /// Idle unload frees the chat model on its own clock, never while a chat holds the lease, and never when set
-    /// to 0.
+    /// Idle unload frees each worker's model on its own clock: image jobs don't keep the chat model loaded, and the
+    /// chat's use doesn't keep the image model loaded. Never while a chat holds the lease, and never when set to 0.
     @Test func chatIdleUnloadHasItsOwnClock() async throws {
-        let (app, _, chat) = try makeChatApp(Self.small)
+        let (app, output, chat) = try makeChatApp(Self.small)
+        app.settings.chatMemoryRule = .keepWhenFits  // Phi stays loaded through a Z-Image job
         try await app.ensureChatLoaded(chat)
         #expect(app.chatWorkerState.isRunning && app.workerState == .stopped, "the chat worker starts on its own")
-        #expect(await app.unloadChatIfIdle(now: .now.addingTimeInterval(5 * 60)) == false, "not idle long enough")
+        let chatUsed = app.chatLastActivity
+        #expect(await app.unloadChatIfIdle(now: chatUsed.addingTimeInterval(5 * 60)) == false, "not idle long enough")
         let lease = try await app.arbiter.acquire(.chat(UUID()))
-        #expect(await app.unloadChatIfIdle(now: .now.addingTimeInterval(60 * 60)) == false, "a chat holds the lease")
+        #expect(await app.unloadChatIfIdle(now: chatUsed.addingTimeInterval(60 * 60)) == false, "a chat holds the lease")
         lease.release()
         app.settings.idleUnloadMinutes = 0
-        #expect(await app.unloadChatIfIdle(now: .now.addingTimeInterval(60 * 60)) == false, "0 means never")
+        #expect(await app.unloadChatIfIdle(now: chatUsed.addingTimeInterval(60 * 60)) == false, "0 means never")
         app.settings.idleUnloadMinutes = 10
-        #expect(await app.unloadChatIfIdle(now: .now.addingTimeInterval(11 * 60)))
+
+        // An image job after the chat's last use leaves the chat's clock alone, and so does one 8 minutes later.
+        await app.startWorker()
+        app.queue.enqueue([try job(app, model: "z-image-turbo", steps: 2, name: "z.png", output: output)])
+        #expect(await TestSupport.eventually { app.queue.results.count == 1 && !app.queue.isWorking })
+        #expect(app.loaded?.key == "z-image-turbo" && app.chatLoaded?.key == Self.small)
+        #expect(app.lastActivity > chatUsed && app.chatLastActivity == chatUsed)
+        app.noteActivity(chatUsed.addingTimeInterval(8 * 60))
+        #expect(app.chatLastActivity == chatUsed)
+        let later = chatUsed.addingTimeInterval(11 * 60)
+        #expect(await app.unloadIfIdle(now: later) == false, "the image model was used 3 minutes before")
+        #expect(await app.unloadChatIfIdle(now: later), "the chat model 11 minutes before")
         #expect(app.chatLoaded == nil && app.chatWorkerState.isRunning, "the worker stays up without its model")
         #expect(app.chatStatusNote == "Unloaded Phi-3.5 mini after 10 minutes idle to free memory.")
-        #expect(await app.unloadChatIfIdle(now: .now.addingTimeInterval(30 * 60)) == false, "nothing left to unload")
+        #expect(app.loaded?.key == "z-image-turbo" && app.statusNote == nil)
+        #expect(await app.unloadChatIfIdle(now: later.addingTimeInterval(30 * 60)) == false, "nothing left to unload")
+
+        // The chat's use leaves the image model's clock alone.
+        let imageUsed = app.lastActivity
         try await app.ensureChatLoaded(chat)
         #expect(app.chatLoaded?.key == Self.small && app.chatStatusNote == nil)
+        app.noteChatActivity(imageUsed.addingTimeInterval(8 * 60))
+        #expect(app.lastActivity == imageUsed)
+        let after = imageUsed.addingTimeInterval(11 * 60)
+        #expect(await app.unloadChatIfIdle(now: after) == false, "the chat model was used 3 minutes before")
+        #expect(await app.unloadIfIdle(now: after), "the image model 11 minutes before")
+        #expect(app.loaded == nil && app.chatLoaded?.key == Self.small)
         await stopBoth(app)
     }
 
