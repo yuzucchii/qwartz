@@ -11,8 +11,8 @@ import Observation
 ///    user's jobs) or with the reason it can't, then goes back to 1 for the model to answer.
 ///
 /// A chat worker crash restarts the worker once per turn; a prompt over the context cap leaves the oldest messages out
-/// once. Stop ends the reply (the lease goes at once), cancels the chat's image jobs and doesn't continue. One turn
-/// runs at a time.
+/// once; a model that keeps calling after the limit is refused twice, then the turn ends with an error. Stop ends the
+/// reply (the lease goes at once), cancels the chat's image jobs and doesn't continue. One turn runs at a time.
 @MainActor
 @Observable
 final class ChatModel {
@@ -59,6 +59,10 @@ final class ChatModel {
         "You are running locally in Qwartz, an image-generation app on the user's Mac. Answer the user's questions directly."
     static let leftOutNote = "Older messages were left out to fit."
     static let limitText = "Limit reached: at most 4 images per message. Tell the user what you made."
+    /// Calls refused for the limit before the turn ends: a model that keeps calling would otherwise never stop.
+    static let maxRefusals = 2
+    static let keptCallingText =
+        "The model kept asking for images after the limit of 4 per message, so Qwartz stopped it. Retry, or send a new message."
     static func unreadableText(_ reason: String) -> String {
         "Couldn't read that tool call (\(reason)). Call generate_image again with a prompt."
     }
@@ -91,6 +95,8 @@ final class ChatModel {
         var restarted = false
         /// The one retry after `context_full`.
         var leftOut = false
+        /// Calls answered with the limit text in this run (`maxRefusals`).
+        var refusals = 0
 
         init(chatID: UUID, turnID: UUID) {
             self.chatID = chatID
@@ -255,6 +261,8 @@ final class ChatModel {
                     store.delete(reply)  // it starts over
                     run.reply = nil
                 }
+                // Stopped: no restart. The next message restarts the crashed worker.
+                guard !run.stopped, let app else { return }
                 guard !run.restarted else {
                     showError(
                         "\(summary) The chat worker stopped twice while answering this message. Restart it, then Retry.",
@@ -262,7 +270,9 @@ final class ChatModel {
                     return
                 }
                 run.restarted = true
-                await app?.restartChatWorker()
+                // In a task of its own, like the other worker calls: Stop cancels the turn's task, and a start cut
+                // short would leave the new worker starting for good.
+                await Task { @MainActor in await app.restartChatWorker() }.value
             case .contextFull(let failure):
                 if let reply = run.reply, reply.text.isEmpty, (reply.reasoning ?? "").isEmpty, reply.toolCalls.isEmpty {
                     store.delete(reply)
@@ -281,7 +291,13 @@ final class ChatModel {
                 run.reply = nil
                 guard !requests.isEmpty else { return }
                 for request in requests {
+                    if Self.toolCallsUsed(in: chat) >= Self.maxToolCalls { run.refusals += 1 }
                     guard await answer(request, in: chat, turnID: run.turnID) else { return }
+                }
+                // Tools stay in the request after the limit (spec F), so a model may keep calling: end it here.
+                guard run.refusals < Self.maxRefusals else {
+                    showError(Self.keptCallingText, in: chat, run: run)
+                    return
                 }
             }
         }
@@ -316,11 +332,13 @@ final class ChatModel {
             if !app.chatWorkerState.isRunning { setPhase(.startingWorker) }
             let client = try await Self.shielded { try await app.ensureChatWorker() }
             guard !run.stopped else { return .stopped }
-            // A reply cancelled by an earlier Stop may still be ending.
-            guard await app.settleChatWorker() else {
+            // A reply cancelled by an earlier Stop may still be ending. Stop meanwhile cancels it and ends the wait.
+            run.client = client
+            let settled = await app.settleChatWorker()
+            guard !run.stopped else { return .stopped }
+            guard settled else {
                 return .failed("The chat worker is still busy with an earlier reply. Restart it, then Retry.")
             }
-            run.client = client
             if app.chatLoaded?.key != model.key { setPhase(.loadingModel) }
             try await Self.shielded { try await app.ensureChatLoaded(model) }
             guard !run.stopped else { return .stopped }
@@ -393,7 +411,7 @@ final class ChatModel {
                 message.text += text
                 setPhase(.answering)
             case .toolCall(let callID, let name, let arguments):
-                let call = ToolCallPayload(id: callID, name: name, arguments: arguments)
+                let call = ToolCallPayload(id: Self.uniqueCallID(callID, in: chat), name: name, arguments: arguments)
                 reply().toolCalls.append(call)
                 requests.append(.call(call))
             case .toolCallError(let raw, let reason):
@@ -443,6 +461,16 @@ final class ChatModel {
     }
 
     // MARK: Tools
+
+    /// The id a call is kept under. The worker's ids are unique only within its session (each counts from `call_1`),
+    /// and a chat outlives sessions (a relaunch, a crash restart): an id the chat already holds gets a suffix, so each
+    /// result pairs with its own call. The tool message and the next request carry the same id.
+    static func uniqueCallID(_ id: String, in chat: ChatThread) -> String {
+        let taken = Set(chat.transcript.flatMap { $0.toolCalls.map(\.id) + [$0.toolCallID].compactMap { $0 } })
+        var unique = id
+        while taken.contains(unique) { unique = "\(id)_\(UUID().uuidString.prefix(8).lowercased())" }
+        return unique
+    }
 
     /// How many tool calls the last user message has used: the tool results after it. Images already made stay
     /// counted through a Retry.
@@ -655,8 +683,6 @@ final class ChatModel {
             }
         }
         let lastUser = sent.lastIndex { $0.kind == .user } ?? -1
-        let results = Dictionary(
-            sent.compactMap { message in message.toolCallID.map { ($0, message) } }, uniquingKeysWith: { first, _ in first })
 
         var payload: [ChatMessagePayload] = []
         let system = thread.systemPrompt == defaultSystemPrompt && !(model.tools && thread.imageTool)
@@ -676,7 +702,12 @@ final class ChatModel {
                         role: .assistant, content: message.text, reasoningContent: reasoning,
                         toolCalls: calls.isEmpty ? nil : calls))
             case .assistant:
-                let lines = message.toolCalls.map { foldedLine($0, result: results[$0.id]) }
+                // A call's result is among the tool messages right after its reply. Ids alone can repeat in chats
+                // saved before `uniqueCallID`, so whatever pairs calls with results (the tool cards too) looks there.
+                let following = sent[(index + 1)...].prefix { $0.kind == .tool }
+                let lines = message.toolCalls.map { call in
+                    foldedLine(call, result: following.first { $0.toolCallID == call.id })
+                }
                 let text = ([message.text].filter { !$0.isEmpty } + lines).joined(separator: "\n")
                 if let previous = payload.last, previous.role == .assistant {
                     payload[payload.count - 1].content = [previous.content, text].filter { !$0.isEmpty }.joined(separator: "\n\n")

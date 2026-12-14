@@ -300,6 +300,19 @@ class TestChat:
         assert "".join(deltas(events, "answer")) == f"Here is what I made: {result[:60]}"
         assert events[-1]["finish_reason"] == "stop"
 
+    def test_nonstop_calls_again_after_a_tool_result(self, chat_worker, models_dir):
+        loaded(chat_worker, models_dir, BIG)
+        ask = user("nonstop: a lighthouse")
+        call = {"id": "call_1", "name": "generate_image", "arguments": {"prompt": "a lighthouse"}}
+        result = {"role": "tool", "tool_call_id": "call_1", "content": '{"ok":false,"error":"Limit reached."}'}
+        events = chat(chat_worker, BIG, ask, {"role": "assistant", "content": "", "tool_calls": [call]}, result, tools=TOOLS)
+        calls = [(e["name"], e["arguments"]) for e in events if e["event"] == "tool_call"]
+        assert calls == [("generate_image", {"prompt": "nonstop: a lighthouse"})]
+        assert events[-1]["finish_reason"] == "tool_calls"
+        # Without tools it answers, as any model does.
+        events = chat(chat_worker, BIG, ask, {"role": "assistant", "content": "", "tool_calls": [call]}, result)
+        assert "tool_call" not in kinds(events) and events[-1]["finish_reason"] == "stop"
+
     def test_badcall_gives_tool_call_error(self, chat_worker, models_dir):
         loaded(chat_worker, models_dir, BIG)
         events = chat(chat_worker, BIG, user("badcall: draw a cat"), tools=TOOLS)

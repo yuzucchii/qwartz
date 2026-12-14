@@ -313,7 +313,7 @@ Events, in order:
 |---|---|---|
 | `prompt_progress` | `done`, `total` | prefill progress in tokens, counting only the part of the prompt that isn't in the prompt cache. It starts at 0 and ends at `done == total`. mlx-lm reports every 2048 tokens |
 | `chat_delta` | `channel` (`reasoning` or `answer`), `text` | the reply as it is generated. A channel's texts, joined, are that channel's full text, less the whitespace at its very start and end (models write `\n</think>\n\n` around the switch; whitespace where the other channel cut in is kept). The think markers never appear in it, and neither does tool-call markup outside the reasoning (inside it, markers are plain reasoning text; see Reasoning below) |
-| `tool_call` | `call_id`, `name`, `arguments` (object) | a tool call that parsed. `call_id` is unique within the worker session; the app uses it as the call's `id` and as the result's `tool_call_id` |
+| `tool_call` | `call_id`, `name`, `arguments` (object) | a tool call that parsed. `call_id` is unique within the worker session only; the app uses it as the call's `id` and as the result's `tool_call_id`, with a suffix added when the chat already holds that id (a chat outlives worker sessions, which all count from `call_1`) |
 | `tool_call_error` | `raw`, `reason` | a tool call that didn't parse: `raw` is the model's text from the start marker on, `reason` is the parser's message |
 | `chat_done` | `finish_reason`, `prompt_tokens`, `generation_tokens`, `prompt_tps`, `generation_tps`, `peak_memory` | terminal. The counts are ints. The speeds (tokens per second) and `peak_memory` (GB, `mx.get_peak_memory()`) are numbers, or null when there is nothing to measure |
 
@@ -359,10 +359,11 @@ It is deterministic, and the app's tests rely on these rules:
 - **Tokens** are the whitespace-separated words of all messages' `content`. More than `context_limit` gets `context_full` with those counts, before any `prompt_progress`.
 - **Prefill:** two `prompt_progress` events, half and then all.
 - **Reasoning:** with `think`, on a model that thinks (`chat_models[].thinking`), the reasoning "Thinking about it." comes first.
-- **Tool calls:** only when `tools` are given and the **last message is a `user` message**:
+- **Tool calls:** only when `tools` are given and the **last message is a `user` message** (but see `nonstop`):
   - `badcall` in it gives `tool_call_error` with `raw: "<tool_call>oops"` and `reason: "No function provided."`;
   - otherwise `draw` or `image` in it (in any case) gives `tool_call` with `call_id` `"call_<n>"` (counting from 1 in each worker session), `name: "generate_image"` and `arguments: {"prompt": <the message text>}`;
-  - either way the turn ends with `finish_reason: "tool_calls"`. A tool result never triggers another call, so agent tests don't run to the 4-call limit.
+  - either way the turn ends with `finish_reason: "tool_calls"`. A tool result never triggers another call, so agent tests don't run to the 4-call limit;
+  - except with `nonstop` in the last `user` message: then a request whose last message is a `tool` message gets that call again (prompt: the user message), so the app's tests can reach the limit with a model that keeps calling.
 - **Answer:** after a `tool` message, "Here is what I made: <the first 60 characters of its content>"; otherwise "You said: <the last user message>".
 - **Streaming:** each word is one `chat_delta` (carrying the whitespace before it, so a channel's texts joined are its text), `--fake-step-delay` seconds apart. Cancel is checked between words.
 - **Length:** each word, and a tool call, is one generated token. `max_tokens` ends the reply with `length`; a tool call it reaches is dropped, with no `tool_call_error`.

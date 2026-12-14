@@ -399,7 +399,9 @@ final class AppModel {
         let client = WorkerClient(configuration: configuration)
         attachChat(client)
         do {
-            chatReady = try await client.start()
+            // Runs to `ready` even if the caller is cancelled meanwhile: a start cut short leaves the worker running
+            // but `starting` for good, which every later message would wait on.
+            chatReady = try await Task { try await client.start() }.value
         } catch {
             chatLaunchProblem = error.localizedDescription
         }
@@ -484,7 +486,7 @@ final class AppModel {
     }
 
     /// Waits until the chat worker is idle, cancelling what it runs. True when it is idle or has exited, false if
-    /// it is still busy at `deadline`.
+    /// it is still busy at `deadline` or the calling task was cancelled (the sleep can't wait in a cancelled task).
     private func settleChat(_ client: WorkerClient, until deadline: ContinuousClock.Instant) async -> Bool {
         var cancelled = false
         while true {
@@ -494,7 +496,7 @@ final class AppModel {
                 await client.cancelActiveWork()
                 cancelled = true
             }
-            guard ContinuousClock.now < deadline else { return false }
+            guard ContinuousClock.now < deadline, !Task.isCancelled else { return false }
             try? await Task.sleep(for: .milliseconds(20))
         }
     }

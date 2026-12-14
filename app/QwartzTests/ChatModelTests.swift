@@ -171,6 +171,44 @@ struct ChatModelTests {
         await stopBoth(app)
     }
 
+    /// A model that keeps calling after the limit ("nonstop" in the fake): two calls are refused, then the turn ends
+    /// with an error on the reply, for Retry.
+    @Test func callsAfterTheLimitEndTheTurn() async throws {
+        let (app, _) = try await makeApp()
+        let chat = app.chat.newChat(modelKey: Self.big)
+        await app.chat.send("nonstop: draw a cat", in: chat)
+        var expected: [ChatRole?] = [.user]
+        for _ in 1...6 { expected += [.assistant, .tool] }
+        expected.append(.assistant)
+        #expect(roles(chat) == expected)
+        let results = chat.transcript.filter { $0.kind == .tool }.map(\.text)
+        #expect(results.prefix(4).allSatisfy { $0.contains("isn't downloaded yet") }, "four calls answered")
+        #expect(Array(results.suffix(2)) == [ChatModel.limitText, ChatModel.limitText])
+        let last = try #require(chat.transcript.last)
+        #expect(last.error == ChatModel.keptCallingText && last.toolCalls.isEmpty)
+        #expect(app.chat.turn == nil && app.arbiter.holder == nil)
+        #expect(ChatModel.payload(for: TestSupport.chatModel(Self.big), thread: chat).last?.role == .tool, "the error isn't sent")
+        await stopBoth(app)
+    }
+
+    /// The worker numbers tool calls per session (`call_1`, …), and a chat outlives sessions: a call whose id the
+    /// chat already holds gets a new one, and its result carries that one too.
+    @Test func toolCallIDsStayUniqueAcrossWorkerSessions() async throws {
+        let (app, _) = try await makeApp()
+        let chat = app.chat.newChat(modelKey: Self.big)
+        await app.chat.send("draw a cat", in: chat)
+        await app.restartChatWorker()  // a new session counts from call_1 again
+        await app.chat.send("draw a dog", in: chat)
+        #expect(roles(chat) == [.user, .assistant, .tool, .assistant, .user, .assistant, .tool, .assistant])
+        let transcript = chat.transcript
+        let first = try #require(transcript[1].toolCalls.first)
+        let second = try #require(transcript[5].toolCalls.first)
+        #expect(first.id == "call_1" && second.id != first.id && second.id.hasPrefix("call_1_"))
+        #expect(transcript[2].toolCallID == first.id && transcript[6].toolCallID == second.id)
+        #expect(transcript[7].error == nil)
+        await stopBoth(app)
+    }
+
     /// "badcall": the reply ends with a tool call that didn't parse; the tool result explains it, nothing runs, and the
     /// continuation answers from that result.
     @Test func badcallBecomesToolResult() async throws {
@@ -305,6 +343,38 @@ struct ChatModelTests {
         await stopBoth(app)
     }
 
+    /// Stop while the chat worker restarts after a crash: the restart still runs to `ready` (a start cut short would
+    /// leave the new worker starting for good), so the next message answers.
+    @Test func stopDuringCrashRestartLeavesAWorkingWorker() async throws {
+        let (app, _) = try await makeApp(chatDelay: 0.1)
+        app.chatUnloadTimeout = .milliseconds(500)
+        let chat = app.chat.newChat(modelKey: Self.big)
+        let sending = Task { await app.chat.send("tell me about lighthouses on the coast at night", in: chat) }
+        #expect(await TestSupport.eventually { replyStreaming(chat) })
+        let crashed = try #require(app.chatClient)
+        await crashed.sendSignal(SIGKILL)
+        // The restart's new worker, before it has said ready.
+        var starting = false
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !starting, ContinuousClock.now < deadline {
+            if let client = app.chatClient, client !== crashed, await client.state == .starting {
+                starting = true
+            } else {
+                try await Task.sleep(for: .milliseconds(1))
+            }
+        }
+        try #require(starting)
+        app.chat.stop(chat)
+        await sending.value
+        #expect(app.chat.turn == nil && app.arbiter.holder == nil)
+        #expect(roles(chat) == [.user], "the crashed reply went, and Stop didn't continue")
+        #expect(await TestSupport.eventually { app.chatWorkerState == .idle }, "the new worker said ready")
+
+        await app.chat.send("are you back?", in: chat)
+        #expect(lastReply(chat)?.text == "You said: are you back?" && lastReply(chat)?.error == nil)
+        await stopBoth(app)
+    }
+
     /// A chat worker crash in the middle of a reply never touches the image queue: the user's batch, waiting for the
     /// reply's lease, carries on, and the chat restarts and answers.
     @Test func chatWorkerCrashLeavesImageQueueIntact() async throws {
@@ -427,6 +497,34 @@ struct ChatModelTests {
         let full = ChatModel.payload(for: TestSupport.chatModel(Self.big), thread: chat)
         #expect(full.map(\.role) == [.system, .user, .assistant, .tool, .assistant, .assistant, .tool, .user])
         #expect(full[0].content == ChatModel.defaultSystemPrompt)
+    }
+
+    /// Ids repeat in chats saved before they were made unique (each worker session counts from `call_1`): each folded
+    /// line takes the result that follows its own call.
+    @Test func phiFoldPairsRepeatedCallIDsWithTheirOwnResults() throws {
+        let store = ChatStore.inMemory()
+        let chat = ChatThread(modelKey: Self.small, think: true, imageTool: true, systemPrompt: ChatModel.defaultSystemPrompt)
+        store.insert(chat)
+        func turn(_ ask: String, prompt: String, result: String) {
+            let id = UUID()
+            store.append(ChatMessage(role: .user, text: ask, turnID: id), to: chat)
+            let calling = ChatMessage(role: .assistant, text: "", turnID: id)
+            calling.toolCalls = [ToolCallPayload(id: "call_1", name: "generate_image", arguments: ["prompt": .string(prompt)])]
+            store.append(calling, to: chat)
+            let tool = ChatMessage(role: .tool, text: result, turnID: id)
+            tool.toolCallID = "call_1"
+            store.append(tool, to: chat)
+            store.append(ChatMessage(role: .assistant, text: "Done.", turnID: id), to: chat)
+        }
+        turn("draw a cat", prompt: "a cat", result: ImageTool.failureText("It broke."))
+        turn(
+            "draw a dog", prompt: "a dog",
+            result: ImageTool.resultText(
+                model: "z-image-turbo", images: [.init(file: "dog.png", width: 1024, height: 1024, seed: 1)], seconds: 6))
+        let sent = ChatModel.payload(for: TestSupport.chatModel(Self.small), thread: chat)
+        #expect(sent.map(\.role) == [.system, .user, .assistant, .user, .assistant])
+        #expect(sent[2].content == "Couldn't make an image: a cat (It broke.)\n\nDone.")
+        #expect(sent[4].content == "Made an image: a dog (dog.png)\n\nDone.")
     }
 
     /// Reasoning goes back only for the replies after the last user message (the current tool loop), and only to a

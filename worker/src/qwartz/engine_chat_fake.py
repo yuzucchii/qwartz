@@ -6,7 +6,8 @@ Its replies are deterministic, and the app's tests rely on them (docs/PROTOCOL.m
 - with `think`, on a model that thinks, the reasoning "Thinking about it." comes first;
 - with `tools`, when the last message is a user message: "badcall" in it gives a `tool_call_error`, else "draw" or
   "image" in it (in any case) gives a `generate_image` call with the message as its prompt; the turn then ends
-  with `tool_calls`;
+  with `tool_calls`; with "nonstop" in the last user message, a request ending in a tool message gets the call
+  again (a model that never stops calling, for the app's tool-limit tests);
 - otherwise the answer is "Here is what I made: <the first 60 characters>" after a tool message, and else
   "You said: <the last user message>";
 - each word is one `chat_delta` (a tool call counts as one token), `step_delay` seconds apart, with cancel
@@ -136,10 +137,12 @@ class FakeChatEngine(ChatEngine):
                 return [*steps, ("tool_call_error",)]
             if "draw" in text or "image" in text:
                 return [*steps, ("tool_call", {"prompt": last.content})]
+        said = next((m.content for m in reversed(params.messages) if m.role == "user"), "")
+        if params.tools and last.role == "tool" and "nonstop" in said.lower():
+            return [*steps, ("tool_call", {"prompt": said})]
         if last.role == "tool":
             answer = f"Here is what I made: {last.content[:RESULT_PREVIEW]}"
         else:
-            said = next((m.content for m in reversed(params.messages) if m.role == "user"), "")
             answer = f"You said: {said}"
         return [*steps, *(("delta", "answer", word) for word in _words(answer))]
 
