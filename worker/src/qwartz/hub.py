@@ -333,22 +333,37 @@ def is_repo_id(text: str) -> bool:
 
 def folder_name_for(repo: str, models_dir: Path, sha: str | None = None, name: str | None = None) -> str:
     """The folder a repo installs to in `models_dir`: `name` (by default the repo's name), or `<name>--<author>`
-    when a folder of that name already holds another repo. Its complete-or-not install record decides; without one,
-    a commit `hf download` recorded (`.cache/huggingface`) that isn't `sha` means another repo. A folder with neither
-    is taken to hold this one, so install then reports it as already installed."""
+    when another repo has taken the name (PROTOCOL, install, Arguments).
+
+    A folder of that name decides first: its complete-or-not install record; without one, a commit `hf download`
+    recorded (`.cache/huggingface`) that isn't `sha` means another repo. A folder with neither is taken to hold this
+    one, so install then reports it as already installed. Without such a folder, `.installing-<name>` decides: only a
+    paused install of this repo (at any commit, so install can resume it or refuse it) leaves the name free. One of
+    another repo, one without a readable record and anything that isn't a folder take it."""
     author, repo_name = repo.split("/", 1)
     name = name or repo_name
     existing = models_dir / name
-    if not os.path.lexists(existing):
+    if os.path.lexists(existing):
+        record = catalog.read_install_record(existing)
+        if record is not None:
+            same = _names_repo(record, repo)
+        else:
+            commit = catalog.download_commit(existing)
+            same = commit is None or sha is None or commit == sha
+        return name if same else f"{name}--{author}"
+    staging = models_dir / f"{STAGING_PREFIX}{name}"
+    if not os.path.lexists(staging):
         return name
-    record = catalog.read_install_record(existing)
-    if record is not None:
-        recorded = record.get("repo")
-        same = isinstance(recorded, str) and recorded.casefold() == repo.casefold()
-    else:
-        commit = catalog.download_commit(existing)
-        same = commit is None or sha is None or commit == sha
-    return name if same else f"{name}--{author}"
+    if staging.is_symlink() or not staging.is_dir():
+        return f"{name}--{author}"
+    record = catalog.read_install_record(staging)
+    return name if record is not None and _names_repo(record, repo) else f"{name}--{author}"
+
+
+def _names_repo(record: dict, repo: str) -> bool:
+    """The install record is for `repo` (repo ids are compared without case, as the Hub does)."""
+    recorded = record.get("repo")
+    return isinstance(recorded, str) and recorded.casefold() == repo.casefold()
 
 
 def planned_files(files: Iterable[RepoFile], include: Sequence[str], exclude: Sequence[str]) -> list[RepoFile]:

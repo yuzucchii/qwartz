@@ -31,6 +31,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from collections import deque
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -84,8 +85,18 @@ PID_WAIT_SECONDS = 1.0  # a held lock whose file shows no pid yet: its holder ha
 STOP_TERM_SECONDS = 3.0  # stopping a live attempt: SIGTERM, then SIGKILL after this
 STOP_KILL_SECONDS = 2.0  # and then wait this long more
 SIGNAL_EXIT_GRACE_SECONDS = 1.0  # hf died of a signal: wait this long for the helper's own SIGTERM to arrive
-# Names in the staging folder that are Qwartz's own; a repo holding one can't be installed.
-RESERVED_NAMES = frozenset({INSTALL_RECORD, INSTALL_LOCK, INSTALL_RECORD + ".tmp"})
+# Top-level names in the staging folder that a repo holding one can't be installed over, compared folded (`_folded`),
+# as macOS's volumes compare them: Qwartz's own (the record, its temporary copy and the install lock all start with
+# RESERVED_PREFIX) and hf's folder.
+RESERVED_PREFIX = ".qwartz-"
+RESERVED_FOLDER = ".cache"  # hf's metadata and .incomplete files
+# hf's lines for a repo, revision or file the Hub doesn't have (huggingface_hub cli/_errors.py:39-105): the label is
+# "Repository", or the repo type capitalized. Not "Local entry not found. <cause>", which hf prints when a file's
+# check fails from a connection error, a timeout or a Hub 5xx (file_download.py:1959-1965): that is download_failed.
+HF_NOT_FOUND = re.compile(
+    r"(?:Repository|Model|Dataset|Space)(?: '[^']*')? not found\."
+    r"|(?:Revision|File) not found in "
+)
 
 _STDIN = object()  # install()'s default: the process's own stdin
 
@@ -400,9 +411,9 @@ class _Install:
                     f"{line} Ask for access at https://huggingface.co/{repo}, then resume the install signed in "
                     "with that account.",
                 )
-            if "not found" in lowered:
+            if HF_NOT_FOUND.match(line):
                 return HubError(NOT_FOUND, line)
-            detail = line
+            detail = line  # "Local entry not found. …" included: the repo is there, and Resume may finish it
         elif output is not None and output.last_line is not None:  # a traceback: its last line names the error
             detail = output.last_line
         elif code < 0:
@@ -848,8 +859,15 @@ def _check_installable(repo: str, classification: Classification, files: Sequenc
         parts = f.path.split("/")
         if f.path.startswith("/") or any(part in ("", ".", "..") for part in parts):
             raise HubError(INTERNAL, f"Hugging Face listed a file Qwartz can't place: {f.path!r}.")
-        if f.path in RESERVED_NAMES or parts[0] == ".cache":
+        top = _folded(parts[0])
+        if top.startswith(RESERVED_PREFIX) or top == RESERVED_FOLDER:
             raise HubError(UNSUPPORTED, f"{repo} holds {f.path}, where Qwartz keeps its own install records.")
+
+
+def _folded(name: str) -> str:
+    """`name` as a volume that ignores case and Unicode normalization (macOS's APFS and HFS+) compares it: Unicode's
+    canonical caseless form, NFD(casefold(NFD(name))). Two names with the same folded form can be one path."""
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold())
 
 
 def _paused_patterns(staging: Path, repo: str, sha: str) -> tuple[tuple[str, ...], tuple[str, ...]] | None:

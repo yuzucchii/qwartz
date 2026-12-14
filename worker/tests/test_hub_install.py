@@ -233,6 +233,18 @@ def paused_folder(models_dir: Path, fake: FakeHub, name: str = NAME, **fields) -
     return staging
 
 
+def replace_file(fake: FakeHub, path: str, text: str) -> None:
+    """Give the fake repo's file (a new one, or one it has) these contents, with its size in the tree to match."""
+    (fake.source / path).parent.mkdir(parents=True, exist_ok=True)
+    (fake.source / path).write_text(text)
+    fake.files[path] = len(text.encode())
+    info_path = fake.root / REPO.replace("/", "--") / "info.json"
+    info = json.loads(info_path.read_text())
+    info["siblings"] = [{"rfilename": p, "size": size} for p, size in sorted(fake.files.items())]
+    info_path.write_text(json.dumps(info))
+    fake.set_plan(**FAST)
+
+
 def incomplete_files(folder: Path) -> list[Path]:
     return [p for p in folder.rglob("*.incomplete") if p.is_file()]
 
@@ -909,19 +921,39 @@ def test_already_installed_errors(fake, models_dir):
     assert fake.runs() == [] and sorted(os.listdir(models_dir)) == [NAME]
 
 
-def test_a_paused_install_of_another_repo_is_refused(fake, models_dir):
+@pytest.mark.parametrize("held_by", ["another repo", "no record", "an unreadable record"])
+def test_a_paused_install_of_another_repo_gets_the_author_suffix(fake, models_dir, held_by):
+    # The name is taken, as by a final folder of another repo: the install goes to <name>--<author> (spec,
+    # Installer) and never touches the paused one.
     staging = paused_folder(models_dir, fake, repo="someone/else")
+    if held_by == "no record":
+        (staging / INSTALL_RECORD).unlink()
+    elif held_by == "an unreadable record":
+        (staging / INSTALL_RECORD).write_text("{not json")
+    kept = sorted(p.name for p in staging.iterdir())
+    other = f"{NAME}--qwartz-test"
+    code, events = run_install(fake, models_dir, name=NAME)
+    assert code == 0, events
+    assert events[0]["name"] == other
+    assert events[0]["command"].endswith(f"--local-dir '{models_dir / other}'")
+    assert events[-1] == {"event": "installed", "path": str(models_dir / other), "name": other, "bytes": fake.total}
+    assert sorted(p.name for p in staging.iterdir()) == kept  # untouched
+    if held_by == "another repo":
+        assert json.loads((staging / INSTALL_RECORD).read_text())["repo"] == "someone/else"
+    assert not (models_dir / NAME).exists()
+    assert sorted(os.listdir(models_dir)) == [f".installing-{NAME}", other]
+
+
+def test_a_paused_install_of_this_repo_at_another_commit_is_refused(fake, models_dir):
+    staging = paused_folder(models_dir, fake, sha="f" * 40)
     message = f"Another install is paused in .installing-{NAME}; resume or discard it first."
     code, events = run_install(fake, models_dir)
     assert (code, events) == (1, [{"event": "error", "code": "bad_request", "message": message}])
-    (staging / INSTALL_RECORD).write_text(record(sha="f" * 40))  # the same repo at another commit
-    assert run_install(fake, models_dir)[1] == [{"event": "error", "code": "bad_request", "message": message}]
-    unreadable = {**json.loads(record()), "include": "*.json"}  # patterns Qwartz can't read back
+    unreadable = {**json.loads(record()), "include": "*.json"}  # this repo, with patterns Qwartz can't read back
     (staging / INSTALL_RECORD).write_text(json.dumps(unreadable))
     assert run_install(fake, models_dir)[1] == [{"event": "error", "code": "bad_request", "message": message}]
-    (staging / INSTALL_RECORD).unlink()  # no record: it can only be discarded
-    assert run_install(fake, models_dir)[1] == [{"event": "error", "code": "bad_request", "message": message}]
     assert fake.runs() == [] and not (staging / hub.INSTALL_LOCK).exists()
+    assert sorted(os.listdir(models_dir)) == [f".installing-{NAME}"]
 
 
 @pytest.mark.parametrize(
@@ -930,6 +962,7 @@ def test_a_paused_install_of_another_repo_is_refused(fake, models_dir):
         ("gated", "gated", "requires approval"),
         ("not_found", "not_found", "Repository not found."),
         ("midway", "download_failed", "Connection reset by peer."),
+        ("local_entry", "download_failed", "Local entry not found."),
     ],
 )
 def test_hf_errors_pass_through_and_keep_staging(fake, models_dir, fail, code, says):
@@ -950,6 +983,59 @@ def test_hf_errors_pass_through_and_keep_staging(fake, models_dir, fail, code, s
     fake.set_plan(**FAST)
     status, events = run_install(fake, models_dir)
     assert status == 0 and events[-1]["event"] == "installed", events
+
+
+def test_a_dropped_connection_is_download_failed_with_the_resume_hint(fake, models_dir):
+    # hf 1.33 prints "Local entry not found. <cause>" when a file's check fails from a connection error, a timeout
+    # or a Hub 5xx (file_download.py:1959-1965): the repo is there, so Resume can finish the install.
+    fake.set_plan(fail="local_entry", **FAST)
+    status, events = run_install(fake, models_dir)
+    assert (status, events[-1]["event"], events[-1]["code"]) == (1, "error", "download_failed")
+    message = events[-1]["message"]
+    assert "Local entry not found. [Errno 8] nodename nor servname provided, or not known" in message
+    assert message.endswith("Resume to try again; finished files are kept.")
+    staging = models_dir / f".installing-{NAME}"
+    assert json.loads((staging / INSTALL_RECORD).read_text())["status"] == "installing"
+    fake.set_plan(**FAST)
+    status, events = run_install(fake, models_dir)
+    assert status == 0 and events[-1]["event"] == "installed", events
+
+
+HF_HINT = "Hint: set HF_DEBUG=1 as environment variable for full traceback."
+
+
+@pytest.mark.parametrize(
+    ("lines", "code"),
+    [
+        # hf 1.33's own lines (huggingface_hub cli/_errors.py:39-105), as `Error: ` plus the formatted exception.
+        (["Repository 'qwartz-test/tiny-chat-4bit' not found.", "If the repo is private, make sure you are "
+          "authenticated and your token has the required permissions."], "not_found"),
+        (["Repository not found."], "not_found"),
+        (["Model 'qwartz-test/tiny-chat-4bit' not found."], "not_found"),
+        (["Revision not found in repository 'qwartz-test/tiny-chat-4bit'."], "not_found"),
+        (["Revision not found in repository. Check the revision parameter."], "not_found"),
+        (["File not found in repository 'qwartz-test/tiny-chat-4bit'.", "URL: https://huggingface.co/x/y"],
+         "not_found"),
+        (["Access denied. Repository 'qwartz-test/tiny-chat-4bit' requires approval."], "gated"),
+        (["Local entry not found. [Errno 8] nodename nor servname provided, or not known"], "download_failed"),
+        (["Local entry not found. The read operation timed out"], "download_failed"),
+        (["Local entry not found. 503 Server Error: Service Unavailable for url: https://huggingface.co/x"],
+         "download_failed"),
+        (["Something else went wrong, and a word like not found appears in it."], "download_failed"),
+    ],
+)  # fmt: skip
+def test_which_hf_error_lines_are_not_found(lines, code):
+    run = hub_install._Install(
+        backend=None, repo=REPO, sha=SHA, models_dir=Path("/nonexistent"), name=None, include=(), exclude=(),
+        emit=Events(), hf_command=None, stdin=None,
+    )  # fmt: skip
+    run.hf_output = hub_install._HfOutput()
+    run.hf_output.read_stderr(io.BytesIO(("\n".join([f"Error: {lines[0]}", *lines[1:], HF_HINT]) + "\n").encode()))
+    error = run._hf_failure(1, REPO)
+    assert error.code == code
+    assert lines[0] in error.message
+    if code == "download_failed":
+        assert error.message.endswith("Resume to try again; finished files are kept.")
 
 
 def test_gated_error_passes_through(fake, models_dir):
@@ -1020,15 +1106,49 @@ def test_install_refuses_what_qwartz_cant_run(models_dir, monkeypatch, repo, say
     assert list(models_dir.iterdir()) == []
 
 
-def test_repo_files_named_like_qwartz_records_are_refused(fake, models_dir):
+def test_a_repo_whose_config_names_a_model_file_is_refused(fake, models_dir):
+    # mlx-lm would need trust_remote_code for it, and the chat worker always refuses such a folder: nothing is fetched.
+    config = {"model_type": "llama", "model_file": "modeling_tiny.py", "quantization": {"group_size": 64, "bits": 4}}
+    replace_file(fake, "config.json", json.dumps(config))
+    code, events = run_install(fake, models_dir)
+    message = "It needs its own Python code to run (model_file in config.json), which Qwartz never runs."
+    assert (code, events) == (1, [{"event": "error", "code": "unsupported", "message": message}])
+    assert fake.runs() == [] and list(models_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        INSTALL_RECORD,
+        hub.INSTALL_LOCK,
+        # macOS's volumes ignore case (and Unicode normalization), so these are the same paths as Qwartz's own.
+        ".Qwartz-Install.lock",
+        ".QWARTZ-INSTALL.JSON",
+        ".qwartz-install.json.TMP",
+        ".qwartz-install.locK",  # KELVIN SIGN, which folds to k
+        ".Cache/huggingface/download/config.json.metadata",
+        ".CACHE",
+        # Every top-level name Qwartz may keep later.
+        ".qwartz-anything",
+    ],
+)
+def test_repo_files_named_like_qwartz_records_are_refused(fake, models_dir, name):
     info_path = fake.root / REPO.replace("/", "--") / "info.json"
     info = json.loads(info_path.read_text())
-    info["siblings"].append({"rfilename": INSTALL_RECORD, "size": 10})
+    info["siblings"].append({"rfilename": name, "size": 10})
     info_path.write_text(json.dumps(info))
     code, events = run_install(fake, models_dir)
     assert (code, events[-1]["code"]) == (1, "unsupported")
-    assert INSTALL_RECORD in events[-1]["message"]
+    assert name in events[-1]["message"]
     assert fake.runs() == [] and list(models_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", ["docs/.qwartz-install.json", "sub/.cache/x.json", ".qwartz", ".cached", "cache"])
+def test_names_like_qwartz_records_elsewhere_are_installed(fake, models_dir, name):
+    replace_file(fake, name, "{}")
+    code, events = run_install(fake, models_dir)
+    assert code == 0 and events[-1]["event"] == "installed", events
+    assert (models_dir / NAME / name).read_text() == "{}"
 
 
 # The command line -------------------------------------------------------------------------------------------------

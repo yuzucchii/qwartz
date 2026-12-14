@@ -280,8 +280,45 @@ def test_folder_name_for_collisions(models_dir):
     assert hub.folder_name_for(DIGIFLOW, models_dir, DIGIFLOW_SHA) == DIGIFLOW_FOLDER
 
 
+def test_folder_name_for_a_paused_install(models_dir):
+    # A paused .installing-<name> takes the name too, unless its record names this repo (a resume).
+    staging = models_dir / f"{hub.STAGING_PREFIX}{DIGIFLOW_FOLDER}"
+    staging.mkdir()
+    (staging / INSTALL_RECORD).write_text(record("someone/else", "1" * 40, status="installing"))
+    assert hub.folder_name_for(DIGIFLOW, models_dir, DIGIFLOW_SHA) == f"{DIGIFLOW_FOLDER}--digiflow"
+    assert hub.folder_name_for(DIGIFLOW, models_dir, DIGIFLOW_SHA, "mine") == "mine"  # another name is free
+    (staging / INSTALL_RECORD).write_text(record(DIGIFLOW.upper(), DIGIFLOW_SHA, status="installing"))
+    assert hub.folder_name_for(DIGIFLOW, models_dir, DIGIFLOW_SHA) == DIGIFLOW_FOLDER
+    # The same repo at another commit keeps the name: install then refuses it (PROTOCOL, install, Order 3).
+    (staging / INSTALL_RECORD).write_text(record(DIGIFLOW, "2" * 40, status="installing"))
+    assert hub.folder_name_for(DIGIFLOW, models_dir, DIGIFLOW_SHA) == DIGIFLOW_FOLDER
+    # No record, or one Qwartz can't read: it can't be this repo's.
+    (staging / INSTALL_RECORD).write_text("[]")
+    assert hub.folder_name_for(DIGIFLOW, models_dir, DIGIFLOW_SHA) == f"{DIGIFLOW_FOLDER}--digiflow"
+    (staging / INSTALL_RECORD).unlink()
+    assert hub.folder_name_for(DIGIFLOW, models_dir, DIGIFLOW_SHA) == f"{DIGIFLOW_FOLDER}--digiflow"
+    # Something else under that name, such as a file or a link, isn't a paused install this repo can resume.
+    staging.rmdir()
+    elsewhere = models_dir.parent / "elsewhere"
+    target = make_chat_folder(elsewhere, "target", files={INSTALL_RECORD: record(DIGIFLOW, DIGIFLOW_SHA)})
+    staging.symlink_to(target)
+    assert hub.folder_name_for(DIGIFLOW, models_dir, DIGIFLOW_SHA) == f"{DIGIFLOW_FOLDER}--digiflow"
+    staging.unlink()
+    staging.write_text("")
+    assert hub.folder_name_for(DIGIFLOW, models_dir, DIGIFLOW_SHA) == f"{DIGIFLOW_FOLDER}--digiflow"
+
+
 def test_inspect_names_the_folder_by_author_when_taken(capsys, models_dir):
     make_chat_folder(models_dir, DIGIFLOW_FOLDER, files={INSTALL_RECORD: record("someone/else", "1" * 40)})
+    _, events, _ = run(capsys, *fake("inspect", "--repo", DIGIFLOW, "--models-dir", str(models_dir), *RAM16))
+    assert events[0]["folder_name"] == f"{DIGIFLOW_FOLDER}--digiflow"
+    assert events[0]["command"].endswith(f"--local-dir '{models_dir}/{DIGIFLOW_FOLDER}--digiflow'")
+
+
+def test_inspect_names_the_folder_by_author_when_another_repo_is_paused_there(capsys, models_dir):
+    staging = models_dir / f"{hub.STAGING_PREFIX}{DIGIFLOW_FOLDER}"
+    staging.mkdir()
+    (staging / INSTALL_RECORD).write_text(record("someone/else", "1" * 40, status="installing"))
     _, events, _ = run(capsys, *fake("inspect", "--repo", DIGIFLOW, "--models-dir", str(models_dir), *RAM16))
     assert events[0]["folder_name"] == f"{DIGIFLOW_FOLDER}--digiflow"
     assert events[0]["command"].endswith(f"--local-dir '{models_dir}/{DIGIFLOW_FOLDER}--digiflow'")

@@ -66,6 +66,18 @@ def unsupported_type_reason(model_type: str) -> str:
     return f"{mlx_lm_label()} doesn't support model type '{model_type}'."
 
 
+def model_file_reason(label: str | None = None) -> str:
+    """Why a config.json with a non-null `model_file` can't run: mlx-lm imports the module it names only with
+    `trust_remote_code`, which Qwartz never turns on (mlx_lm/utils.py:458-466). About the model `label` (the chat
+    worker's load), else as a classification's reason or a folder's problem."""
+    return f"{label or 'It'} needs its own Python code to run (model_file in config.json), which Qwartz never runs."
+
+
+def needs_model_file(config: object) -> bool:
+    """config.json names a `model_file`, which mlx-lm checks before it looks up `model_type`."""
+    return isinstance(config, dict) and config.get("model_file") is not None
+
+
 # Repos ----------------------------------------------------------------------------------------------------
 
 
@@ -187,19 +199,22 @@ def classify_repo(meta: RepoMeta) -> Classification:
         weights: bool | None = any("/" not in n and fnmatchcase(n, "model*.safetensors") for n in names)
     else:  # a search result: any safetensors weights stand in for model*.safetensors
         weights = True if meta.dtypes or "safetensors" in tags else None
-    # 3. A chat model mlx-lm runs.
+    # 3. Code of its own, which mlx-lm runs only with trust_remote_code: never in Qwartz.
+    if needs_model_file(config):
+        return unsupported(model_file_reason())
+    # 4. A chat model mlx-lm runs.
     if supported and weights:
         return _classify_chat(meta, config, model_type, names, builtin)
-    # 4. A model type mlx-lm doesn't implement.
+    # 5. A model type mlx-lm doesn't implement.
     if model_type is not None and not supported:
         return unsupported(unsupported_type_reason(model_type))
-    # 5. PyTorch weights only.
+    # 6. PyTorch weights only.
     if names is not None and _pytorch_only(names):
         return unsupported(REASON_PYTORCH)
-    # 6. The right model type in a layout mlx-lm can't load.
+    # 7. The right model type in a layout mlx-lm can't load.
     if supported and names is not None:
         return unsupported(no_weights_reason())
-    # 7. Anything else. Without config.json in a known file list, its absence is known too.
+    # 8. Anything else. Without config.json in a known file list, its absence is known too.
     config_known = config is not None or (names is not None and "config.json" not in names)
     if names is None or not config_known:
         return Classification("check", builtin=builtin)
@@ -479,6 +494,8 @@ def inspect_folder(folder: Path) -> FolderInfo:
         problem = f"Incomplete: {_count(markers, 'file')} still downloading or interrupted."
     elif missing:
         problem = f"Incomplete: {_count(len(missing), 'file')} missing (interrupted download?)"
+    elif kind == "chat" and needs_model_file(config):
+        problem = model_file_reason()
     elif kind == "chat" and not _has_top_model_safetensors(folder):
         problem = no_weights_reason()
     return FolderInfo(

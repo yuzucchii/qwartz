@@ -43,6 +43,7 @@ BF16 = "mlx-community/Qwen3-0.6B-bf16"
 AWQ = "Qwen/Qwen2.5-0.5B-Instruct-AWQ"
 
 NO_WEIGHTS = "No model*.safetensors weights; mlx-lm 0.32.2 can't load this layout."
+MODEL_FILE = "It needs its own Python code to run (model_file in config.json), which Qwartz never runs."
 GIB = 1 << 30
 
 
@@ -148,7 +149,7 @@ def test_unknown_quantization_method_is_unsupported():
 def test_unknown_model_type_is_unsupported():
     c = classify_repo(synthetic("model.safetensors", "config.json", config={"model_type": "nonesuch"}))
     assert (c.kind, c.reason) == ("unsupported", "mlx-lm 0.32.2 doesn't support model type 'nonesuch'.")
-    # A real one: Whisper is tagged mlx, but mlx-lm doesn't run it (rule 4 comes before "PyTorch-only").
+    # A real one: Whisper is tagged mlx, but mlx-lm doesn't run it (rule 5 comes before "PyTorch-only").
     for meta in (recorded(WHISPER), recorded(WHISPER, search=True)):
         assert classify_repo(meta).reason == "mlx-lm 0.32.2 doesn't support model type 'whisper'."
 
@@ -214,7 +215,7 @@ def test_supported_type_without_model_safetensors_is_unsupported():
     # mlx-lm reads model*.safetensors at the top only (utils.py:449).
     nested = classify_repo(synthetic("sub/model.safetensors", "config.json", config={"model_type": "llama"}))
     assert nested.reason == NO_WEIGHTS
-    # Rule 7: known files, no mflux layout, no model_type.
+    # Rule 8: known files, no mflux layout, no model_type.
     c = classify_repo(synthetic("README.md", "weights.npz", "notes.txt", config={}))
     assert c.kind == "unsupported"
     assert c.reason == (
@@ -222,6 +223,26 @@ def test_supported_type_without_model_safetensors_is_unsupported():
     )
     # No config.json in the file list means its absence is known.
     assert classify_repo(synthetic("README.md", "model.safetensors")).kind == "unsupported"
+
+
+def test_a_model_file_key_is_unsupported():
+    # mlx-lm imports the module model_file names only with trust_remote_code, which Qwartz never turns on, and it
+    # checks the key before it looks up model_type (mlx_lm/utils.py:458-466).
+    config = {"model_type": "llama", "model_file": "arch.py", "quantization": {"bits": 4, "group_size": 64}}
+    meta = RepoMeta(
+        repo="someone/custom-llama-4bit",
+        sha="a" * 40,
+        files=(RepoFile("config.json", 100), RepoFile("model.safetensors", 10**9)),
+        config=config,
+    )
+    c = classify_repo(meta)
+    assert (c.kind, c.reason) == ("unsupported", MODEL_FILE)
+    # In a search result too, when the trimmed config keeps the key; and before the model type is looked up.
+    assert classify_repo(RepoMeta(repo="someone/x", config=config, tags=("safetensors",))).reason == MODEL_FILE
+    other = {**config, "model_type": "my_arch"}
+    assert classify_repo(synthetic("config.json", "model.safetensors", config=other)).reason == MODEL_FILE
+    # A null model_file is no model_file, as mlx-lm reads it.
+    assert classify_repo(replace(meta, config={**config, "model_file": None})).kind == "chat"
 
 
 def test_pytorch_only_weights_are_unsupported():
@@ -464,6 +485,21 @@ def test_chat_folder_without_model_safetensors_cannot_load(tmp_path):
     assert info.kind == "chat"
     assert info.problem == NO_WEIGHTS
     assert info.missing == ()
+
+
+def test_a_chat_folder_with_a_model_file_key_cannot_load(tmp_path):
+    folder = make_chat_folder(tmp_path, "custom-arch")
+    config = json.loads((folder / "config.json").read_text())
+    (folder / "config.json").write_text(json.dumps({**config, "model_file": "arch.py"}))
+    info = inspect_folder(folder)
+    assert (info.kind, info.complete, info.problem) == ("chat", True, MODEL_FILE)
+    # An incomplete download says so first, as the chat worker's load checks completeness first.
+    (folder / "model-00002-of-00002.safetensors").unlink()
+    assert inspect_folder(folder).problem == "Incomplete: 1 file missing (interrupted download?)"
+    # A null model_file is no model_file.
+    (folder / "model-00002-of-00002.safetensors").write_bytes(b"w" * 1000)
+    (folder / "config.json").write_text(json.dumps({**config, "model_file": None}))
+    assert inspect_folder(folder).problem is None
 
 
 def test_inspect_folder_image_uses_component_indexes(tmp_path):

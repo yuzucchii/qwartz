@@ -4,7 +4,8 @@
 
 `FAKE_HF_PLAN` names a JSON file:
 
-    {"files": {path: size}, "chunk": int, "delay": float, "fail": null | "gated" | "not_found" | "midway",
+    {"files": {path: size}, "chunk": int, "delay": float,
+     "fail": null | "gated" | "not_found" | "midway" | "local_entry",
      "source": folder or null, "log": file or null,
      "bars": null | "xet", "flush": int or null, "transfer_ratio": float}
 
@@ -26,8 +27,11 @@ What stderr shows depends on `bars`:
   `\\nReconstructing (incomplete total...):  45%|<bar>|  268MB /  600MB, <rate>  ESC[A`, whose total is the size of
   the files started so far.
 
-- `fail: "gated"` or `"not_found"` prints hf's error line and exits 1 before writing anything; `"midway"` prints an
-  error and exits 1 once half the bytes have come, leaving that file's `.incomplete` behind.
+- `fail: "gated"` or `"not_found"` prints hf's error line and exits 1 before writing anything. `"midway"` and
+  `"local_entry"` exit 1 once half the bytes have come, leaving that file's `.incomplete` behind: `"midway"` with an
+  error line of its own, `"local_entry"` with the line hf 1.33 really prints when a file's check fails from a
+  connection error, a timeout or a Hub 5xx (`Error: Local entry not found. <cause>`, cli/_errors.py:88-92). Every
+  error line is followed by hf's `Hint:` line.
 - SIGTERM exits 143 at once, leaving the current `.incomplete`, like a killed `hf`.
 - At the end it prints `{"path": DIR}` on stdout, as `--format json` does.
 - With `log` set, it appends one JSON line per step: `start` (pid, process group, argv, the environment's names and
@@ -53,6 +57,11 @@ ERRORS = {
     "gated": "Access denied. This repository requires approval.",
     "not_found": "Repository not found.",
 }
+MIDWAY_ERRORS = {
+    "midway": "Connection reset by peer.",
+    "local_entry": "Local entry not found. [Errno 8] nodename nor servname provided, or not known",
+}
+HINT = "Hint: set HF_DEBUG=1 as environment variable for full traceback.\n"
 
 
 def main(argv: list[str]) -> int:
@@ -95,7 +104,7 @@ def main(argv: list[str]) -> int:
 
     fail = plan.get("fail")
     if fail in ERRORS:
-        _write(sys.stderr, f"Error: {ERRORS[fail]}\nset HF_DEBUG=1 as environment variable for full traceback.\n")
+        _write(sys.stderr, f"Error: {ERRORS[fail]}\n{HINT}")
         note("failed", reason=fail)
         return 1
 
@@ -143,9 +152,9 @@ def main(argv: list[str]) -> int:
                         f.flush()
                         _write(sys.stderr, bars.wrote(end - written))
                         written = end
-                if fail == "midway" and done * 2 >= total:
-                    _write(sys.stderr, "\nError: Connection reset by peer.\n")
-                    note("failed", reason="midway", path=path)
+                if fail in MIDWAY_ERRORS and done * 2 >= total:
+                    _write(sys.stderr, f"\nError: {MIDWAY_ERRORS[fail]}\n{HINT}")
+                    note("failed", reason=fail, path=path)
                     return 1
                 if delay:
                     time.sleep(delay)

@@ -26,6 +26,8 @@ from qwartz.catalog import (
     identify_by_name,
     inspect_folder,
     mlx_lm_model_types,
+    model_file_reason,
+    needs_model_file,
     normalized_name,
     unsupported_type_reason,
 )
@@ -552,7 +554,7 @@ class _ChatFolder:
 def scan_chat(models_dir: Path | None) -> tuple[list[ChatModelSpec], list[Unusable]]:
     """The chat models: both built-ins first, installed or not (`path` is their folder, or None), then every
     usable custom chat folder as `custom:<folder name>`. The second list holds the chat folders that can't load
-    yet, with the reason: an incomplete download, or no model*.safetensors.
+    yet, with the reason: an incomplete download, a `model_file` in config.json, or no model*.safetensors.
 
     A built-in is installed when a complete folder for its repo is in `models_dir`: one whose complete install
     record names the repo, else one named `folder_name` whose `config.json` was downloaded at the pinned commit
@@ -596,7 +598,8 @@ def find_builtin_chat_folder(spec: ChatModelSpec, models_dir: Path | None) -> Pa
 def get_chat_model(key: str, request_id: str | None = None, models_dir: Path | None = None) -> ChatModelSpec:
     """An installed chat model, from a fresh scan of `models_dir`, with its `path` set. A built-in that isn't
     installed gets `model_missing`; an unknown key, or a custom folder that can't load, gets `bad_request` with
-    the problem (PROTOCOL, Chat worker, load)."""
+    the problem, but one that can't because of its `model_file` gets `unsupported`, as `check_chat_load` says it
+    (PROTOCOL, Chat worker, load)."""
     if key in CHAT_MODELS:
         spec = CHAT_MODELS[key]
         folder = find_builtin_chat_folder(spec, models_dir)
@@ -611,6 +614,9 @@ def get_chat_model(key: str, request_id: str | None = None, models_dir: Path | N
                 return spec
         for entry in unusable:
             if CUSTOM_PREFIX + entry.name == key:
+                if entry.problem == model_file_reason():
+                    label = toml_label(Path(entry.path)) or entry.name
+                    raise ProtocolError(ErrorCode.UNSUPPORTED, model_file_reason(label), request_id)
                 raise ProtocolError(ErrorCode.BAD_REQUEST, f"{key!r} can't be used: {entry.problem}", request_id)
         message = f"There is no custom chat model {key!r} in {models_dir}."
         raise ProtocolError(ErrorCode.BAD_REQUEST, message, request_id)
@@ -632,9 +638,8 @@ def check_chat_load(spec: ChatModelSpec, working_set_gb: float | None, request_i
     config = _json_file(Path(spec.path) / "config.json")
     if not isinstance(config, dict):
         raise ProtocolError(ErrorCode.BAD_REQUEST, f"{spec.label}: config.json can't be read.", request_id)
-    if config.get("model_file") is not None:  # first, as in mlx-lm, which then never looks up model_type
-        message = f"{spec.label} needs its own Python code to run (model_file in config.json), which Qwartz never runs."
-        raise ProtocolError(ErrorCode.UNSUPPORTED, message, request_id)
+    if needs_model_file(config):  # first, as in mlx-lm, which then never looks up model_type
+        raise ProtocolError(ErrorCode.UNSUPPORTED, model_file_reason(spec.label), request_id)
     model_type = config.get("model_type")
     if not isinstance(model_type, str) or model_type not in mlx_lm_model_types():
         if isinstance(model_type, str):

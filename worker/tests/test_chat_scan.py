@@ -22,6 +22,7 @@ PHI = "tbhrc/phi_3_5_mini_instruct_4bit"
 PHI_SHA = "ba906a71b6d19447f5fc3c9bfcf115ba2e0f6fe6"
 BIG, SMALL = "deepseek-v4-qwen3.5-9b", "phi-3.5-mini"
 NO_WEIGHTS = "No model*.safetensors weights; mlx-lm 0.32.2 can't load this layout."
+MODEL_FILE = "It needs its own Python code to run (model_file in config.json), which Qwartz never runs."
 
 # Excerpts in the style of the two default models' templates (RECON §17), small enough to read.
 THINKING_TEMPLATE = (
@@ -235,6 +236,22 @@ def test_incomplete_chat_folder_is_unusable_with_reason(models_dir):
         ("old-layout", str(old_layout), NO_WEIGHTS),
     ]
     assert find_builtin_chat_folder(CHAT_MODELS[BIG], models_dir) is None
+
+
+def test_a_model_file_folder_is_unusable(models_dir):
+    # It needs its own Python code, which Qwartz never runs: listed with the reason, never as a custom model.
+    folder = make_chat_folder(models_dir, "custom-arch")
+    config = json.loads((folder / "config.json").read_text())
+    (folder / "config.json").write_text(json.dumps({**config, "model_file": "arch.py"}))
+    specs, unusable = scan_chat(models_dir)
+    assert "custom:custom-arch" not in [spec.key for spec in specs]
+    assert [(u.name, u.problem) for u in unusable] == [("custom-arch", MODEL_FILE)]
+    # Its load is still `unsupported`, as the chat worker's load says (PROTOCOL, Chat worker, load).
+    with pytest.raises(ProtocolError) as info:
+        get_chat_model("custom:custom-arch", "r1", models_dir)
+    assert (info.value.code, info.value.request_id) == (ErrorCode.UNSUPPORTED, "r1")
+    expected = "custom-arch needs its own Python code to run (model_file in config.json), which Qwartz never runs."
+    assert info.value.message == expected
 
 
 def test_image_folders_are_ignored_by_scan_chat(models_dir, tmp_path):
