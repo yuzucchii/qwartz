@@ -84,8 +84,13 @@ def create_engine(args: argparse.Namespace):
             from qwartz.engine_chat_fake import FakeChatEngine
 
             return FakeChatEngine(step_delay=args.fake_step_delay)
-        # The mlx-lm engine comes with mlx_lm itself (engine_mlxlm.py).
-        raise SystemExit("python -m qwartz: the mlxlm chat engine isn't in this build yet; use --engine fake.")
+        # The chat worker never downloads (PROTOCOL.md: Chat worker). The engine gives mlx-lm existing folders only;
+        # offline mode also stops huggingface_hub and transformers from reaching the network behind that check.
+        # Set before anything imports huggingface_hub, which reads it once.
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        from qwartz.engine_mlxlm import MlxChatEngine
+
+        return MlxChatEngine()
     if args.engine == "fake":
         from qwartz.engine_fake import FakeEngine
 
