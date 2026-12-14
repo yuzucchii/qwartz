@@ -267,7 +267,7 @@ There is no `families` and no `mflux`. With the fake engine, `mlx` and `mlx_lm` 
 ← {"v":1,"id":"3","event":"chat_delta","channel":"reasoning","text":"The user wants"}
    …
 ← {"v":1,"id":"3","event":"chat_delta","channel":"answer","text":"Making it now."}
-← {"v":1,"id":"3","event":"tool_call","call_id":"call_1","name":"generate_image","arguments":{"prompt":"a lone lighthouse on black rocks at dusk, …"}}
+← {"v":1,"id":"3","event":"tool_call","call_id":"k3V9xQ2aT","name":"generate_image","arguments":{"prompt":"a lone lighthouse on black rocks at dusk, …"}}
 ← {"v":1,"id":"3","event":"chat_done","finish_reason":"tool_calls","prompt_tokens":412,"generation_tokens":187,
    "prompt_tps":310.5,"generation_tps":21.4,"peak_memory":5.6}
 ← {"v":1,"id":null,"event":"stats",…}
@@ -277,8 +277,8 @@ The next `chat` in that tool loop sends the whole transcript again, now ending w
 
 ```json
 {"role":"assistant","content":"Making it now.","reasoning_content":"The user wants …",
- "tool_calls":[{"id":"call_1","name":"generate_image","arguments":{"prompt":"a lone lighthouse on black rocks at dusk, …"}}]},
-{"role":"tool","tool_call_id":"call_1","content":"{\"ok\":true,\"model\":\"z-image-turbo\",\"images\":[…],\"seconds\":6.1}"}
+ "tool_calls":[{"id":"k3V9xQ2aT","name":"generate_image","arguments":{"prompt":"a lone lighthouse on black rocks at dusk, …"}}]},
+{"role":"tool","tool_call_id":"k3V9xQ2aT","content":"{\"ok\":true,\"model\":\"z-image-turbo\",\"images\":[…],\"seconds\":6.1}"}
 ```
 
 | field | type | meaning |
@@ -313,7 +313,7 @@ Events, in order:
 |---|---|---|
 | `prompt_progress` | `done`, `total` | prefill progress in tokens, counting only the part of the prompt that isn't in the prompt cache. It starts at 0 and ends at `done == total`. mlx-lm reports every 2048 tokens |
 | `chat_delta` | `channel` (`reasoning` or `answer`), `text` | the reply as it is generated. A channel's texts, joined, are that channel's full text, less the whitespace at its very start and end (models write `\n</think>\n\n` around the switch; whitespace where the other channel cut in is kept). The think markers never appear in it, and neither does tool-call markup outside the reasoning (inside it, markers are plain reasoning text; see Reasoning below) |
-| `tool_call` | `call_id`, `name`, `arguments` (object) | a tool call that parsed. `call_id` is unique within the worker session only; the app uses it as the call's `id` and as the result's `tool_call_id`, with a suffix added when the chat already holds that id (a chat outlives worker sessions, which all count from `call_1`) |
+| `tool_call` | `call_id`, `name`, `arguments` (object) | a tool call that parsed. `call_id` is unique within the worker session only; the app uses it as the call's `id` and as the result's `tool_call_id`, with a suffix added when the chat already holds that id (a chat outlives worker sessions; the fake engine's ids count from `call_1` in each). The mlx-lm engine's ids are 9 ASCII letters or digits, because Mistral's chat templates refuse any other id in `tool_calls[].id` and `tool_call_id`: the id the model wrote when it has that shape and is new, otherwise a random one, and never one the request's messages already hold, so the app never has to add a suffix to it |
 | `tool_call_error` | `raw`, `reason` | a tool call that didn't parse: `raw` is the model's text from the start marker on, `reason` is the parser's message |
 | `chat_done` | `finish_reason`, `prompt_tokens`, `generation_tokens`, `prompt_tps`, `generation_tps`, `peak_memory` | terminal. The counts are ints. The speeds (tokens per second) and `peak_memory` (GB, `mx.get_peak_memory()`) are numbers, or null when there is nothing to measure |
 
@@ -329,8 +329,9 @@ Events, in order:
 
 **Prompt cache.**
 - The worker keeps the prompt cache of the last conversation, under its `cache_key`. A request with that key whose prompt tokens start with the cached tokens prefills only the rest; anything else rebuilds the cache.
-- Qwen3.5's cache can't be trimmed, so the worker snapshots it at the end of the transcript, before the generation prompt and the thinking tail, as mlx-lm's server does.
-- On `unload`, the snapshot and its tokens are saved to `~/Library/Caches/qwartz/prompt-cache/<cache_key>.safetensors`, and the next `chat` with that key after a reload reads them back. Measured: on a 3.8k-token chat the file brings the first token from 4.4 s down to 0.96 s (RECON §17).
+- The worker snapshots it at the end of the last user message, before the assistant turns after it and the generation prompt, as mlx-lm's server does (Qwen3.5's cache can't be trimmed, so it is copied there). Qwen's template renders reasoning only for the assistant turns after the last user message, so a tool loop's turns are drawn without it once the next user message comes. A request that ends in a tool result therefore reuses the user turn's snapshot and keeps it, and the next user message still finds it at the start of its prompt.
+- A `cancel` during the prefill keeps what was read so far (the conversation's cache and the whole 2048-token chunks of the new part), so the same message sent again prefills only the rest.
+- On `unload`, the snapshot and its tokens are saved to `~/Library/Caches/qwartz/prompt-cache/<cache_key>.safetensors`, and the next `chat` with that key after a reload reads them back. Measured: on a 3.8k-token chat the file brings the first token from 4.4 s down to 0.96 s (RECON §17). The file is written as `.<name>.<pid>.partial.safetensors` and renamed; a partial file whose worker died during the save is removed by the next save.
 
 **Context.** A prompt longer than `context_limit` gets `context_full`, and the error carries the counts:
 

@@ -3,21 +3,29 @@ facts behind each call, with their sources in mlx_lm/, are in RECON §17.
 
 - **Load** gives `mlx_lm.load` an existing folder only, never a repo id (a missing path would make it download),
   after `registry.check_chat_load` has refused a `model_file` key and an unknown `model_type`. `lazy=False` reads
-  the weights during `load`.
+  the weights during `load`. The tokenizer is read with `trust_remote_code` off too: left unset, transformers asks
+  "[y/N]" on stdin, which is the protocol, for a config whose `auto_map` names a class it doesn't know.
 - **Prompt** is the model's own chat template with `enable_thinking` passed explicitly (mlx-lm turns thinking on
   when it is left out), `tools` only when there are some, and the generation prompt.
-- **Prompt cache.** The engine keeps the cache of the last conversation, holding exactly the transcript: the prompt
-  without the generation prompt and thinking tail. A Qwen3.5 cache can't be trimmed (`ArraysCache`), so it is copied
-  at that point, as mlx-lm's server does in `LRUPromptCache`; a cache that can be trimmed there (Phi's `KVCache`) is
-  trimmed back to it after the reply instead, which costs no memory, and let go if the reply made it untrimmable (a
-  `RotatingKVCache` whose window filled). The next request with the same `cache_key`
-  whose prompt starts with those tokens prefills only the rest; anything else rebuilds the cache. `unload` saves it
-  to `<cache_dir>/<cache_key>.safetensors` and the next `chat` with that key reads it back (once).
+- **Prompt cache.** The engine keeps the cache of the last conversation, holding exactly the prompt up to the end
+  of the last user message. That is where mlx-lm's server segments too: Qwen3.5's template drops the reasoning of the
+  assistant turns before the last user message, so a tool loop's own turns (after it) are drawn differently once the
+  next user message comes, and a request ending in a tool result reuses and keeps the user turn's cache. A Qwen3.5
+  cache can't be trimmed (`ArraysCache`), so it is copied at that point, as mlx-lm's server does in `LRUPromptCache`;
+  a cache that can be trimmed there (Phi's `KVCache`) is trimmed back to it after the reply instead, which costs no
+  memory, and let go if the reply made it untrimmable (a `RotatingKVCache` whose window filled). A cancel during the
+  prefill keeps what was read: the prefill stops only between whole chunks. The next request with the same
+  `cache_key` whose prompt starts with those tokens prefills only the rest; anything else rebuilds the cache.
+  `unload` saves it to `<cache_dir>/<cache_key>.safetensors` and the next `chat` with that key reads it back (once);
+  each save first removes the partial files of workers that died while saving.
 - **Generation** runs in two steps: a prefill of the transcript up to the snapshot point, the way `generate_step`
   prefills (2048-token chunks, `prompt_progress` and a cancel check after each), then `stream_generate` from there
   with the generation prompt. The penalties still see the prompt's last tokens before that point
   (`PENALTY_CONTEXT`), as they would in one `stream_generate` over the whole prompt. Every reply piece goes through `ChatTextRouter`; cancel is checked on every token, and
   the stream is closed at a cancel or at the end of the first tool call, which `tokenizer.tool_parser` reads.
+- **Call ids** are 9 ASCII letters or digits, because Mistral's chat templates refuse any other id in the transcript
+  the app sends back. The model's own id is kept when it has that shape; no id is handed out twice in a worker
+  session, nor one the request's messages already hold (the app would have to add a suffix to it).
 - **Memory.** A load that fails after mlx-lm read the weights, `unload` (even with nothing loaded) and the end of each
   chat return MLX's buffer cache to the OS, so the chat worker holds only the model and the kept prompt cache while
   an image job runs.
@@ -36,6 +44,9 @@ import json
 import logging
 import os
 import platform
+import re
+import secrets
+import string
 import subprocess
 import time
 import traceback
@@ -64,6 +75,13 @@ PENALTY_CONTEXT = 64
 MAX_SAVED_CACHES = 4  # saved prompt caches kept in cache_dir; older ones are removed on each save
 CACHE_FILE_FORMAT = "1"
 OOM_MARKERS = ("malloc", "out of memory", "outofmemory", "insufficient memory", "resource limit")
+# Tool call ids: Mistral's templates raise on any id that isn't 9 letters or digits ("Tool call IDs should be
+# alphanumeric strings with length 9!"), in an assistant turn's tool_calls and in a tool message's tool_call_id.
+CALL_ID_LENGTH = 9
+CALL_ID_ALPHABET = string.ascii_letters + string.digits
+CALL_ID_SHAPE = re.compile(rf"[A-Za-z0-9]{{{CALL_ID_LENGTH}}}")
+# `.<cache file stem>.<pid>.partial.safetensors`: a save in progress, or one its worker died during.
+PARTIAL_SUFFIX = ".partial.safetensors"
 
 
 def _sample_utils() -> Any:
@@ -142,6 +160,13 @@ def cache_file_name(cache_key: str) -> str:
     return name + ".safetensors"
 
 
+def _held_call_ids(params: ChatParams) -> set[str]:
+    """The tool call ids the request's messages hold: past calls' `id` and tool results' `tool_call_id`."""
+    ids = {call.id for message in params.messages for call in message.tool_calls}
+    ids.update(message.tool_call_id for message in params.messages if message.tool_call_id)
+    return ids
+
+
 def _common_prefix(a: list, b: list) -> int:
     n = min(len(a), len(b))
     for i in range(n):
@@ -193,7 +218,7 @@ class MlxChatEngine(ChatEngine):
         self._tokenizer: Any = None
         self._spec: ChatModelSpec | None = None
         self._snapshot: _Snapshot | None = None
-        self._calls = 0  # tool calls parsed in this worker session: call ids count from 1
+        self._call_ids: set[str] = set()  # the call ids handed out in this worker session
         self._info: dict | None = None
 
     # Facts -------------------------------------------------------------------------------------------------
@@ -274,8 +299,11 @@ class MlxChatEngine(ChatEngine):
         sampler, processors = make_sampling(params.sampling, spec, params.think, vocab_size=_vocab_size(tokenizer))
         key = params.cache_key
         if key is not None:
-            # Where the transcript ends: the snapshot point, always leaving at least one token for the reply step.
-            transcript = self._render(spec, messages, tools, params.think, False, ctx)
+            # The snapshot point: where the last user message ends, always leaving at least one token for the reply
+            # step. A request ending in a tool result has the same point as the user turn before it, so it reuses
+            # that turn's cache and keeps it: the loop's own turns are drawn differently after the next user message.
+            last_user = max((i for i, m in enumerate(messages) if m["role"] == "user"), default=len(messages) - 1)
+            transcript = self._render(spec, messages[: last_user + 1], tools, params.think, False, ctx)
             mark = min(_common_prefix(transcript, prompt), len(prompt) - 1)
             cache, start = self._reusable_cache(key, prompt, mark, spec)
         else:
@@ -290,6 +318,14 @@ class MlxChatEngine(ChatEngine):
             think_end=tokenizer.think_end if tokenizer.has_thinking else None,
         )
         progress = _PromptProgress(ctx, len(prompt) - start)
+        taken = _held_call_ids(params)
+        filled = start  # the prompt tokens the cache holds while the engine's own prefill runs
+
+        def prefilled(done: int) -> None:
+            nonlocal filled
+            filled = start + done  # a whole chunk is in the cache before it is reported
+            progress(done)
+
         snapshot: _Snapshot | None = None
         finish = "stop"
         last: Any = None
@@ -300,7 +336,7 @@ class MlxChatEngine(ChatEngine):
             with backend.session(model):
                 progress(0)
                 if mark > start:
-                    backend.prefill(model, cache, prompt[start:mark], lambda done: progress(done))
+                    backend.prefill(model, cache, prompt[start:mark], prefilled)
                 if key is not None and mark > 0:
                     live = backend.trimmable_cache(cache)
                     snapshot = _Snapshot(key, prompt[:mark], cache if live else backend.copy(cache), live=live)
@@ -323,7 +359,7 @@ class MlxChatEngine(ChatEngine):
                         last = response
                         ctx.check_cancel()
                         for item in router.feed(response.text):
-                            self._route(item, True, tools, ctx)
+                            self._route(item, True, tools, taken, ctx)
                         if router.tool_complete:
                             finish = "tool_calls"
                             break
@@ -334,13 +370,17 @@ class MlxChatEngine(ChatEngine):
             if finish != "tool_calls":
                 for item in router.finish():
                     if item[0] == "delta":
-                        self._route(item, False, tools, ctx)
+                        self._route(item, False, tools, taken, ctx)
                     elif finish == "stop":  # the reply ended inside a call: parse what there is
-                        self._route(item, False, tools, ctx)
+                        self._route(item, False, tools, taken, ctx)
                         finish = "tool_calls"
                     # with "length", a call cut off by max_tokens is dropped (PROTOCOL: finish_reason)
         except Cancelled:
             finish = "cancelled"
+            if snapshot is None and key is not None and filled > 0:
+                # Stopped during the prefill, between whole chunks: the cache holds exactly what was read, the
+                # conversation's kept cache among it, so the same message sent again prefills only the rest.
+                snapshot = _Snapshot(key, prompt[:filled], cache)
         except BaseException:
             snapshot = None  # the cache may be half-written
             raise
@@ -375,7 +415,7 @@ class MlxChatEngine(ChatEngine):
             raise ProtocolError(ErrorCode.BAD_REQUEST, message, ctx.request_id) from None
         return list(tokens)
 
-    def _route(self, item: tuple, complete: bool, tools: list | None, ctx: ChatContext) -> None:
+    def _route(self, item: tuple, complete: bool, tools: list | None, taken: set[str], ctx: ChatContext) -> None:
         if item[0] == "delta":
             ctx.delta(item[1], item[2])
             return
@@ -384,11 +424,24 @@ class MlxChatEngine(ChatEngine):
         if call is None:
             ctx.tool_call_error(raw, reason or "The tool call can't be read.")
             return
-        self._calls += 1
-        ctx.tool_call(f"call_{self._calls}", call[0], call[1])
+        name, arguments, written = call
+        ctx.tool_call(self._call_id(written, taken), name, arguments)
 
-    def _parse_tool_call(self, raw: str, complete: bool, tools: list | None) -> tuple[tuple[str, dict] | None, str | None]:
-        """(name, arguments) from the model's own parser, or None with the reason it couldn't be used."""
+    def _call_id(self, written: Any, taken: set[str]) -> str:
+        """An id every template takes (`CALL_ID_SHAPE`): the one the model wrote when it has that shape, else a random
+        one. Never one already handed out in this worker session or held by the request's messages (`taken`)."""
+        used = self._call_ids | taken
+        call_id = written if isinstance(written, str) and CALL_ID_SHAPE.fullmatch(written) else None
+        while call_id is None or call_id in used:
+            call_id = "".join(secrets.choice(CALL_ID_ALPHABET) for _ in range(CALL_ID_LENGTH))
+        self._call_ids.add(call_id)
+        return call_id
+
+    def _parse_tool_call(
+        self, raw: str, complete: bool, tools: list | None
+    ) -> tuple[tuple[str, dict, Any] | None, str | None]:
+        """(name, arguments, the id the model wrote or None) from the model's own parser, or None with the reason it
+        couldn't be used."""
         start, end = self._tokenizer.tool_call_start or "", self._tokenizer.tool_call_end or ""
         body = raw[len(start) :] if raw.startswith(start) else raw
         if complete and end and body.endswith(end):
@@ -416,10 +469,11 @@ class MlxChatEngine(ChatEngine):
         if not isinstance(arguments, dict):
             return None, "The call's arguments aren't a JSON object."
         try:
-            json.dumps(arguments, allow_nan=False)
-        except (TypeError, ValueError) as e:
-            return None, f"The call's arguments can't be sent as JSON: {e}"
-        return (name, arguments), None
+            # As the event will be written: UTF-8 JSON (a lone surrogate from a `\ud800` escape can't be), no NaN.
+            json.dumps({"name": name, "arguments": arguments}, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError) as e:  # UnicodeEncodeError is a ValueError
+            return None, f"The call can't be sent as JSON: {e}"
+        return (name, arguments, parsed.get("id")), None
 
     # The prompt cache --------------------------------------------------------------------------------------
 
@@ -466,13 +520,18 @@ class MlxChatEngine(ChatEngine):
         return self.cache_dir / cache_file_name(key)
 
     def _save_snapshot(self) -> None:
-        """Write the kept cache and its tokens to its file, atomically, then prune old files. A failure is logged:
-        unload must go on and free the memory."""
+        """Write the kept cache and its tokens to its file, atomically, then prune old files. The partial files of
+        workers that died while saving go first, so their space is back before this one is written. A failure is
+        logged: unload must go on and free the memory."""
         snapshot, spec = self._snapshot, self._spec
         if snapshot is None or spec is None:
             return
+        try:
+            self._remove_dead_partials()
+        except Exception:
+            log.warning("couldn't look for partial prompt-cache files", exc_info=True)
         path = self._cache_file(snapshot.cache_key)
-        partial = path.with_name(f".{path.stem}.{os.getpid()}.partial.safetensors")
+        partial = path.with_name(f".{path.stem}.{os.getpid()}{PARTIAL_SUFFIX}")
         metadata = {
             "format": CACHE_FILE_FORMAT,
             "cache_key": snapshot.cache_key,
@@ -491,6 +550,27 @@ class MlxChatEngine(ChatEngine):
             partial.unlink(missing_ok=True)
             return
         self._prune_saved(keep=path)
+
+    def _remove_dead_partials(self) -> None:
+        """Remove the partial files whose worker is no longer running: a worker killed during its save (the app's
+        SIGKILL after the unload timeout) leaves one, named with its pid, that no later save writes over and the
+        pruning never sees. One whose pid is alive, this worker's own, or that isn't named that way stays."""
+        for partial in self.cache_dir.glob(f".*{PARTIAL_SUFFIX}"):
+            pid_text = partial.name[: -len(PARTIAL_SUFFIX)].rpartition(".")[2]
+            if not (pid_text.isascii() and pid_text.isdigit() and len(pid_text) <= 9):  # pids are < 2**31
+                continue
+            pid = int(pid_text)
+            if pid <= 0 or pid == os.getpid():  # 0 would signal this process group
+                continue
+            try:
+                os.kill(pid, 0)
+                continue  # alive
+            except ProcessLookupError:
+                pass
+            except OSError:  # PermissionError: alive, under another user
+                continue
+            partial.unlink(missing_ok=True)
+            log.info("removed %s, left by a worker that died while saving", partial.name)
 
     def _prune_saved(self, keep: Path) -> None:
         try:
@@ -584,7 +664,9 @@ class MlxLmBackend:
     def load(self, path: str) -> tuple[Any, Any]:
         from mlx_lm import load
 
-        return load(path, lazy=False, trust_remote_code=False)
+        # mlx-lm's trust_remote_code covers only `model_file`; the tokenizer gets its own. Left unset, transformers
+        # asks on stdin (the protocol) for a config whose `auto_map` names a class it doesn't know.
+        return load(path, tokenizer_config={"trust_remote_code": False}, lazy=False, trust_remote_code=False)
 
     def free(self) -> None:
         import mlx.core as mx

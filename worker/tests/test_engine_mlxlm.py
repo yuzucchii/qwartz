@@ -7,17 +7,22 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import importlib.util
 import json
 import os
+import queue
+import re
 import subprocess
 import sys
 import threading
+import time
 import weakref
 from collections import deque
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import jinja2
 import pytest
 from conftest import make_builtin_chat_folder, make_chat_folder
 
@@ -519,26 +524,30 @@ def test_tool_call_parsed_and_generation_stops_at_its_end(engine, backend, big):
     backend.replies.append(["Making", " it.", "\n\n", call[:30], call[30:], "never", " seen"])
     result, events = run_chat(engine, big, params(user("draw a cat"), tools=TOOLS))
     assert events.text("answer") == "Making it."
-    assert [(e["call_id"], e["name"], e["arguments"]) for e in events.of("tool_call")] == [
-        ("call_1", "generate_image", {"prompt": "a cat"})
-    ]
+    assert [(e["name"], e["arguments"]) for e in events.of("tool_call")] == [("generate_image", {"prompt": "a cat"})]
+    assert NINE_LETTERS_OR_DIGITS.fullmatch(events.of("tool_call")[0]["call_id"])
     assert result.finish_reason == "tool_calls"
     assert backend.consumed == 5 and backend.closed == 1  # the stream was closed at the end of the call
     assert prompt_render(backend)["tools"] == list(TOOLS)
+
+
+# The call ids Mistral's chat templates take (PROTOCOL: tool_call).
+NINE_LETTERS_OR_DIGITS = re.compile(r"[A-Za-z0-9]{9}")
 
 
 def engine_call_ids(events: Events) -> list[str]:
     return [e["call_id"] for e in events.of("tool_call")]
 
 
-def test_call_ids_count_up_within_the_worker_session(engine, backend, big):
+def test_call_ids_are_unique_within_the_worker_session(engine, backend, big):
     load(engine, big)
     call = '<tool_call>{"name": "generate_image", "arguments": {"prompt": "x"}}</tool_call>'
     ids = []
     for _ in range(3):
         backend.replies.append([call])
         ids += engine_call_ids(run_chat(engine, big, params(user("draw"), tools=TOOLS))[1])
-    assert ids == ["call_1", "call_2", "call_3"]
+    assert len(ids) == len(set(ids)) == 3
+    assert all(NINE_LETTERS_OR_DIGITS.fullmatch(i) for i in ids)
 
 
 def test_an_unparseable_tool_call_gives_tool_call_error_with_the_raw_text(engine, backend, big):
@@ -557,6 +566,8 @@ def test_an_unparseable_tool_call_gives_tool_call_error_with_the_raw_text(engine
         ('{"name": "generate_image", "arguments": "not an object"}', "object"),
         ('{"name": "", "arguments": {}}', "name"),
         ('{"name": "generate_image", "arguments": {"steps": Infinity}}', "JSON"),
+        # A lone surrogate from a JSON escape: the event can't be written as UTF-8 (PROTOCOL: Transport).
+        ('{"name": "generate_image", "arguments": {"prompt": "\\ud800"}}', "JSON"),
     ],
 )
 def test_a_parsed_call_that_cant_be_sent_is_a_tool_call_error(engine, backend, big, body, reason):
@@ -594,7 +605,7 @@ def test_a_call_left_open_at_the_end_of_the_reply_is_still_parsed(engine, backen
 
 class MistralTokenizer(FakeTokenizer):
     """mlx-lm's mistral tool parser: `[TOOL_CALLS]` with an empty end marker (tool_parsers/mistral.py), so a call runs
-    to the end of the reply; the body is a JSON list of calls."""
+    to the end of the reply; the body is a JSON list of calls, and a call keeps the `id` the model wrote."""
 
     def __init__(self):
         super().__init__(thinking=False)
@@ -603,8 +614,75 @@ class MistralTokenizer(FakeTokenizer):
 
     @staticmethod
     def _parse_list(text: str, tools) -> dict | list:
-        calls = [{"name": c["name"], "arguments": c["arguments"]} for c in json.loads(text)]
+        calls = []
+        for c in json.loads(text):
+            calls.append({"name": c["name"], "arguments": c["arguments"]})
+            if isinstance(c.get("id"), str):
+                calls[-1]["id"] = c["id"]
         return calls[0] if len(calls) == 1 else calls
+
+
+class StrictIdMistralTokenizer(MistralTokenizer):
+    """Mistral's published templates (Mistral-7B-Instruct-v0.3, Mistral-Nemo-Instruct-2407, Ministral-8B-2410, …)
+    raise on any tool call id that isn't 9 letters or digits, in an assistant turn's calls and in a tool message."""
+
+    def apply_chat_template(self, messages, **kwargs):
+        for m in messages:
+            ids = [c["id"] for c in m.get("tool_calls", ())] + ([m["tool_call_id"]] if "tool_call_id" in m else [])
+            if not all(isinstance(i, str) and NINE_LETTERS_OR_DIGITS.fullmatch(i) for i in ids):
+                raise jinja2.TemplateError("Tool call IDs should be alphanumeric strings with length 9!")
+        return super().apply_chat_template(messages, **kwargs)
+
+
+def mistral_call(**fields) -> list[str]:
+    """A reply that is one call in Mistral's form."""
+    return ["[TOOL_CALLS]", " " + json.dumps([{"name": "generate_image", "arguments": {"prompt": "a cat"}, **fields}])]
+
+
+def test_call_ids_suit_templates_that_need_nine_letters_or_digits(engine, backend, big):
+    backend.tokenizer = StrictIdMistralTokenizer()
+    load(engine, big)
+    backend.replies.append(mistral_call())
+    _, events = run_chat(engine, big, params(user("draw a cat"), tools=TOOLS))
+    (call_id,) = engine_call_ids(events)
+    assert NINE_LETTERS_OR_DIGITS.fullmatch(call_id)
+    # The app sends that id back as the past call's `id` and the result's `tool_call_id`: the template takes it.
+    loop = (
+        user("draw a cat"),
+        assistant("", tool_calls=(ToolCall(call_id, "generate_image", {"prompt": "a cat"}),)),
+        ChatMessage(role="tool", content="ok", tool_call_id=call_id),
+    )
+    backend.replies.append(["Here", " it", " is."])
+    result, events = run_chat(engine, big, params(*loop, tools=TOOLS))
+    assert result.finish_reason == "stop" and events.text("answer") == "Here it is."
+    backend.replies.append(mistral_call())
+    _, events = run_chat(engine, big, params(*loop, assistant("Here it is."), user("another"), tools=TOOLS))
+    (second,) = engine_call_ids(events)
+    assert NINE_LETTERS_OR_DIGITS.fullmatch(second) and second != call_id
+
+
+def test_the_models_own_call_id_is_used_when_it_has_that_shape_and_is_new(engine, backend, big):
+    backend.tokenizer = StrictIdMistralTokenizer()
+    load(engine, big)
+    ids = []
+    for written in ("abcDEF123", "abcDEF123", "call_1", "abcdefghij", "abc-EF123"):
+        backend.replies.append(mistral_call(id=written))
+        ids += engine_call_ids(run_chat(engine, big, params(user("draw a cat"), tools=TOOLS))[1])
+    assert ids[0] == "abcDEF123"
+    assert len(set(ids)) == 5 and all(NINE_LETTERS_OR_DIGITS.fullmatch(i) for i in ids)  # unique in the session
+    # An id the chat already holds (from an earlier worker session) is never handed out again: the app would have
+    # to add a suffix to it, and the template would refuse that.
+    held = "Xy7Pq2Rs9"
+    earlier = (
+        user("draw a dog"),
+        assistant("", tool_calls=(ToolCall(held, "generate_image", {"prompt": "a dog"}),)),
+        ChatMessage(role="tool", content="ok", tool_call_id=held),
+        assistant("Done."),
+        user("draw a cat"),
+    )
+    backend.replies.append(mistral_call(id=held))
+    (fresh,) = engine_call_ids(run_chat(engine, big, params(*earlier, tools=TOOLS))[1])
+    assert fresh != held and fresh not in ids and NINE_LETTERS_OR_DIGITS.fullmatch(fresh)
 
 
 def test_a_tool_call_without_an_end_marker_is_parsed_at_the_end_of_the_reply(engine, backend, big):
@@ -688,7 +766,7 @@ def test_cancel_during_prefill(engine, backend, big):
     assert result.finish_reason == "cancelled"
     assert events.of("chat_delta") == [] and result.generation_tokens == 0
     assert result.prompt_tps is None and result.generation_tps is None
-    # A half-filled cache is never kept: the next turn starts from nothing.
+    # Nothing was read before the cancel, so nothing is kept: the next turn starts from nothing.
     backend.replies.append(["ok"])
     run_chat(engine, big, params(user("one two three"), cache_key="k"))
     assert backend.prefilled[-1][0] == "<|im_start|>"
@@ -813,6 +891,85 @@ def test_another_cache_key_or_none_never_reuses(engine, backend, big):
     assert engine._snapshot.cache_key == "chat-b"  # a request without a key leaves the kept cache alone
 
 
+@pytest.mark.parametrize("trimmable", [False, True], ids=["arrays-cache", "kv-cache"])
+@pytest.mark.parametrize("cancel_at", [1, 3], ids=["before-the-prefill", "after-two-chunks"])
+def test_a_cancel_during_the_prefill_keeps_the_conversations_cache(engine, backend, big, trimmable, cancel_at):
+    # The prefill stops only between whole chunks, so the cache then holds exactly the tokens read so far: the
+    # conversation's cache from the turn before, and whatever of the new turn got through.
+    backend.trimmable = trimmable
+    load(engine, big)
+    words = " ".join(f"w{i}" for i in range(100))
+    backend.replies.append(["ok"])
+    run_chat(engine, big, params(*transcript(words), cache_key="k"))
+    kept = len(engine._snapshot.tokens)
+    more = params(*transcript(words, "ok", " ".join(f"n{i}" for i in range(50))), cache_key="k")
+    cancel, events = threading.Event(), Events()
+
+    def emit(data: bytes) -> None:
+        events(data)
+        if len(events.of("prompt_progress")) == cancel_at:  # the Stop lands here
+            cancel.set()
+
+    result = engine.chat(big, more, ChatContext("c", emit, cancel))
+    assert result.finish_reason == "cancelled"
+    snapshot = engine._snapshot
+    assert snapshot is not None and snapshot.cache_key == "k"
+    assert snapshot.cache.tokens == snapshot.tokens and len(snapshot.tokens) >= kept
+    backend.replies.append(["ok"])
+    result, events = run_chat(engine, big, more)  # the same message, sent again
+    assert events.of("prompt_progress")[-1]["total"] <= result.prompt_tokens - kept
+
+
+class QwenLikeTokenizer(FakeTokenizer):
+    """Like Qwen3.5's template: an assistant turn after the last user message (the current tool loop) carries its
+    reasoning in `<think> … </think>`, and older ones lose it. So once the next user message comes, the tool loop's
+    own turns render differently, and only the transcript up to the last user message still starts the prompt."""
+
+    def apply_chat_template(self, messages, tools=None, add_generation_prompt=False, enable_thinking=True, tokenize=True):
+        assert tokenize
+        self.renders.append({"messages": messages, "tools": tools, "generation": add_generation_prompt, "think": enable_thinking})
+        last_user = max((i for i, m in enumerate(messages) if m["role"] == "user"), default=-1)
+        tokens = ["<tools>"] if tools else []
+        for i, m in enumerate(messages):
+            tokens += ["<|im_start|>", m["role"]]
+            if m["role"] == "assistant" and i > last_user:
+                tokens += ["<think>", *m.get("reasoning_content", "").split(), "</think>"]
+            tokens += m["content"].split()
+            for call in m.get("tool_calls", ()):
+                function = call["function"]
+                tokens += ["<tool_call>", function["name"], *function["arguments"].values(), "</tool_call>"]
+            tokens.append("<|im_end|>")
+        if add_generation_prompt:
+            tokens += ["<|im_start|>", "assistant", *(["<think>"] if enable_thinking else ["<think>", "</think>"])]
+        return tokens
+
+
+@pytest.mark.parametrize("trimmable", [False, True], ids=["arrays-cache", "kv-cache"])
+def test_the_user_turn_after_a_tool_loop_reuses_the_cache(engine, backend, big, trimmable):
+    backend.tokenizer, backend.trimmable = QwenLikeTokenizer(), trimmable
+    load(engine, big)
+    backend.replies.append(['<tool_call>{"name": "generate_image", "arguments": {"prompt": "a cat"}}</tool_call>'])
+    run_chat(engine, big, params(user("draw a cat"), tools=TOOLS, cache_key="k"))
+    after_user = list(engine._snapshot.tokens)
+    # The tool result continues from the user turn's cache and leaves it as it was.
+    loop = (
+        user("draw a cat"),
+        assistant("", reasoning_content="they want a cat",
+                  tool_calls=(ToolCall("Ab3dE5gH9", "generate_image", {"prompt": "a cat"}),)),
+        ChatMessage(role="tool", content="ok", tool_call_id="Ab3dE5gH9"),
+    )  # fmt: skip
+    backend.replies.append(["Here", " it", " is."])
+    result, events = run_chat(engine, big, params(*loop, tools=TOOLS, cache_key="k"))
+    assert events.of("prompt_progress")[-1]["total"] == result.prompt_tokens - len(after_user)
+    assert engine._snapshot.tokens == after_user and engine._snapshot.cache.tokens == after_user
+    # The next user message: the loop's reasoning is gone from the prompt, and the user turn's cache still starts it.
+    backend.replies.append(["Darker."])
+    after_loop = params(*loop, assistant("Here it is."), user("darker"), tools=TOOLS, cache_key="k")
+    result, events = run_chat(engine, big, after_loop)
+    assert events.of("prompt_progress")[-1]["total"] == result.prompt_tokens - len(after_user)
+    assert engine._snapshot.tokens[: len(after_user)] == after_user
+
+
 def test_a_reply_the_turn_after_cancel_still_reuses_the_cache(engine, backend, big):
     load(engine, big)
     cancel = threading.Event()
@@ -885,6 +1042,32 @@ def test_unload_keeps_only_a_few_saved_caches(engine, backend, big, tmp_path):
     assert "new.safetensors" in left and "old-0.safetensors" not in left
 
 
+def test_a_save_removes_partial_files_left_by_a_worker_that_died(engine, backend, big):
+    # A worker killed while it writes its cache (the app's SIGKILL after the unload timeout) leaves its hidden
+    # `.<name>.<pid>.partial.safetensors`, which no later save writes over and the pruning never sees.
+    dead = subprocess.Popen(["/usr/bin/true"])
+    dead.wait()
+    alive = subprocess.Popen(["/bin/sleep", "30"])
+    try:
+        folder = engine.cache_dir
+        folder.mkdir(parents=True)
+        left = folder / f".chat-1:phi-3.5-mini.{dead.pid}.partial.safetensors"  # a name with dots in it
+        writing = folder / f".chat-2:big.{alive.pid}.partial.safetensors"  # another worker, still saving
+        other = folder / ".chat-3:big.notapid.partial.safetensors"
+        for path in (left, writing, other):
+            path.write_text("half a cache")
+        load(engine, big)
+        backend.replies.append(["ok"])
+        run_chat(engine, big, params(*transcript("hi"), cache_key="k"))
+        engine.unload()
+        assert not left.exists()
+        assert writing.exists() and other.exists()
+        assert (folder / "k.safetensors").is_file()
+    finally:
+        alive.kill()
+        alive.wait()
+
+
 def test_a_failed_save_never_fails_unload(engine, backend, big):
     load(engine, big)
     backend.replies.append(["ok"])
@@ -944,7 +1127,7 @@ print(json.dumps({
     out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120, check=True)
     api = json.loads(out.stdout.strip().splitlines()[-1])
     assert api["version"] == "0.32.2"
-    assert {"path_or_hf_repo", "lazy", "trust_remote_code"} <= set(api["load"])
+    assert {"path_or_hf_repo", "tokenizer_config", "lazy", "trust_remote_code"} <= set(api["load"])
     assert {"model", "tokenizer", "prompt", "max_tokens", "kwargs"} <= set(api["stream_generate"])
     assert {"temp", "top_p", "min_p", "top_k"} <= set(api["make_sampler"])
     assert {"repetition_penalty", "presence_penalty"} <= set(api["make_logits_processors"])
@@ -970,6 +1153,97 @@ def test_the_chat_role_runs_the_mlxlm_engine_as_a_child_process(tmp_path):
         child.send({"id": "4", "cmd": "shutdown"})
         child.wait_for("bye", "4")
         assert child.finish(timeout=30) == 0
+    finally:
+        if child.proc.poll() is None:
+            child.proc.kill()
+            child.proc.wait()
+
+
+# A tiny internlm2 folder with random weights (one layer, 16 dims): mlx-lm runs the type, transformers 5 doesn't
+# know it, and config.json keeps the upstream `auto_map`, as MLX conversions of these models do.
+REMOTE_CODE_FOLDER = r"""
+import json, sys
+from pathlib import Path
+import mlx.core as mx
+from mlx.utils import tree_flatten
+from mlx_lm.models.internlm2 import Model, ModelArgs
+from tokenizers import Tokenizer, models, pre_tokenizers
+
+folder = Path(sys.argv[1])
+folder.mkdir(parents=True)
+words = ["<unk>", "<s>", "</s>", "hello", "world", "user", "assistant"]
+config = {
+    "model_type": "internlm2", "architectures": ["InternLM2ForCausalLM"],
+    "auto_map": {"AutoConfig": "configuration_internlm2.InternLM2Config",
+                 "AutoModelForCausalLM": "modeling_internlm2.InternLM2ForCausalLM"},
+    "hidden_size": 16, "num_hidden_layers": 1, "intermediate_size": 32, "num_attention_heads": 2,
+    "num_key_value_heads": 2, "rms_norm_eps": 1e-5, "vocab_size": len(words), "bias": False,
+    "bos_token_id": 1, "eos_token_id": 2,
+}
+(folder / "config.json").write_text(json.dumps(config))
+model = Model(ModelArgs.from_dict(config))
+weights = dict(tree_flatten(model.parameters()))
+mx.save_safetensors(str(folder / "model.safetensors"), weights, metadata={"format": "mlx"})
+tokenizer = Tokenizer(models.WordLevel(vocab={w: i for i, w in enumerate(words)}, unk_token="<unk>"))
+tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+tokenizer.save(str(folder / "tokenizer.json"))
+(folder / "tokenizer_config.json").write_text(json.dumps({
+    "tokenizer_class": "PreTrainedTokenizerFast", "unk_token": "<unk>", "bos_token": "<s>", "eos_token": "</s>",
+    "chat_template": "{% for m in messages %}{{ m['role'] }} {{ m['content'] }} {% endfor %}"
+                     "{% if add_generation_prompt %}assistant {% endif %}",
+}))
+"""
+
+
+def answers(child, wanted: set[tuple[str, str]], timeout: float) -> dict[tuple[str, str], dict]:
+    """The child's events for each (event, id) in `wanted`, in whatever order they come."""
+    found: dict[tuple[str, str], dict] = {}
+    deadline = time.monotonic() + timeout
+    while wanted - found.keys():
+        try:
+            message = json.loads(child.lines.get(timeout=max(0.01, deadline - time.monotonic())))
+        except queue.Empty:
+            raise AssertionError(f"no answer for {sorted(wanted - found.keys())}") from None
+        if message["event"] == "error":
+            raise AssertionError(f"the worker answered {message}")
+        found[(message["event"], message["id"])] = message
+    return found
+
+
+@pytest.mark.skipif(importlib.util.find_spec("mlx") is None, reason="needs mlx")
+@pytest.mark.parametrize("busy", [False, True], ids=["quiet", "stats-during-load"])
+def test_a_folder_whose_config_names_remote_code_loads_without_reading_stdin(tmp_path, monkeypatch, busy):
+    """transformers asks on stdin whether to run a folder's own code ("[y/N]") when its config.json names an
+    AutoConfig class for a model type it doesn't know, and the chat worker's stdin is the protocol: the question
+    would eat the app's lines and hang the load. The tokenizer is read with remote code off, so it never asks."""
+    from test_subprocess import Child
+
+    home = tmp_path / "home"  # the engine's prompt-cache folder and transformers' cache, kept out of the real ones
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("HF_HOME", str(home / "hf"))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    models = tmp_path / "models"
+    subprocess.run([sys.executable, "-c", REMOTE_CODE_FOLDER, str(models / "Tiny-InternLM2")],
+                   capture_output=True, timeout=120, check=True)  # fmt: skip
+    child = Child("--role", "chat", "--engine", "mlxlm", "--models-dir", str(models))
+    try:
+        child.send({"id": "1", "cmd": "hello"})
+        child.wait_for("ready", "1", timeout=60)
+        child.send({"id": "2", "cmd": "load", "model": "custom:Tiny-InternLM2"})
+        stats = {("stats", f"s{i}") for i in range(1, 5)} if busy else set()
+        for _, request_id in sorted(stats):
+            child.send({"id": request_id, "cmd": "stats"})
+        found = answers(child, {("loaded", "2"), *stats}, timeout=20)
+        assert found[("loaded", "2")]["model"] == "custom:Tiny-InternLM2"
+        child.send({"id": "3", "cmd": "stats"})
+        assert child.wait_for("stats", "3")["model"] == "custom:Tiny-InternLM2"
+        child.send({"id": "4", "cmd": "shutdown"})
+        child.wait_for("bye", "4")
+        assert child.finish(timeout=30) == 0
+        deadline = time.monotonic() + 5
+        while not child.stderr and time.monotonic() < deadline:  # the log, read to its end by the child's thread
+            time.sleep(0.05)
+        assert b"started with the mlxlm engine" in child.stderr and b"[y/N]" not in child.stderr
     finally:
         if child.proc.poll() is None:
             child.proc.kill()
