@@ -126,13 +126,13 @@ def test_models_dir_flag_reaches_the_server(tmp_path):
 
 
 # Engine classes changed inside the child, before main() creates the engine: the product code has no test path.
-_MEMORY_FAILS = """
-from qwartz.engine_fake import FakeEngine
+_WORK_LOOP_FAILS = """
+from qwartz.server import Server
 
-def memory(self):
-    raise RuntimeError("memory figures failed")
+def _run_work(self, request, params):
+    raise RuntimeError("the work item failed outside its own error handling")
 
-FakeEngine.memory = memory
+Server._run_work = _run_work
 """
 
 _UNLOAD_CALLS_INPUT = """
@@ -158,15 +158,15 @@ FakeChatEngine.unload = calls_input(FakeChatEngine.unload)
 
 
 def test_an_exception_escaping_run_exits_with_1_instead_of_aborting():
-    # The unsolicited stats after `unload` reads the engine's memory outside the work item's error handling, so
-    # this exception leaves Server.run() while the reader thread is blocked on the open request pipe.
-    worker = Child(setup=_MEMORY_FAILS)
+    # The exception leaves Server.run() while the reader thread is still blocked on the open request pipe, the case
+    # where normal interpreter finalization aborts (SIGABRT).
+    worker = Child(setup=_WORK_LOOP_FAILS)
     try:
         worker.send({"id": "1", "cmd": "unload"})
-        worker.wait_for("unloaded", "1")
-        assert worker.finish() == 1  # not -6 (SIGABRT at interpreter finalization)
+        assert worker.finish() == 1  # not -6
         log = worker.stderr.decode()
-        assert "the worker loop failed" in log and "RuntimeError: memory figures failed" in log
+        assert "the worker loop failed" in log
+        assert "RuntimeError: the work item failed outside its own error handling" in log
         assert "Fatal Python error" not in log
     finally:
         worker.kill()

@@ -187,11 +187,14 @@ class _Install:
         if commit.sha != self.sha:
             raise HubError(INTERNAL, f"Hugging Face resolved {self.sha} to another commit of {self.repo}.")
         repo = commit.repo
-        name = folder_name_for(repo, self.models_dir, self.sha, self.name)
+        # The id asked for still names this repo's folders when the Hub redirected it (a renamed repo): a resume
+        # with the record's old id resumes, and the record takes the new one.
+        asked = (self.repo,)
+        name = folder_name_for(repo, self.models_dir, self.sha, self.name, also=asked)
         final = self.models_dir / name
         staging = self.models_dir / f"{STAGING_PREFIX}{name}"
         # A resume fetches what the paused install planned: a call without patterns takes the record's.
-        paused = _paused_patterns(staging, repo, self.sha) if os.path.lexists(staging) else None
+        paused = _paused_patterns(staging, (repo, *asked), self.sha) if os.path.lexists(staging) else None
         if paused is not None and not self.include and not self.exclude:
             self.include, self.exclude = paused
         # 1. What it is, from the tree and config.json.
@@ -870,17 +873,20 @@ def _folded(name: str) -> str:
     return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold())
 
 
-def _paused_patterns(staging: Path, repo: str, sha: str) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
-    """The `include` and `exclude` of the paused install of this repo at this commit in `staging`, or None when it
-    isn't one: not a folder, no record or an unreadable one, another repo or commit, or patterns that aren't lists
-    of patterns an install takes."""
+def _paused_patterns(
+    staging: Path, repos: Sequence[str], sha: str
+) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+    """The `include` and `exclude` of the paused install of this repo (any of the ids in `repos`) at this commit in
+    `staging`, or None when it isn't one: not a folder, no record or an unreadable one, another repo or commit, or
+    patterns that aren't lists of patterns an install takes."""
     if staging.is_symlink() or not staging.is_dir():
         return None
     record = read_install_record(staging)
     if record is None:
         return None
     recorded = record.get("repo")
-    if not (isinstance(recorded, str) and recorded.casefold() == repo.casefold() and record.get("sha") == sha):
+    ids = {r.casefold() for r in repos}
+    if not (isinstance(recorded, str) and recorded.casefold() in ids and record.get("sha") == sha):
         return None
     include, exclude = record.get("include"), record.get("exclude")
     for patterns in (include, exclude):

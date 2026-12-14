@@ -944,6 +944,27 @@ def test_a_paused_install_of_another_repo_gets_the_author_suffix(fake, models_di
     assert sorted(os.listdir(models_dir)) == [f".installing-{NAME}", other]
 
 
+def test_resume_after_the_repo_was_renamed_on_the_hub_resumes_the_paused_folder(fake, models_dir):
+    # The app resumes with the id the record holds; the Hub redirects it to the repo's new id. The paused folder is
+    # still this install's, so it resumes there (no second download into <name>--<new author>), and the record
+    # takes the Hub's new spelling.
+    old = "old-owner/tiny-chat-4bit"
+
+    class Renamed(hub.FixtureBackend):
+        def model_info(self, repo, revision):
+            return super().model_info(REPO if repo.casefold() == old.casefold() else repo, revision)
+
+    staging = paused_folder(models_dir, fake, repo=old)
+    events = Events()
+    code = hub_install.install(Renamed(fake.root), old, SHA, models_dir, name=NAME, emit=events, stdin=None)
+    assert code == 0, events
+    assert events[0]["name"] == NAME and events[0]["repo"] == REPO
+    assert events[-1] == {"event": "installed", "path": str(models_dir / NAME), "name": NAME, "bytes": fake.total}
+    assert not staging.exists()
+    assert json.loads((models_dir / NAME / INSTALL_RECORD).read_text())["repo"] == REPO
+    assert sorted(os.listdir(models_dir)) == [NAME]
+
+
 def test_a_paused_install_of_this_repo_at_another_commit_is_refused(fake, models_dir):
     staging = paused_folder(models_dir, fake, sha="f" * 40)
     message = f"Another install is paused in .installing-{NAME}; resume or discard it first."

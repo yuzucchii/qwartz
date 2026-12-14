@@ -331,9 +331,12 @@ def is_repo_id(text: str) -> bool:
     )
 
 
-def folder_name_for(repo: str, models_dir: Path, sha: str | None = None, name: str | None = None) -> str:
+def folder_name_for(
+    repo: str, models_dir: Path, sha: str | None = None, name: str | None = None, also: Sequence[str] = ()
+) -> str:
     """The folder a repo installs to in `models_dir`: `name` (by default the repo's name), or `<name>--<author>`
-    when another repo has taken the name (PROTOCOL, install, Arguments).
+    when another repo has taken the name (PROTOCOL, install, Arguments). A record naming one of the ids in `also`
+    counts as this repo's too: the id an install was asked for, when the Hub redirected it (a renamed repo).
 
     A folder of that name decides first: its complete-or-not install record; without one, a commit `hf download`
     recorded (`.cache/huggingface`) that isn't `sha` means another repo. A folder with neither is taken to hold this
@@ -346,7 +349,7 @@ def folder_name_for(repo: str, models_dir: Path, sha: str | None = None, name: s
     if os.path.lexists(existing):
         record = catalog.read_install_record(existing)
         if record is not None:
-            same = _names_repo(record, repo)
+            same = _names_repo(record, repo, also)
         else:
             commit = catalog.download_commit(existing)
             same = commit is None or sha is None or commit == sha
@@ -357,13 +360,14 @@ def folder_name_for(repo: str, models_dir: Path, sha: str | None = None, name: s
     if staging.is_symlink() or not staging.is_dir():
         return f"{name}--{author}"
     record = catalog.read_install_record(staging)
-    return name if record is not None and _names_repo(record, repo) else f"{name}--{author}"
+    return name if record is not None and _names_repo(record, repo, also) else f"{name}--{author}"
 
 
-def _names_repo(record: dict, repo: str) -> bool:
-    """The install record is for `repo` (repo ids are compared without case, as the Hub does)."""
+def _names_repo(record: dict, repo: str, also: Sequence[str] = ()) -> bool:
+    """The install record is for `repo` or one of the ids in `also` (repo ids are compared without case, as the
+    Hub does)."""
     recorded = record.get("repo")
-    return isinstance(recorded, str) and recorded.casefold() == repo.casefold()
+    return isinstance(recorded, str) and recorded.casefold() in {r.casefold() for r in (repo, *also)}
 
 
 def planned_files(files: Iterable[RepoFile], include: Sequence[str], exclude: Sequence[str]) -> list[RepoFile]:
