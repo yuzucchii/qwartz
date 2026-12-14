@@ -272,6 +272,12 @@ class TestChat:
         assert deltas(events, "reasoning") == ["Thinking", " about", " it."]
         assert [e["call_id"] for e in events if e["event"] == "tool_call"] == ["call_2"]
 
+    def test_twice_asks_for_two_images(self, chat_worker, models_dir):
+        loaded(chat_worker, models_dir, BIG)
+        events = chat(chat_worker, BIG, user("Draw TWICE a lighthouse"), tools=TOOLS)
+        calls = [e["arguments"] for e in events if e["event"] == "tool_call"]
+        assert calls == [{"prompt": "Draw TWICE a lighthouse", "count": 2}]
+
     def test_no_tools_no_call(self, chat_worker, models_dir):
         loaded(chat_worker, models_dir, BIG)
         events = chat(chat_worker, BIG, user("draw a cat"))

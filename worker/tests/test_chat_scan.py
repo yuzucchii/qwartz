@@ -5,6 +5,8 @@ scan and ChatEntry). Folders hold tiny stand-in files, never real weights."""
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -12,7 +14,17 @@ from conftest import make_chat_folder, make_model_folder
 
 from qwartz.catalog import INSTALL_RECORD
 from qwartz.protocol import ErrorCode, ProtocolError
-from qwartz.registry import CHAT_MODELS, Sampling, find_builtin_chat_folder, get_chat_model, scan_chat
+from qwartz.registry import (
+    CHAT_MODELS,
+    MODEL_TYPE_TOOL_PARSERS,
+    TOOL_TEMPLATE_MARKERS,
+    TOOL_VOCAB_MARKERS,
+    Sampling,
+    find_builtin_chat_folder,
+    get_chat_model,
+    infers_tool_parser,
+    scan_chat,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures" / "hub"
 DIGIFLOW = "digiflow/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-MLX-4bit"
@@ -24,10 +36,18 @@ BIG, SMALL = "deepseek-v4-qwen3.5-9b", "phi-3.5-mini"
 NO_WEIGHTS = "No model*.safetensors weights; mlx-lm 0.32.2 can't load this layout."
 MODEL_FILE = "It needs its own Python code to run (model_file in config.json), which Qwartz never runs."
 
-# Excerpts in the style of the two default models' templates (RECON §17), small enough to read.
+# Excerpts in the style of the two default models' templates (RECON §17), small enough to read. Qwen's writes its
+# calls as `<tool_call>\n<function=…>`, the marker mlx-lm finds its `qwen3_coder` parser by.
 THINKING_TEMPLATE = (
     "{%- if tools %}<|im_start|>system\n# Tools\n<tools>{% for tool in tools %}{{ tool | tojson }}{% endfor %}"
-    "</tools>{%- endif %}{%- if add_generation_prompt %}<|im_start|>assistant\n<think>\n{%- endif %}"
+    "</tools>{%- endif %}{%- for call in message.tool_calls %}<tool_call>\n<function={{ call.name }}>\n</function>"
+    "\n</tool_call>{%- endfor %}{%- if add_generation_prompt %}<|im_start|>assistant\n<think>\n{%- endif %}"
+)
+# Llama 3.x's: it takes `tools`, but mlx-lm 0.32.2 has no parser for the calls it writes.
+LLAMA_TEMPLATE = (
+    "{%- if tools is not none %}{{- 'Environment: ipython\\n' }}{%- for t in tools %}{{- t | tojson }}{%- endfor %}"
+    "{%- endif %}{%- for tool_call in message.tool_calls %}{{- '<|python_tag|>{\"name\": \"' + tool_call.name + '\"}' }}"
+    "{%- endfor %}"
 )
 PLAIN_TEMPLATE = (
     "{% for message in messages %}{% if message['role'] == 'user' %}<|user|>\n{{ message['content'] }}<|end|>\n"
@@ -195,8 +215,9 @@ def test_other_chat_folder_is_custom(models_dir):
 def test_custom_chat_settings_come_from_the_template_and_config(models_dir):
     # The template in tokenizer_config.json, with neither marker: no thinking, no tools.
     make_chat_folder(models_dir, "plain", files={"tokenizer_config.json": json.dumps({"chat_template": PLAIN_TEMPLATE})})
-    # Named templates (transformers' list form): a tool_use template counts.
-    named = [{"name": "default", "template": PLAIN_TEMPLATE}, {"name": "tool_use", "template": "{{ tools | tojson }}"}]
+    # Named templates (transformers' list form): `tokenizer.chat_template` is then a dict, which mlx-lm reads no tool
+    # parser from, so even a tool_use template with a parser's marker gives no tools.
+    named = [{"name": "default", "template": PLAIN_TEMPLATE}, {"name": "tool_use", "template": "[TOOL_CALLS]"}]
     make_chat_folder(models_dir, "named", files={"tokenizer_config.json": json.dumps({"chat_template": named})})
     # A template in transformers' additional_chat_templates folder counts too.
     make_chat_folder(models_dir, "extra", files={"additional_chat_templates/reasoning.jinja": "<think>\n"})
@@ -209,11 +230,122 @@ def test_custom_chat_settings_come_from_the_template_and_config(models_dir):
     models = chat_models(models_dir)
     assert (models["custom:plain"].thinking, models["custom:plain"].tools) == (False, False)
     assert models["custom:plain"].sampling_think is None
-    assert (models["custom:named"].thinking, models["custom:named"].tools) == (False, True)
+    assert (models["custom:named"].thinking, models["custom:named"].tools) == (False, False)
     assert (models["custom:extra"].thinking, models["custom:extra"].tools) == (True, False)
     assert (models["custom:bare"].thinking, models["custom:bare"].tools) == (False, False)
     assert (models["custom:bare"].context_limit, models["custom:short"].context_limit) == (8192, 2048)
     assert (models["custom:short"].label, models["custom:bare"].label) == ("Short one", "bare")
+
+
+def test_custom_chat_tools_only_where_mlx_lm_finds_a_tool_parser(models_dir):
+    # The chat worker takes `tools` only when mlx-lm found a parser for the model's calls (PROTOCOL, chat), so a
+    # template that merely mentions tools isn't enough: the app would send tools and get `unsupported` every time.
+    def folder(name: str, template: str | None = None, model_type: str = "llama", **files: str) -> None:
+        if template is not None:
+            files["chat_template.jinja"] = template
+        make_chat_folder(models_dir, name, model_type=model_type, files=files)
+
+    folder("llama", LLAMA_TEMPLATE)
+    folder("mistral", "{%- if tools %}[AVAILABLE_TOOLS]{{ tools | tojson }}[/AVAILABLE_TOOLS]{% endif %}[TOOL_CALLS]")
+    folder("qwen-coder", THINKING_TEMPLATE)
+    folder("json-tools", "{{ tools | tojson }}<tool_call>{{ tool_call.name }}</tool_call>")
+    folder("half-gemma", "{{ tools | tojson }}<|tool_call>")  # gemma4 needs both of its markers
+    # tool_parser_type in tokenizer_config.json names the parser, whatever the template.
+    named_parser = {"chat_template": LLAMA_TEMPLATE, "tool_parser_type": "json_tools"}
+    folder("named-parser", **{"tokenizer_config.json": json.dumps(named_parser)})
+    # chat_template.jinja replaces tokenizer_config.json's template; additional templates make a dict mlx-lm can't read.
+    folder("jinja-wins", PLAIN_TEMPLATE, **{"tokenizer_config.json": json.dumps({"chat_template": "[TOOL_CALLS]"})})
+    folder("extra-templates", PLAIN_TEMPLATE, **{"additional_chat_templates/tool_use.jinja": "[TOOL_CALLS]"})
+    folder("config-template", **{"tokenizer_config.json": json.dumps({"chat_template": "[TOOL_CALLS]"})})
+    # mlx-lm's fallback: tool-call tokens in the vocabulary (LFM2.5's conversions don't name them in the template).
+    vocab = {"added_tokens": [{"id": 1, "content": "<|tool_call_start|>"}, {"id": 2, "content": "<|tool_call_end|>"}]}
+    folder("vocab", PLAIN_TEMPLATE, **{"tokenizer.json": json.dumps(vocab)})
+    half = {"added_tokens": [{"id": 1, "content": "<|tool_call_start|>"}]}
+    folder("half-vocab", PLAIN_TEMPLATE, **{"tokenizer.json": json.dumps(half)})
+    # A model type whose mlx-lm module names a parser for checkpoints without one (TOKENIZER_DEFAULTS).
+    folder("muse", PLAIN_TEMPLATE, model_type="muse_spark")
+    tools = {key.removeprefix("custom:"): spec.tools for key, spec in chat_models(models_dir).items() if spec.custom}
+    assert tools == {
+        "config-template": True,
+        "extra-templates": False,
+        "half-gemma": False,
+        "half-vocab": False,
+        "jinja-wins": False,
+        "json-tools": True,
+        "llama": False,
+        "mistral": True,
+        "muse": True,
+        "named-parser": True,
+        "qwen-coder": True,
+        "vocab": True,
+    }
+
+
+def test_tool_parser_rules_match_mlx_lm():
+    """The registry's copy of mlx-lm 0.32.2's tool-parser inference (tokenizer_utils.py: `_infer_tool_parser`, and the
+    models' TOKENIZER_DEFAULTS), checked against the installed mlx-lm in a child process: every marker group finds a
+    parser alone and not without any one of its strings, mlx-lm looks for no marker the registry lacks, and the same
+    templates and vocabularies get a parser from both."""
+    groups = {"template": [list(g) for g in TOOL_TEMPLATE_MARKERS], "vocab": [list(g) for g in TOOL_VOCAB_MARKERS]}
+    samples = [LLAMA_TEMPLATE, THINKING_TEMPLATE, PLAIN_TEMPLATE, "", "<tool_call>", "tool_call.name", "<tools>"]
+    script = r"""
+import ast, inspect, json, sys
+from pathlib import Path
+import mlx_lm
+from mlx_lm import tokenizer_utils
+from mlx_lm.utils import MODEL_REMAPPING
+
+class Stub:
+    def __init__(self, template, vocab):
+        self.chat_template, self.vocab = template, dict.fromkeys(vocab, 0)
+    def get_vocab(self):
+        return self.vocab
+
+def found(template, vocab=()):
+    return tokenizer_utils._infer_tool_parser(Stub(template, vocab)) is not None
+
+data = json.loads(sys.stdin.read())
+template_groups, vocab_groups = data["groups"]["template"], data["groups"]["vocab"]
+# Every string the function compares with `in chat_template` or `in vocab` (its helper _is_xtml_vocab included).
+strings = {"template": set(), "vocab": set()}
+for function in (tokenizer_utils._infer_tool_parser, tokenizer_utils._is_xtml_vocab):
+    for node in ast.walk(ast.parse(inspect.getsource(function))):
+        if isinstance(node, ast.Compare) and isinstance(node.ops[0], ast.In) and isinstance(node.left, ast.Constant):
+            name = node.comparators[0].id if isinstance(node.comparators[0], ast.Name) else ""
+            strings["template" if name == "chat_template" else "vocab"].add(node.left.value)
+        if isinstance(node, ast.Tuple) and function is tokenizer_utils._is_xtml_vocab:
+            strings["vocab"].update(e.value for e in node.elts if isinstance(e, ast.Constant))
+defaults = {}
+for path in sorted((Path(mlx_lm.__file__).parent / "models").glob("*.py")):
+    for node in ast.parse(path.read_text()).body:
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "TOKENIZER_DEFAULTS" for t in node.targets):
+            parser = ast.literal_eval(node.value).get("tool_parser_type")
+            if parser is not None:
+                defaults[path.stem] = parser
+defaults.update({k: defaults[v] for k, v in MODEL_REMAPPING.items() if v in defaults})
+print(json.dumps({
+    "version": mlx_lm.__version__,
+    "strings": {k: sorted(v) for k, v in strings.items()},
+    "alone": [found(" ".join(g)) for g in template_groups] + [found("", g) for g in vocab_groups],
+    "short": [found(" ".join(g[:i] + g[i + 1:])) for g in template_groups if len(g) > 1 for i in range(len(g))]
+    + [found("", g[:i] + g[i + 1:]) for g in vocab_groups for i in range(len(g))],
+    "samples": [found(t) for t in data["samples"]],
+    "named": found({"default": "[TOOL_CALLS]"}),
+    "defaults": defaults,
+}))
+"""
+    request = json.dumps({"groups": groups, "samples": samples})
+    out = subprocess.run(
+        [sys.executable, "-c", script], input=request, capture_output=True, text=True, timeout=120, check=True
+    )
+    mlx = json.loads(out.stdout.strip().splitlines()[-1])
+    assert mlx["version"] == "0.32.2"
+    assert mlx["strings"]["template"] == sorted({s for g in TOOL_TEMPLATE_MARKERS for s in g})
+    assert mlx["strings"]["vocab"] == sorted({s for g in TOOL_VOCAB_MARKERS for s in g})
+    assert all(mlx["alone"]) and not any(mlx["short"])
+    assert mlx["samples"] == [infers_tool_parser(t, ()) for t in samples]
+    assert mlx["named"] is False and infers_tool_parser(None, ()) is False
+    assert mlx["defaults"] == MODEL_TYPE_TOOL_PARSERS
 
 
 def test_incomplete_chat_folder_is_unusable_with_reason(models_dir):

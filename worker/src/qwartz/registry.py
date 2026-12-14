@@ -13,7 +13,7 @@ import json
 import logging
 import os
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Container, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
@@ -536,6 +536,34 @@ CUSTOM_CHAT_SAMPLING = Sampling(temperature=0.7, top_p=0.9)
 CUSTOM_CHAT_OVERHEAD_GB = 0.5  # the KV cache and buffers on top of the weights, roughly
 MIN_CONTEXT = 256  # the smallest context_limit a chat request may ask for (PROTOCOL, chat)
 
+# How mlx-lm 0.32.2 finds a model's tool parser, without which the chat worker refuses `tools` (PROTOCOL, chat), copied
+# so the scan needn't import mlx-lm (tests/test_chat_scan.py checks the copy against it). The parser comes from
+# tokenizer_config.json's `tool_parser_type`, else from the TOKENIZER_DEFAULTS of the model type's module, else
+# `_infer_tool_parser` (tokenizer_utils.py) finds it from the chat template, when that is one text, by these markers
+# (every string of one group)...
+TOOL_TEMPLATE_MARKERS: tuple[tuple[str, ...], ...] = (
+    ("<minimax:tool_call>",),
+    ("<|tool_call>", "<tool_call|>"),
+    ("<start_function_call>",),
+    ("<longcat_tool_call>",),
+    ("<arg_key>",),
+    ("<|tool_list_start|>",),
+    ("<|tool_call_start|>",),
+    ("<tool_call>\\n<function=",),
+    ("<tool_call>\n<function=",),
+    ("<|tool_calls_section_begin|>",),
+    ('<function name="', '<param name="'),
+    ("[TOOL_CALLS]",),
+    ("<atem:function_calls>",),
+    ("<tool_call>", "tool_call.name"),
+)
+# ...or, failing that, from these tokens in the vocabulary (all of one group).
+TOOL_VOCAB_MARKERS: tuple[tuple[str, ...], ...] = (
+    ("<|open|>", "<|close|>", "<|sep|>", "<|end_of_msg|>"),
+    ("<|tool_call_start|>", "<|tool_call_end|>"),
+)
+MODEL_TYPE_TOOL_PARSERS: dict[str, str] = {"muse_spark": "muse_spark"}
+
 
 @dataclass(frozen=True, eq=False)
 class _ChatFolder:
@@ -721,12 +749,12 @@ def _pick_builtin(key: str, folders: list[_ChatFolder]) -> _ChatFolder | None:
 
 def _custom_chat_spec(folder: _ChatFolder) -> ChatModelSpec:
     """A spec for a usable chat folder that isn't a built-in, with settings from its template and config.json:
-    thinking when the chat template has `<think>`, tools when it mentions `tools`, and the context capped at the
-    model's own `max_position_embeddings` when that is smaller than the default."""
+    thinking when the chat template has `<think>`, tools when mlx-lm finds a tool parser for it (`has_tool_parser`),
+    and the context capped at the model's own `max_position_embeddings` when that is smaller than the default."""
     entry = folder.entry
     templates = _chat_templates(entry)
     thinking = any("<think>" in t for t in templates)
-    tools = any("tools" in t for t in templates)
+    tools = has_tool_parser(entry, folder.info.model_type)
     weights = _model_weights_bytes(entry)
     return ChatModelSpec(
         key=CUSTOM_PREFIX + entry.name,
@@ -766,6 +794,61 @@ def _chat_templates(folder: Path) -> list[str]:
         elif isinstance(template, list):
             texts.extend(t["template"] for t in template if isinstance(t, dict) and isinstance(t.get("template"), str))
     return texts
+
+
+def has_tool_parser(folder: Path, model_type: str | None) -> bool:
+    """Whether mlx-lm 0.32.2 gives the folder's tokenizer a tool parser (tokenizer_utils.py: `load`). A parser name it
+    doesn't have fails the load, not the scan."""
+    config = _json_file(folder / "tokenizer_config.json")
+    config = config if isinstance(config, dict) else {}
+    if config.get("tool_parser_type", MODEL_TYPE_TOOL_PARSERS.get(model_type or "")) is not None:
+        return True
+    return infers_tool_parser(_single_chat_template(folder, config), _TokenizerVocab(folder))
+
+
+def infers_tool_parser(template: str | None, vocab: Container[str]) -> bool:
+    """Whether mlx-lm's `_infer_tool_parser` finds a parser for a tokenizer whose `chat_template` is `template` (None
+    when it isn't one text) and whose vocabulary is `vocab`."""
+    if template is not None and any(all(m in template for m in group) for group in TOOL_TEMPLATE_MARKERS):
+        return True
+    return any(all(token in vocab for token in group) for group in TOOL_VOCAB_MARKERS)
+
+
+def _single_chat_template(folder: Path, tokenizer_config: dict) -> str | None:
+    """`tokenizer.chat_template` as transformers 5 loads it from the folder, when that is one text: chat_template.jinja
+    replaces tokenizer_config.json's template, and templates in additional_chat_templates, or a list of named ones in
+    tokenizer_config.json, make it a dict (tokenization_utils_base.py: `_from_pretrained`, `__init__`)."""
+    if any((folder / "additional_chat_templates").glob("*.jinja")):
+        return None
+    jinja = folder / "chat_template.jinja"
+    if jinja.is_file():
+        try:
+            return jinja.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+    template = tokenizer_config.get("chat_template")
+    return template if isinstance(template, str) else None
+
+
+class _TokenizerVocab:
+    """The folder's tokenizer vocabulary, as far as a search of tokenizer.json and tokenizer_config.json (its added
+    tokens) tells: a token is in it when either file holds it as a JSON string. The files are read once, when first
+    asked, so a template marker that already decided costs no read of a large tokenizer.json."""
+
+    def __init__(self, folder: Path):
+        self._folder = folder
+        self._texts: list[bytes] | None = None
+
+    def __contains__(self, token: object) -> bool:
+        if self._texts is None:
+            self._texts = []
+            for name in ("tokenizer.json", "tokenizer_config.json"):
+                try:
+                    self._texts.append((self._folder / name).read_bytes())
+                except OSError:
+                    continue
+        needle = json.dumps(token).encode()
+        return any(needle in text for text in self._texts)
 
 
 def _custom_context_limit(config: object) -> int:
